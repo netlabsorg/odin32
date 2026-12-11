@@ -180,9 +180,14 @@ ULONG SYSTEM DLL_InitUser32(ULONG hModule)
     return EXITLIST_USER32;
 }
 
+void RestoreCursorAtExit();
+
 void SYSTEM DLL_TermUser32(ULONG hModule)
 {
     dprintf(("user32 exit\n"));
+
+    // a game that hid the pointer must not leave the desktop without one
+    RestoreCursorAtExit();
 
  //SvL: Causes PM hangs on some (a lot?) machines. Reason unknown.
  ////   RestoreCursor();

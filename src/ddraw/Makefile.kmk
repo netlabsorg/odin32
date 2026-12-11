@@ -32,6 +32,8 @@ ddraw_SOURCES       = \
     bltFunc.cpp \
     fillfunc.cpp \
     colorconv.cpp \
+    divepresent.cpp \
+    oslibdive.cpp \
     ddrawrsrc.orc \
     initterm.cpp \
     ddraw.def

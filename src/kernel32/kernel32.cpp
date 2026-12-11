@@ -209,8 +209,31 @@ VOID WIN32API SetLastError( DWORD dwError)
 {
     if(dwError != 0) {
     	dprintf(("KERNEL32:  SetLastError to %d\n", dwError));
-        OdinTrace("SetLastError", NULL, dwError, (DWORD)__builtin_return_address(0));
-        OdinTraceModule("SetLastError-mod", (DWORD)__builtin_return_address(0));
+        // the same error from the same place over and over (a program waiting
+        // in a loop, e.g. NFS3 at exit): log it every 1000th time only, and
+        // once dump who calls (return addresses on the stack inside the EXE)
+        static DWORD lastErr = 0, lastRa = 0, cSame = 0;
+        DWORD ra = (DWORD)__builtin_return_address(0);
+        if(dwError == lastErr && ra == lastRa) cSame++;
+        else { lastErr = dwError; lastRa = ra; cSame = 0; }
+        if(cSame < 50 || (cSame % 1000) == 0) {
+            OdinTrace("SetLastError", NULL, dwError, ra);
+            OdinTraceModule("SetLastError-mod", ra);
+        }
+        if(cSame == 300) {
+            DWORD *sp = (DWORD *)__builtin_frame_address(0);
+            TEB   *tebS = GetThreadTEB();
+            DWORD *top = tebS ? (DWORD *)tebS->stack_top : sp + 64;
+            int i, n = 0;
+            for(i = 0; i < 1024 && n < 16 && &sp[i] < top; i++) {
+                DWORD v = sp[i];
+                if((v >= 0x00400000 && v < 0x01000000) || (v >= 0x10000000 && v < 0x20000000)) {
+                    OdinTrace("SLE-storm-ra", NULL, i * 4, v);
+                    OdinTraceModule("SLE-storm-mod", v);
+                    n++;
+                }
+            }
+        }
     }
     O32_SetLastError(dwError);
 }

@@ -210,6 +210,7 @@ static Win32MemMap     *findMapByView(ULONG address, ULONG *offset = NULL,
                                       ULONG accessType = MEMMAP_ACCESS_READ);
 static int              findViews(Win32MemMap *map, int nrViews, Win32MemMapView *viewarray[]);
 static Win32MemMapView *findView(ULONG address);
+static void             traceViews(ULONG address);
 
 #ifdef __DEBUG_ALLOC__
     void *operator new(size_t size, const char *filename, size_t lineno)

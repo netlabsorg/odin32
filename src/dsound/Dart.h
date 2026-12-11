@@ -45,6 +45,13 @@ long Dart_Close_Device(USHORT usDeviceID, void *vpMixBuffer, void *vpMixSetup,
 long Dart_GetPosition(USHORT usDeviceID, LONG *pulPosition);
 long Dart_Stop(USHORT usDeviceID);
 long Dart_Play(USHORT usDeviceID, void *vpMixSetup, void *vpMixBuffer, long playing);
+// Refilling the DART queue happens on a Win32 worker thread (OS2PrimBuff.cpp),
+// the DART event routine only counts finished buffers and wakes it up.
+long Dart_WaitRefill(ULONG ulTimeoutMs);  // wait for a finished buffer
+void Dart_Refill(void);                   // mix + queue up to DART_QUEUED buffers
+void Dart_WakeWorker(void);
+BOOL Dart_ShouldBackOff(void);            // driver gave buffers back at once
+
 long Dart_SetFormat(USHORT *pusDeviceID, void *vpMixSetup, void *vpBufferParms,
                     void **vpMixBuffer, LONG lBPS, LONG lSPS, LONG lChannels );
 

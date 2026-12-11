@@ -669,24 +669,54 @@ DWORD WIN32API GetFontLanguageInfo(HDC hdc)
  * LPCHARSETINFO lpCs, structure to receive charset information
  * DWORD flags  determines interpretation of lpSrc
  */
+/* WORD95 GDI test fix 1.5: keep font-charset table accesses in bounds.
+ * TCI_SRCCHARSET/TCI_SRCCODEPAGE intentionally pass numeric values in lpSrc.
+ * Only TCI_SRCFONTSIG interprets lpSrc as a pointer.
+ */
 BOOL WIN32API TranslateCharsetInfo(LPDWORD lpSrc, LPCHARSETINFO lpCs,
                                    DWORD flags)
 {
-    int index = 0;
+    int index;
+    DWORD fontBits;
+    UINT value;
+
+    if (lpCs == NULL)
+        return FALSE;
+
     switch (flags) {
     case TCI_SRCFONTSIG:
-      while (!(*lpSrc>>index & 0x0001) && index<MAXTCIINDEX) index++;
-      break;
+        if (lpSrc == NULL)
+            return FALSE;
+        fontBits = *lpSrc;
+        for (index = 0; index < MAXTCIINDEX; ++index) {
+            if ((fontBits & ((DWORD)1 << index)) != 0)
+                break;
+        }
+        break;
+
     case TCI_SRCCODEPAGE:
-      while ((UINT) (lpSrc) != FONT_tci[index].ciACP && index < MAXTCIINDEX) index++;
-      break;
+        value = (UINT)lpSrc;
+        for (index = 0; index < MAXTCIINDEX; ++index) {
+            if (value == FONT_tci[index].ciACP)
+                break;
+        }
+        break;
+
     case TCI_SRCCHARSET:
-      while ((UINT) (lpSrc) != FONT_tci[index].ciCharset && index < MAXTCIINDEX) index++;
-      break;
+        value = (UINT)lpSrc;
+        for (index = 0; index < MAXTCIINDEX; ++index) {
+            if (value == FONT_tci[index].ciCharset)
+                break;
+        }
+        break;
+
     default:
-      return FALSE;
+        return FALSE;
     }
-    if (index >= MAXTCIINDEX || FONT_tci[index].ciCharset == DEFAULT_CHARSET) return FALSE;
+
+    if (index >= MAXTCIINDEX || FONT_tci[index].ciCharset == DEFAULT_CHARSET)
+        return FALSE;
+
     memcpy(lpCs, &FONT_tci[index], sizeof(CHARSETINFO));
     return TRUE;
 }

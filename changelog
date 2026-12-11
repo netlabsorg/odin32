@@ -1,3 +1,56 @@
+0.9.1a17 (2026-12-11)
+---------------------
+    DirectX / game work, based on the "0.9.1-0.dx1" changes (patch odin-0.9.1-dx1.patch for Windows 95 era
+    games and Office 95, made against netlabsorg/odin32 a4f60a2), merged on top of 0.9.1a16.
+    The author tested the dx1 changes on ArcaOS 5.1.2 in VirtualBox with Need for Speed III, Command &
+    Conquer Red Alert 95 and Microsoft Word 95.
+
+    Changes made while merging (the dx1 patch alone broke Java 21):
+    - kernel32: the "report Windows 98 for programs linked before 2000" rule of dx1 now also needs a
+      Win9x era subsystem version (4.x or lower) and a plausible time stamp; the JDK launcher has a made-up
+      time stamp and was reported as Windows 95 (os.name=Windows 95).
+    - kernel32: new environment variable ODIN_WINDIR=<drive:\path> sets the Windows directory without the
+      installer compatibility mode of ODIN_COMPAT_WINDIR.  The dx1 default Windows directory is
+      <drive>:\ODINWIN (before: the parent of the Odin DLL folder); the Java 21 test package sets
+      ODIN_WINDIR to its own folder so that Java still finds <package>\Fonts.
+    - kernel32/user32: the FILEATTR-get/-set, CREATEWIN, DESTROYWIN and SETWINPOS trace lines of 0.9.1a16
+      are kept next to the dx1 changes.
+
+    What the dx1 changes contain:
+    - Overview: ddraw DiveBlit mode (games draw into system memory, shown through DIVE, no screen mode
+      change), 8-bit palettes, color conversion, clipper, DirectDraw 2/4/7 interfaces; dsound output via DART
+      with a mixer thread; winmm: one timer thread for all timeSetEvent timers, waveOut/MIDI/MCI/mixer fixes;
+      dinput: relative mouse for games that draw their own cursor; kernel32: 1 MB minimum thread stack,
+      console input fix, exception/short dump handling, file/directory/disk/mmap fixes, ODIN_AFFINITY=<hexmask>,
+      gamefix.cpp (EXE-specific fixes after checking the original code bytes: Red Alert 95); user32: pointer
+      restored after a game exits, dialog/edit/window/message fixes (Word 95); gdi32, comdlg32, shell32,
+      msvcrt, ole32 (regsvr32) fixes; peldr pe.c changes and isblast.c; tools/word95reg (new helper tool).
+      The code still contains diagnostic traces (DDRAW_LOG, DSOUND_LOG, WINMM_LOG, ODIN_WORD95_TRACE); they
+      are off unless the variables are set.
+    - ddraw: QueryInterface hands out one interface pointer per version instead of switching
+      the method table of the object in place. Before, a game holding IDirectDraw and
+      IDirectDraw2 at the same time called SetDisplayMode with the wrong argument count, and
+      QueryInterface for IDirectDrawSurface2/3 returned pointers the methods could not use
+      (this+4, resp. the address of the method table itself).
+    - ddraw: DirectDrawCreate always returns IDirectDraw (it returned the V4 table for the
+      "3Dfx" device GUID from DirectDrawEnumerate); CreateSurface on IDirectDraw4 returns a
+      surface with the V4 method table (it had the V2 table, DX6 calls past the V2 table
+      jumped into garbage).
+    - ddraw: DirectX 7: DirectDrawCreateEx returns IDirectDraw7 (it returned an IDirectDraw
+      object for every IID); IDirectDraw7 and IDirectDrawSurface7 interfaces (the V4 methods
+      plus StartModeTest/EvaluateMode, GetDeviceIdentifier with DDDEVICEIDENTIFIER2 and
+      Set/GetPriority, Set/GetLOD), also through QueryInterface and the class factory.
+    - ddraw: GetDisplayMode returned width and height swapped; IDirectDraw4/7::GetDisplayMode
+      rejected every DDSURFACEDESC2 (checked against the size of DDSURFACEDESC).
+    - ddraw: Blt with a NULL source rectangle uses the whole source surface (failed with
+      DDERR_NOSTRETCHHW); stretching blits are done in software; clipped blits map the
+      source rectangle correctly when stretching.
+    - ddraw: DDRAW_LOG=<file> logs the DiveBlit setup and the first presents (release builds).
+    - ddraw: New DiveBlit mode (ODIN.INI [DirectDraw] DiveBlit=1, see doc/Odin.ini.txt):
+      games draw into system memory, the primary surface is shown in the game window with
+      DiveBlitImage, without direct video memory access and without changing the screen mode.
+      Switched on automatically when DIVE gives no frame buffer address.
+
 0.9.1a16 (2026-11-17)
 ---------------------
     Java 21 test-package work (JDK splash screen, tray icon, Java 3D, more Swing applications).

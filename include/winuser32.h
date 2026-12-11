@@ -50,6 +50,12 @@ BOOL WIN32API IsSystemBrush(HBRUSH hBrush);
 
 HICON WIN32API GetOS2Icon(HICON hIcon);
 
+//DirectDraw (DiveBlit): the game in hwndWin32 draws gameWidth x gameHeight,
+//DDRAW stretches the picture to the window's client area. User32 then scales
+//mouse coordinates of this window back (messages, Get/SetCursorPos,
+//ClipCursor). gameWidth == 0 switches it off.
+void WIN32API OdinSetDDrawMouseScale(HWND hwndWin32, int gameWidth, int gameHeight);
+
 //Turns native OS/2 window into window recognized by Odin (with only very
 //limited functionality)
 //Useful for creating an Odin window with an OS/2 window as parent.

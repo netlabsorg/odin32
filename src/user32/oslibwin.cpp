@@ -30,6 +30,7 @@
 #include "pmwindow.h"
 #include "initterm.h"
 #include "codepage.h"
+#include "winmouse.h"
 
 #define DBG_LOCALLOG    DBG_oslibwin
 #include "dbglocal.h"
@@ -746,6 +747,18 @@ void OSLibMapSWPtoWINDOWPOS(PSWP pswp, PWINDOWPOS pwpos, PSWP pswpOld,
     dprintf(("window (%d,%d)(%d,%d)  client (%d,%d)(%d,%d)",
              x,y,cx,cy, pswpOld->x,pswpOld->y,pswpOld->cx,pswpOld->cy));
 
+    {
+        // child of a stretched DirectDraw game window: back to game coordinates
+        LONG rw, rh, gw, gh;
+        HWND hwndPM = hwnd ? hwnd : pswp->hwnd;
+        if(hwndPM && DDChildScale((ULONG)WinQueryWindow(hwndPM, QW_PARENT), &rw, &rh, &gw, &gh))
+        {
+            x  = (x  * gw + rw / 2) / rw;
+            cx = (cx * gw + rw / 2) / rw;
+            y  = (y  * gh + rh / 2) / rh;
+            cy = (cy * gh + rh / 2) / rh;
+        }
+    }
     pwpos->flags            = (UINT)flags;
     pwpos->cy               = cy;
     pwpos->cx               = cx;
@@ -774,6 +787,19 @@ void OSLibMapWINDOWPOStoSWP(struct tagWINDOWPOS *pwpos, PSWP pswp, PSWP pswpOld,
    HWND  hWinAfter;
    ULONG flags = 0;
    HWND  hWindow = hWnd ? (HWND)hWnd : HWND_DESKTOP;
+
+   {
+      // child of a stretched DirectDraw game window: the game places it in
+      // game coordinates, PM needs the real (scaled) ones
+      LONG rw, rh, gw, gh;
+      if(hFrame && DDChildScale((ULONG)WinQueryWindow(hFrame, QW_PARENT), &rw, &rh, &gw, &gh))
+      {
+         x  = (x  * rw + gw / 2) / gw;
+         cx = (cx * rw + gw / 2) / gw;
+         y  = (y  * rh + gh / 2) / gh;
+         cy = (cy * rh + gh / 2) / gh;
+      }
+   }
 
    if (hWndInsertAfter == HWND_TOPMOST_W)
 //      hWinAfter = HWND_TOPMOST;
@@ -1347,6 +1373,18 @@ BOOL OSLibWinGetMaxPosition(HWND hwndOS2, RECT *rect)
 BOOL OSLibWinShowPointer(BOOL fShow)
 {
     return WinShowPointer(HWND_DESKTOP, fShow);
+}
+//******************************************************************************
+// process exit: the PM pointer is shared by all programs. Undo the hiding a
+// game did (ShowCursor(FALSE), SetCursor(NULL)), or the pointer stays
+// invisible on the desktop after the game ended.
+//******************************************************************************
+void OSLibWinRestorePointer(int cHidden)
+{
+    int i;
+    for(i = 0; i < cHidden && i < 256; i++)
+        WinShowPointer(HWND_DESKTOP, TRUE);
+    WinSetPointer(HWND_DESKTOP, WinQuerySysPointer(HWND_DESKTOP, SPTR_ARROW, FALSE));
 }
 //******************************************************************************
 //******************************************************************************

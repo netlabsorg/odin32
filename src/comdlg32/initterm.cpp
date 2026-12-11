@@ -8,6 +8,7 @@
  * Project Odin Software License can be found in LICENSE.TXT
  */
 
+#define  INCL_DOSFILEMGR
 #define  INCL_DOSMODULEMGR
 #define  INCL_DOSPROCESS
 #define  INCL_WINSHELLDATA
@@ -28,10 +29,34 @@ extern DWORD comdlg32_PEResTab;
 
 static HMODULE dllHandle = 0;
 
+/* V29: native OS/2 loader marker. No C runtime dependency in DLL_Init. */
+static void w95c29_native(const char *step)
+{
+    HFILE hf;
+    ULONG act, pos, written;
+    const char *path = "Z:\\WORD95_COMDLG_V29.LOAD";
+    APIRET rc = DosOpen((PSZ)path, &hf, &act, 0, FILE_NORMAL,
+                        OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+                        OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, NULL);
+    if (rc != 0) {
+        path = "C:\\ODIN95\\WORD95_COMDLG_V29.LOAD";
+        rc = DosOpen((PSZ)path, &hf, &act, 0, FILE_NORMAL,
+                     OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+                     OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, NULL);
+    }
+    if (rc != 0) return;
+    DosSetFilePtr(hf, 0, FILE_END, &pos);
+    DosWrite(hf, (PVOID)step, (ULONG)strlen(step), &written);
+    DosWrite(hf, (PVOID)"\r\n", 2, &written);
+    DosClose(hf);
+}
+
+
 BOOL WINAPI COMDLG32_DllEntryPoint(HINSTANCE hInstance, DWORD Reason, LPVOID Reserved);
 
 BOOL WINAPI LibMainComdlg32(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID fImpLoad)
 {
+    if (fdwReason == DLL_PROCESS_ATTACH) w95c29_native("V29 PROCESS_ATTACH");
     switch (fdwReason)
     {
     case DLL_PROCESS_ATTACH:
@@ -48,6 +73,7 @@ BOOL WINAPI LibMainComdlg32(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID fImpLoad
 
 ULONG SYSTEM DLL_InitComdlg32(ULONG hModule)
 {
+    w95c29_native("V29 DLL_InitComdlg32");
     CheckVersionFromHMOD(PE2LX_VERSION, hModule); /*PLF Wed  98-03-18 05:28:48*/
 
     dllHandle = RegisterLxDll(hModule, LibMainComdlg32, (PVOID)&comdlg32_PEResTab,
@@ -67,6 +93,7 @@ void SYSTEM DLL_TermComdlg32(ULONG hModule)
 
 ULONG SYSTEM DLL_Init(ULONG hModule)
 {
+    w95c29_native("V29 DLL_Init-entry");
     if (DLL_InitDefault(hModule) == -1)
         return -1;
     return DLL_InitComdlg32(hModule);

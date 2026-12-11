@@ -53,6 +53,152 @@ ODINDEBUGCHANNEL(USER32-WINMOUSE)
  ****************************************************************************/
 
 //******************************************************************************
+// DirectDraw DiveBlit mouse scaling
+//
+// The game draws ddGameW x ddGameH, DDRAW stretches it into the client area of
+// hwndDDScale. The game still believes its window is ddGameW x ddGameH at the
+// screen origin, so every coordinate it sees is mapped from the real client
+// area to that size, and back for coordinates it gives to us.
+//******************************************************************************
+static HWND hwndDDScale = 0;
+static LONG ddGameW = 0, ddGameH = 0;
+
+void WIN32API OdinSetDDrawMouseScale(HWND hwndWin32, int gameWidth, int gameHeight)
+{
+    dprintf(("USER32: OdinSetDDrawMouseScale %x %dx%d", hwndWin32, gameWidth, gameHeight));
+    if(gameWidth <= 0 || gameHeight <= 0 || hwndWin32 == 0) {
+        hwndDDScale = 0;
+        ddGameW = ddGameH = 0;
+        return;
+    }
+    ddGameW     = gameWidth;
+    ddGameH     = gameHeight;
+    hwndDDScale = hwndWin32;
+}
+//******************************************************************************
+static BOOL DDGetScale(LONG *pcw, LONG *pch, POINT *pOrg)
+{
+    RECT rc;
+
+    if(hwndDDScale == 0 || ddGameW == 0)
+        return FALSE;
+    if(!IsWindow(hwndDDScale)) {
+        hwndDDScale = 0;
+        return FALSE;
+    }
+    // the real client size (GetClientRect reports the game size for this window)
+    {
+        Win32BaseWindow *wnd = Win32BaseWindow::GetWindowFromHandle(hwndDDScale);
+        if(wnd == NULL)
+            return FALSE;
+        wnd->getClientRect(&rc);
+        RELEASE_WNDOBJ(wnd);
+    }
+    *pcw = rc.right - rc.left;
+    *pch = rc.bottom - rc.top;
+    if(*pcw <= 0 || *pch <= 0)
+        return FALSE;
+    {
+        POINT org = { 0, 0 };
+        ClientToScreen(hwndDDScale, &org);
+        // not stretched and at the screen origin: nothing to do (in the DDRAW
+        // window mode the client area sits somewhere on the desktop)
+        if(*pcw == ddGameW && *pch == ddGameH && org.x == 0 && org.y == 0)
+            return FALSE;
+        if(pOrg)
+            *pOrg = org;
+    }
+    return TRUE;
+}
+//******************************************************************************
+int DDGetGameSize(ULONG hwndWin32, LONG *pw, LONG *ph)
+{
+    if(hwndDDScale == 0 || ddGameW == 0)
+        return 0;
+    if(hwndWin32 != 0 && (HWND)hwndWin32 != hwndDDScale)
+        return 0;
+    *pw = ddGameW;
+    *ph = ddGameH;
+    return 1;
+}
+//******************************************************************************
+int DDCallerIsApp(ULONG retAddr)
+{
+    static ULONG exeStart = 0, exeEnd = 0;
+
+    if(exeStart == 0) {
+        ULONG base = (ULONG)GetModuleHandleA(NULL);
+        ULONG size = 0;
+        if(base) {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+            if(!IsBadReadPtr(dos, sizeof(*dos)) && dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+                if(!IsBadReadPtr(nt, sizeof(*nt)) && nt->Signature == IMAGE_NT_SIGNATURE)
+                    size = nt->OptionalHeader.SizeOfImage;
+            }
+            if(size == 0) size = 0x01000000;    // headers not readable: assume 16 MB
+        }
+        exeEnd   = base + size;
+        exeStart = base ? base : 1;
+        dprintf(("USER32: DDCallerIsApp exe image %x-%x", exeStart, exeEnd));
+    }
+    return (retAddr >= exeStart && retAddr < exeEnd);
+}
+//******************************************************************************
+int DDChildScale(ULONG hwndOS2Parent, LONG *pRealW, LONG *pRealH, LONG *pGameW, LONG *pGameH)
+{
+    LONG cw, ch;
+    ULONG h1, h2;
+
+    if(hwndDDScale == 0 || hwndOS2Parent == 0 || !DDGetScale(&cw, &ch, NULL))
+        return 0;
+    Win32BaseWindow *wnd = Win32BaseWindow::GetWindowFromHandle(hwndDDScale);
+    if(wnd == NULL)
+        return 0;
+    h1 = (ULONG)wnd->getOS2WindowHandle();
+    h2 = (ULONG)wnd->getOS2FrameWindowHandle();
+    RELEASE_WNDOBJ(wnd);
+    if(hwndOS2Parent != h1 && hwndOS2Parent != h2)
+        return 0;
+    *pRealW = cw; *pRealH = ch; *pGameW = ddGameW; *pGameH = ddGameH;
+    return 1;
+}
+//******************************************************************************
+int DDMouseScaleClient(ULONG hwndWin32, LONG *px, LONG *py)
+{
+    LONG cw, ch;
+
+    if((HWND)hwndWin32 != hwndDDScale || !DDGetScale(&cw, &ch, NULL))
+        return 0;
+    *px = (*px * ddGameW) / cw;
+    *py = (*py * ddGameH) / ch;
+    return 1;
+}
+//******************************************************************************
+int DDMouseScaleScreen(LONG *px, LONG *py)
+{
+    LONG  cw, ch;
+    POINT org;
+
+    if(!DDGetScale(&cw, &ch, &org))
+        return 0;
+    *px = ((*px - org.x) * ddGameW) / cw;
+    *py = ((*py - org.y) * ddGameH) / ch;
+    return 1;
+}
+//******************************************************************************
+int DDMouseUnscaleScreen(LONG *px, LONG *py)
+{
+    LONG  cw, ch;
+    POINT org;
+
+    if(!DDGetScale(&cw, &ch, &org))
+        return 0;
+    *px = org.x + (*px * cw) / ddGameW;
+    *py = org.y + (*py * ch) / ddGameH;
+    return 1;
+}
+//******************************************************************************
 //******************************************************************************
 BOOL WIN32API GetCursorPos( PPOINT lpPoint)
 {
@@ -61,6 +207,8 @@ BOOL WIN32API GetCursorPos( PPOINT lpPoint)
     if (OSLibWinQueryPointerPos(lpPoint)) //POINT == POINTL
     {
         mapScreenPoint((OSLIBPOINT*)lpPoint);
+        if(DD_CALLER_IS_APP())          // only the game sees game coordinates
+            DDMouseScaleScreen(&lpPoint->x, &lpPoint->y);
         dprintf2(("USER32: GetCursorPos (%d,%d)", lpPoint->x, lpPoint->y));
         return TRUE;
     }
@@ -73,8 +221,10 @@ BOOL WIN32API SetCursorPos( int X, int Y)
     BOOL           ret;
     POINT          point;
     MSLLHOOKSTRUCT hook;
+    BOOL           fApp = DD_CALLER_IS_APP();
 
-    GetCursorPos(&point);
+    GetCursorPos(&point);               // internal call: real screen coordinates
+    if(fApp) DDMouseScaleScreen(&point.x, &point.y);
     dprintf(("USER32: SetCursorPos (%d,%d)->(%d,%d)", point.x, point.y, X,Y));
 
     //The current cursor position may not have been passed to the application
@@ -89,7 +239,11 @@ BOOL WIN32API SetCursorPos( int X, int Y)
     hook.dwExtraInfo = 0;
     HOOK_CallHooksW( WH_MOUSE_LL, HC_ACTION, WM_MOUSEMOVE, (LPARAM)&hook);
 
-    ret = OSLibWinSetPointerPos(X, mapScreenY(Y));
+    {
+        LONG x = X, y = Y;
+        if(fApp) DDMouseUnscaleScreen(&x, &y);    // game coordinates -> real screen
+        ret = OSLibWinSetPointerPos(x, mapScreenY(y));
+    }
     if(ret == TRUE) {
         hook.pt.x        = X;
         hook.pt.y        = Y;
@@ -112,6 +266,15 @@ BOOL WIN32API ClipCursor(const RECT * lpRect)
          dprintf(("USER32: ClipCursor (%d,%d)(%d,%d)", lpRect->left, lpRect->top, lpRect->right, lpRect->bottom));
     }
     else dprintf(("USER32: ClipCursor NULL"));
+    if(lpRect) {
+        LONG l = lpRect->left, t = lpRect->top, r = lpRect->right, b = lpRect->bottom;
+        if(DD_CALLER_IS_APP() && DDMouseUnscaleScreen(&l, &t)) {
+            RECT rc;
+            DDMouseUnscaleScreen(&r, &b);
+            rc.left = l; rc.top = t; rc.right = r; rc.bottom = b;
+            return OSLibWinClipCursor(&rc);
+        }
+    }
     return OSLibWinClipCursor(lpRect);
 }
 //******************************************************************************

@@ -27,6 +27,8 @@
 #include "os2notify.h"
 #include <misc.h>
 
+void dslog(const char *fmt, ...);   // initterm.cpp (DSOUND_LOG)
+
 //@@@ signed long mixbuf[2300*2]; /* enough for 50 ms at 44100Hz stereo */
 
 
@@ -36,15 +38,38 @@ static signed long* mixbuf = NULL;   // pointer to the mixer data buffer
 static ULONG ulMixerBufferSize = 0;        // current size of the mixer buffer
 
 
-void MixCallback(ULONG cbMix) 
+ULONG MixCallback(ULONG cbMix) 
 {
+  OS2IDirectSoundBuffer *prim = OS2IDirectSoundBuffer::primary;
+  ULONG start = prim->playpos;
+
+  {
+    static ULONG cCalls = 0, cLogged = 0;
+    int nBufs = 0, nPlaying = 0;
+    OS2IDirectSoundBuffer *b;
+    cCalls++;
+    for(b = OS2IDirectSoundBuffer::dsbroot; b; b = b->next) {
+      nBufs++;
+      if(b->fPlaying) nPlaying++;
+    }
+    if(cCalls <= 3 || (nPlaying && cLogged < 20) || (cCalls % 200) == 0) {
+      if(nPlaying) cLogged++;
+      dslog("DSOUND-MIX: call #%lu %lu bytes, %d buffers, %d playing, coop %lx",
+            cCalls, cbMix, nBufs, nPlaying,
+            OS2IDirectSoundBuffer::primary->parentDS->GetCoopLevel());
+    }
+  }
   // Check for priority level here; for DSSCL_WRITEPRIMARY just play directly
   // from the primary buffer; for all others mix the secondary buffers
   if (OS2IDirectSoundBuffer::primary->parentDS->GetCoopLevel() != DSSCL_WRITEPRIMARY)
     MixFunc(OS2IDirectSoundBuffer::dsbroot, OS2IDirectSoundBuffer::primary, cbMix);
   else 
   {
+    // DSSCL_WRITEPRIMARY: the program writes the primary buffer itself
+    if(prim->bufferdesc.dwBufferBytes)
+      prim->playpos = (prim->playpos + cbMix) % prim->bufferdesc.dwBufferBytes;
   }
+  return start;
 }
 
 
@@ -218,13 +243,13 @@ void MixFunc (OS2IDirectSoundBuffer *firstBuf,
     {
       // allocate new buffer
       mixbuf = (signed long*) malloc(ulRequiredSize * sizeof(mixbuf[0]));
-      ulMixerBufferSize = tomix;
+      ulMixerBufferSize = ulRequiredSize;
     }
     else
     {
       // reallocate existing buffer
       mixbuf = (signed long*) realloc(mixbuf, ulRequiredSize * sizeof(mixbuf[0]));
-      ulMixerBufferSize = tomix;
+      ulMixerBufferSize = ulRequiredSize;
     }
   }
   

@@ -37,6 +37,7 @@
 #include <custombuild.h>
 
 #define DBG_LOCALLOG    DBG_mmapview
+#include "odintrace.h"
 #include "dbglocal.h"
 
 Win32MemMapView *Win32MemMapView::mapviews = NULL;
@@ -449,7 +450,8 @@ Win32MemMap *Win32MemMapView::findMapByView(ULONG address,
       // the sorted list already and can abort search.
       if(ulViewAddr <= address)
       {
-        if(ulViewAddr + view->getSize() > address &&
+        //Windows maps whole pages: the tail of the last page is accessible too
+        if(ulViewAddr + ((view->getSize() + 0xFFF) & ~0xFFF) > address &&
            view->getAccessFlags() >= accessType)
         {
           *offset = view->getOffset() + (address - ulViewAddr);
@@ -506,6 +508,22 @@ success:
 //   NULL                       - failure
 //
 //******************************************************************************
+void Win32MemMapView::traceViews(ULONG address)
+{
+  int n = 0;
+  DosEnterCriticalSection(&globalmapcritsect);
+  for(Win32MemMapView *view = mapviews; view && n < 24; view = view->next, n++) {
+      ULONG a = (ULONG)view->getViewAddr();
+      if(a + 0x400000 < address || a > address + 0x400000) continue;
+      OdinTrace("MMV-view", NULL, a, view->getSize());
+      OdinTrace("MMV-view-acc-off", NULL, view->getAccessFlags(), view->getOffset());
+      Win32MemMap *m = view->getParentMap();
+      if(m) OdinTrace("MMV-view-map", NULL, (ULONG)m->getMappingAddr(), m->getMapSize());
+  }
+  DosLeaveCriticalSection(&globalmapcritsect);
+}
+//******************************************************************************
+//******************************************************************************
 Win32MemMapView *Win32MemMapView::findView(ULONG address)
 {
   ULONG ulViewAddr;
@@ -516,7 +534,7 @@ Win32MemMapView *Win32MemMapView::findView(ULONG address)
   if(view != NULL) {
     while(view) {
         ulViewAddr = (ULONG)view->getViewAddr();
-        if(ulViewAddr <= address && ulViewAddr + view->getSize() > address)
+        if(ulViewAddr <= address && ulViewAddr + ((view->getSize() + 0xFFF) & ~0xFFF) > address)
         {
             break;
         }

@@ -32,6 +32,8 @@
 
 /******************************************************************************/
 /******************************************************************************/
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 MMRESULT WINAPI auxGetDevCapsA(UINT uDeviceID, LPAUXCAPSA pac, UINT cbac)
 {
   if(uDeviceID == AUX_MAPPER) {//AUX mapper
@@ -78,6 +80,7 @@ MMRESULT WINAPI auxGetDevCapsW(UINT uDeviceID, LPAUXCAPSW pac, UINT cbac)
 /******************************************************************************/
 MMRESULT WINAPI auxSetVolume(UINT uDeviceID, DWORD dwVolume)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "auxSetVolume", c); }
   if(uDeviceID == AUX_MAPPER) {//AUX mapper
         return(MMSYSERR_NODRIVER);
   }
@@ -93,6 +96,7 @@ MMRESULT WINAPI auxSetVolume(UINT uDeviceID, DWORD dwVolume)
 /******************************************************************************/
 MMRESULT WINAPI auxGetVolume(UINT uDeviceID, LPDWORD pdwVolume)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "auxGetVolume", c); }
   if(uDeviceID == AUX_MAPPER) {//AUX mapper
         return(MMSYSERR_NODRIVER);
   }
@@ -108,6 +112,7 @@ MMRESULT WINAPI auxGetVolume(UINT uDeviceID, LPDWORD pdwVolume)
 /******************************************************************************/
 UINT WINAPI auxGetNumDevs()
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "auxGetNumDevs", c); }
   if(auxOS2Open() == FALSE)
     return(0);
   else

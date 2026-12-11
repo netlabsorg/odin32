@@ -4221,6 +4221,14 @@ static void EDIT_WM_Char(HWND hwnd, EDITSTATE *es, WCHAR c)
 {
         BOOL control;
 
+    /* ^A selects everything (Windows edit controls do this since Vista;
+       also in read-only fields, it changes nothing) */
+    if (c == 0x01) {
+        EDIT_EM_SetSel(hwnd, es, 0, (UINT)-1, FALSE);
+        EDIT_EM_ScrollCaret(hwnd, es);
+        return;
+    }
+
     /* Protect read-only edit control from modification */
     if(es->style & ES_READONLY)
         return;

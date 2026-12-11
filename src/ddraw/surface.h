@@ -58,9 +58,16 @@ class OS2IDirectDrawSurface
 //  IDirectDrawSurface4Vtbl *lpVtbl;
 //  IDirectDrawSurface4Vtbl *lpVtbl2;         // 2nd Vtable pointer An other MS assumption see below
   DWORD                    dwUnknownData;   // Pointer to unknown data set to DEADDEAD to indicate that we can't handle this
+  // Interface pointers handed out by QueryInterface (one per version).
+  // lpVtbl2 above serves IDirectDrawSurface and IDirectDrawSurface2.
+  // SurfFromIface() maps every one of them back to the object.
+  IDirectDrawSurface3Vtbl *lpIfaceV3;
+  IDirectDrawSurface4Vtbl *lpIfaceV4;
+  IDirectDrawSurface7Vtbl *lpIfaceV7;
   IDirectDrawSurface2Vtbl  Vtbl2;
   IDirectDrawSurface3Vtbl  Vtbl3;
   IDirectDrawSurface4Vtbl  Vtbl; // With Dx6 CreateSurface creates per default one with Interface 4 !
+  IDirectDrawSurface7Vtbl  Vtbl7; // DirectX 7: V4 table + Set/GetPriority, Set/GetLOD
 
   OS2IDirectDrawSurface( OS2IDirectDraw *lpDirectDraw,
                          LPDDSURFACEDESC2 lpDDSurfaceDesc,
@@ -74,6 +81,18 @@ class OS2IDirectDrawSurface
   inline  OS2IDirectDrawSurface* GetFrontBuffer(){ return FrontBuffer;};
   inline  void          SetFrontBuffer( OS2IDirectDrawSurface* NewFBuffer);
           void          ColorConversion(LPRECT lpRect);
+
+          // Method table of the object pointer itself (the pointer returned by
+          // CreateSurface, GetAttachedSurface, ...): 2, 4 or 7. Applied to the
+          // whole flip chain and the mip maps created with this surface.
+          void          SetInterfaceVersion(int version);
+          LPVOID        GetInterface(int version);
+
+          // DIVE blit mode: show the primary surface in the window
+          inline  BOOL  IsPrimary() { return (surfaceType & DDSCAPS_PRIMARYSURFACE) != 0; }
+          void          PresentIfPrimary(BOOL fForce = FALSE);
+          inline  OS2IDirectDrawPalette *GetPalette() { return lpPalette; }
+          inline  OS2IDirectDrawClipper *GetClipper() { return lpClipper; }
 
  private:
         HRESULT         DoColorFill(LPRECT, DWORD);
@@ -166,6 +185,8 @@ class OS2IDirectDrawSurface
         HDPA DPA_SurfaceAttached;
         HDPA DPA_LockedRects;
 
+    friend    BOOL DDSurfIsLost(OS2IDirectDrawSurface *me);
+    friend    void DDPanelCheck(OS2IDirectDrawSurface *sr);
     friend    HRESULT  WIN32API SurfQueryInterface(THIS, REFIID riid, LPVOID FAR * ppvObj);
     friend    ULONG    WIN32API SurfAddRef(THIS);
     friend    ULONG    WIN32API SurfRelease(THIS);
@@ -240,7 +261,65 @@ class OS2IDirectDrawSurface
     friend    HRESULT  WIN32API SurfFreePrivateData(THIS, REFGUID);
     friend    HRESULT  WIN32API SurfGetUniquenessValue(THIS, LPDWORD);
     friend    HRESULT  WIN32API SurfChangeUniquenessValue(THIS);
+    // Internal versions without the DiveBlit present hook
+    friend    HRESULT  WIN32API SurfUnlockInt(THIS, LPVOID);
+    friend    HRESULT  WIN32API SurfUnlock4Int(THIS, LPRECT);
+    friend    HRESULT  WIN32API SurfReleaseDCInt(THIS, HDC);
+    friend    HRESULT  WIN32API SurfBlt4Int(THIS, LPRECT,LPDIRECTDRAWSURFACE4, LPRECT,DWORD, LPDDBLTFX);
+    friend    HRESULT  WIN32API SurfBltFast4Int(THIS, DWORD,DWORD,LPDIRECTDRAWSURFACE4, LPRECT,DWORD);
+    friend    HRESULT  SurfStretchBlt(OS2IDirectDrawSurface *, LPRECT, OS2IDirectDrawSurface *, LPRECT);
+    // Added in V7 interface
+    friend    HRESULT  WIN32API SurfSetPriority(THIS, DWORD);
+    friend    HRESULT  WIN32API SurfGetPriority(THIS, LPDWORD);
+    friend    HRESULT  WIN32API SurfSetLOD(THIS, DWORD);
+    friend    HRESULT  WIN32API SurfGetLOD(THIS, LPDWORD);
+ protected:
+        DWORD                  dwPriority;   // V7 texture management, stored only
+        DWORD                  dwMaxLOD;
+        // GetDC: DIB section in the surface's own format
+        void                  *pDibBits;
+        DWORD                  dwDibW, dwDibH, dwDibBpp;
+        BOOL                   fDCActive;
+        char                  *pDCSurface;    // locked surface memory while a DC is out
+        LONG                   lDCPitch;
+        // display mode generation this surface belongs to: after a mode
+        // change (DiveBlit) surfaces are lost until Restore, as on Windows
+        ULONG                  ulModeGen;
 };
+extern ULONG ddModeGen;
+extern DWORD ddRepaintStart;
+extern int   ddRepaintStep;
+void DDRepaintPending(OS2IDirectDraw *dd);
+BOOL DDSurfIsLost(OS2IDirectDrawSurface *me);
+
+//******************************************************************************
+// Map any surface interface pointer (object pointer, lpVtbl2, V3/V4/V7 slot)
+// back to the OS2IDirectDrawSurface object. Self-relative check, see
+// DDrawFromIface in ddraw2d.h. Before this, QueryInterface for Surface2
+// returned "this+4" and for Surface3 the address of the method table itself;
+// all methods then worked on a wrong object pointer.
+//******************************************************************************
+#define SURF_OFS(m)  ((ULONG)&(((OS2IDirectDrawSurface *)0x1000)->m) - 0x1000)
+
+inline OS2IDirectDrawSurface * SurfFromIface(LPVOID This)
+{
+  const ULONG slots[]  = { SURF_OFS(lpVtbl),    SURF_OFS(lpVtbl2),
+                           SURF_OFS(lpIfaceV3), SURF_OFS(lpIfaceV4),
+                           SURF_OFS(lpIfaceV7) };
+  const ULONG tables[] = { SURF_OFS(Vtbl2), SURF_OFS(Vtbl3),
+                           SURF_OFS(Vtbl),  SURF_OFS(Vtbl7) };
+  if(This == NULL) return NULL;
+
+  ULONG vt = *(ULONG *)This;
+  for(int i = 0; i < (int)(sizeof(slots)/sizeof(slots[0])); i++)
+  {
+    ULONG obj = (ULONG)This - slots[i];
+    for(int j = 0; j < (int)(sizeof(tables)/sizeof(tables[0])); j++)
+      if(vt == obj + tables[j])
+        return (OS2IDirectDrawSurface *)obj;
+  }
+  return (OS2IDirectDrawSurface *)This;
+}
 
 
 HRESULT  WIN32API SurfQueryInterface(THIS, REFIID riid, LPVOID FAR * ppvObj);
@@ -314,6 +393,16 @@ HRESULT  WIN32API SurfGetPrivateData(THIS, REFGUID, LPVOID, LPDWORD);
 HRESULT  WIN32API SurfFreePrivateData(THIS, REFGUID);
 HRESULT  WIN32API SurfGetUniquenessValue(THIS, LPDWORD);
 HRESULT  WIN32API SurfChangeUniquenessValue(THIS);
+HRESULT  WIN32API SurfUnlockInt(THIS, LPVOID);
+HRESULT  WIN32API SurfUnlock4Int(THIS, LPRECT);
+HRESULT  WIN32API SurfReleaseDCInt(THIS, HDC);
+HRESULT  WIN32API SurfBlt4Int(THIS, LPRECT,LPDIRECTDRAWSURFACE4, LPRECT,DWORD, LPDDBLTFX);
+HRESULT  WIN32API SurfBltFast4Int(THIS, DWORD,DWORD,LPDIRECTDRAWSURFACE4, LPRECT,DWORD);
+HRESULT  SurfStretchBlt(OS2IDirectDrawSurface *, LPRECT, OS2IDirectDrawSurface *, LPRECT);
+HRESULT  WIN32API SurfSetPriority(THIS, DWORD);
+HRESULT  WIN32API SurfGetPriority(THIS, LPDWORD);
+HRESULT  WIN32API SurfSetLOD(THIS, DWORD);
+HRESULT  WIN32API SurfGetLOD(THIS, LPDWORD);
 
 void __cdecl MoveRects(char* pBuffer, LPRECT lpDestRect, LPRECT lpSrcRect, int bbp, LONG lPitch);
 void __cdecl TransSRCBlit8(LPDDSURFACEDESC2 pDestDesc, LPDDSURFACEDESC2 pSrcDesc,  char *pAlpha, LPRECT lpSrcRect);
@@ -321,5 +410,14 @@ void __cdecl TransSRCBlit16(LPDDSURFACEDESC2 pDestDesc, LPDDSURFACEDESC2 pSrcDes
 void __cdecl TransSRCBlit24(LPDDSURFACEDESC2 pDestDesc, LPDDSURFACEDESC2 pSrcDesc,  char *pAlpha, LPRECT lpSrcRect);
 void __cdecl TransSRCBlit32(LPDDSURFACEDESC2 pDestDesc, LPDDSURFACEDESC2 pSrcDesc,  char *pAlpha, LPRECT lpSrcRect);
 
+
+// DDRAW_LOG statistics: where a game spends its time in DirectDraw
+enum { DDST_BLT, DDST_BLTPRIM, DDST_BLTFAST, DDST_BLTFASTPRIM, DDST_GETDC,
+       DDST_DCHOLD, DDST_RELDC, DDST_LOCK, DDST_COUNT };
+long long DDStatNow();
+void    DDStatAdd(int what, long long tStart);
+// per surface activity after a mode change (DDRAW_LOG diagnostics)
+enum { DDSA_LOCK, DDSA_BLTDST, DDSA_BLTSRC, DDSA_GETDC, DDSA_FAIL, DDSA_COUNT };
+void    DDSurfAct(void *surf, int kind, ULONG w, ULONG h, ULONG caps, LONG lockBottom);
 
 #endif

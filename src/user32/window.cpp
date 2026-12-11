@@ -52,8 +52,146 @@ extern "C" VOID WIN32API OdinFSCheckExt(const char *where, DWORD ra);
 #define DBG_LOCALLOG    DBG_window
 #include "dbglocal.h"
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+#include "winmouse.h"
 
 ODINDEBUGCHANNEL(USER32-WINDOW)
+
+/* V69: Word 95-only compatibility modal gate.  Keep the existing
+ * Office-created dialog and its internal Close button unchanged.  Word
+ * re-enables its OpusApp owner during customization setup; keep the owner
+ * disabled until the dialog is destroyed.  Never call native PM SetFocus. */
+static HWND w95_v69_customize = 0;
+static HWND w95_v69_owner = 0;
+/* V70: remember owner maximize state across Office dialogs. */
+static BOOL w95_v70_owner_was_maximized = FALSE;
+static void w95_v69_note(const char *phase, HWND hwnd)
+{
+    FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (f) {
+        fprintf(f, "V69 MODAL %s hwnd=%08lX dialog=%08lX owner=%08lX\n",
+                phase, (unsigned long)hwnd,
+                (unsigned long)w95_v69_customize,
+                (unsigned long)w95_v69_owner);
+        fclose(f);
+    }
+}
+
+/* V71: read-only modal-owner predicate for the native PM frame handler.
+ * Scope is only the Word 95 owner that was maximized BEFORE an Office dialog. */
+int word95_v71_preserve_max(HWND hwnd)
+{
+    return w95_v69_customize != 0 && w95_v69_owner == hwnd &&
+           w95_v70_owner_was_maximized;
+}
+
+/* V65: read-only Word 95 window-state transitions.
+ * In particular, identify WHO requests SW_RESTORE/SW_SHOWNORMAL for a maximized owner
+ * as the modal Options dialog opens.  This is not a global window-state workaround. */
+static int w95_v65_window_process(void)
+{
+    char path[260];
+    const char *n;
+    if (!GetModuleFileNameA(NULL, path, sizeof(path))) return 0;
+    n = strrchr(path, '\\');
+    if (!n) n = strrchr(path, '/');
+    return lstrcmpiA(n ? n+1 : path, "WINWORD.EXE") == 0;
+}
+static void w95_v65_window_trace(const char *kind, HWND hwnd, int cmd,
+                                 DWORD before, DWORD after, unsigned long flags,
+                                 int result)
+{
+    FILE *f;
+    if (!w95_v65_window_process()) return;
+    /* Log meaningful main-window transitions and toolbar/dialog visibility only. */
+    {
+        char klass[100];
+        if (!IsWindow(hwnd)) return;
+        klass[0] = 0;
+        GetClassNameA(hwnd, klass, sizeof(klass));
+        if (lstrcmpiA(klass, "OpusApp") && lstrcmpiA(klass, "ToolbarWindow32") &&
+            strncmp(klass, "bosa_sdm_", 9)) return;
+        if (before == after && cmd == 0 && strncmp(klass, "bosa_sdm_", 9)) return;
+    }
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 %s hwnd=%08lX cmd=%d flags=%08lX before=%08lX after=%08lX result=%d\n",
+            kind, (unsigned long)hwnd, cmd, flags, (unsigned long)before,
+            (unsigned long)after, result);
+    fclose(f);
+}
+
+/* V65: record Office dialog creation together with the main-window state. */
+static void w95_v65_dialog_create(const char *phase, const char *klass,
+                                   HWND owner, DWORD style, DWORD exstyle)
+{
+    FILE *f;
+    HWND mainWnd;
+    if (!w95_v65_window_process()) return;
+    if (!klass || strncmp(klass, "bosa_sdm_", 9)) return;
+    mainWnd = FindWindowA("OpusApp", NULL);
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 DIALOG %s class=%s owner=%08lX style=%08lX exstyle=%08lX "
+               "main=%08lX mainstyle=%08lX max=%d\n", phase, klass,
+            (unsigned long)owner, (unsigned long)style, (unsigned long)exstyle,
+            (unsigned long)mainWnd,
+            mainWnd ? (unsigned long)GetWindowLongA(mainWnd,GWL_STYLE) : 0UL,
+            mainWnd ? !!(GetWindowLongA(mainWnd,GWL_STYLE)&WS_MAXIMIZE) : -1);
+    fclose(f);
+}
+
+
+
+/* V65: capture dialog child creation and API lifetime without altering behavior. */
+static void w95_v65_create_event(const char *phase, LPCSTR klass,
+                                  HWND parent, HWND hwnd, DWORD style)
+{
+    FILE *f;
+    char parentClass[96];
+    int office = 0;
+    if (!w95_v65_window_process()) return;
+    parentClass[0] = 0;
+    if (parent && IsWindow(parent))
+        GetClassNameA(parent, parentClass, sizeof(parentClass));
+    if (klass && ((unsigned long)klass > 0xFFFFUL)) {
+        if (!strncmp(klass, "bosa_sdm_", 9) || !strncmp(klass, "sa_sdm_", 7) ||
+            !strncmp(klass, "_sdm_", 5)) office = 1;
+    }
+    if (!office && strncmp(parentClass, "bosa_sdm_", 9) &&
+        strncmp(parentClass, "sa_sdm_", 7) && strncmp(parentClass, "_sdm_", 5)) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 CREATE %s class=%s parentClass=%s parent=%08lX hwnd=%08lX style=%08lX error=%lu\n",
+            phase, klass && ((unsigned long)klass > 0xFFFFUL) ? klass : "(atom)",
+            parentClass, (unsigned long)parent, (unsigned long)hwnd,
+            (unsigned long)style, (unsigned long)GetLastError());
+    fclose(f);
+}
+
+/* V65: trace Word focus/activation paths after toolbar Customize command.
+ * Read-only, no modifications to native focus/activation behavior. */
+static void w95_v65_focus_event(const char *phase, HWND hwnd, unsigned long arg,
+                                 unsigned long result)
+{
+    FILE *f;
+    char klass[96];
+    if (!w95_v65_window_process()) return;
+    klass[0] = 0;
+    if (hwnd && IsWindow(hwnd)) GetClassNameA(hwnd, klass, sizeof(klass));
+    if (lstrcmpiA(klass, "OpusApp") && strncmp(klass, "bosa_sdm_", 9) &&
+        strncmp(klass, "_sdm_", 5) && lstrcmpiA(klass, "OpusFedt") &&
+        lstrcmpiA(klass, "ScrollBar")) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 FOCUS %s hwnd=%08lX class=%s arg=%08lX result=%08lX\n",
+            phase, (unsigned long)hwnd, klass, arg, result);
+    fclose(f);
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +223,8 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
     /* message-only windows (HWND_MESSAGE parent) are plain hidden top-level windows here */
     if(parent == (HWND)-3) parent = 0;
 
+    w95_v65_create_event("ENTER", className, parent, 0, style);
+
     /* Find the class atom */
     if (!(classAtom = GlobalFindAtomA(className)))
     {
@@ -105,6 +245,31 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
       className = tmpClass;
     }
 
+    /* V68 Word 95-only workaround: the PM titlebar close (X) invokes a
+     * failing activation/teardown path for the Office Customize window.
+     * Odin maps WS_SYSMENU to native FCF_CLOSEBUTTON (oslibwin.cpp), so
+     * remove that flag only for this particular Office window.  The in-dialog
+     * Close button, focus behavior, and Word menus remain unchanged.
+     * OS/2 also omits the system-menu icon for this one window. */
+    if (w95_v65_window_process() && parent && HIWORD(className) &&
+        !strncmp(className, "bosa_sdm_", 9)) {
+        char v68owner[64];
+        v68owner[0] = 0;
+        if (IsWindow(parent)) GetClassNameA(parent, v68owner, sizeof(v68owner));
+        if (!lstrcmpiA(v68owner, "OpusApp")) {
+            DWORD v68oldstyle = style;
+            style &= ~WS_SYSMENU;
+            FILE *v68f = fopen("Z:\\WORD95_TEST.LOG", "a");
+            if (!v68f) v68f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            if (v68f) {
+                fprintf(v68f, "V68 CUSTOMIZE TITLEBAR_X_REMOVED old=%08lX new=%08lX owner=%08lX\n",
+                        (unsigned long)v68oldstyle, (unsigned long)style,
+                        (unsigned long)parent);
+                fclose(v68f);
+            }
+        }
+    }
+    w95_v65_dialog_create("BEFORE", className, parent, style, exStyle);
     /* Create the window */
     cs.lpCreateParams = data;
     cs.hInstance      = instance;
@@ -167,6 +332,38 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
     }
     HWND hwnd = window->getWindowHandle();
     OdinTraceExt("CREATEWIN", (DWORD)hwnd, style);
+    /* V65: distinguish successful Win32 window construction from any
+       later Office dialog initialization failure. */
+    if (w95_v65_window_process() && !strncmp(className, "bosa_sdm_", 9)) {
+        FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
+        if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        if (f) {
+            fprintf(f,"V66 OFFICE CREATE RETURN hwnd=%08lX class=%s parent=%08lX lastError=%lu\n",
+                    (unsigned long)hwnd, className, (unsigned long)parent,
+                    (unsigned long)GetLastError());
+            fclose(f);
+        }
+    }
+    if (hwnd && w95_v65_window_process() && HIWORD(className) &&
+        !strncmp(className, "bosa_sdm_", 9) && parent) {
+        char v69klass[64];
+        v69klass[0] = 0;
+        if (IsWindow(parent)) GetClassNameA(parent, v69klass, sizeof(v69klass));
+        if (!lstrcmpiA(v69klass, "OpusApp")) {
+            w95_v69_customize = hwnd;
+            w95_v69_owner = parent;
+            /* Read only at creation: native PM later clears the WS_MAXIMIZE
+               bit when Office's dialog is activated. Do not interfere with
+               PM message processing or alter the dialog itself. */
+            w95_v70_owner_was_maximized =
+                (GetWindowLongA(parent, GWL_STYLE) & WS_MAXIMIZE) != 0;
+            w95_v69_note(w95_v70_owner_was_maximized ?
+                         "V70_OWNER_SNAPSHOT_MAX" : "V70_OWNER_SNAPSHOT_NORMAL", parent);
+            w95_v69_note("DIALOG_CREATED", hwnd);
+        }
+    }
+    w95_v65_create_event("RETURN", className, parent, hwnd, style);
+    w95_v65_dialog_create("AFTER", className, parent, style, exStyle);
 
     // set myself as last active popup / window
     window->setLastActive( hwnd );
@@ -301,7 +498,32 @@ BOOL WIN32API DestroyWindow(HWND  hwnd)
         return 0;
     }
     OdinTraceExt("DESTROYWIN", (DWORD)hwnd, 0);
+    w95_v65_window_trace("DestroyWindow/ENTER", hwnd, 0, window->getStyle(),
+                          window->getStyle(), 0, -1);
+    /* Snapshot before destruction; do not dereference window afterward. */
+    BOOL v69_release_owner = (w95_v69_customize && hwnd == w95_v69_customize);
+    HWND v69_owner_to_release = v69_release_owner ? w95_v69_owner : 0;
     ret = window->DestroyWindow();
+    if (v69_release_owner && ret) {
+        w95_v69_note("DIALOG_DESTROYED", hwnd);
+        w95_v69_customize = 0;
+        w95_v69_owner = 0;
+        w95_v70_owner_was_maximized = FALSE;
+        if (v69_owner_to_release && IsWindow(v69_owner_to_release)) {
+            EnableWindow(v69_owner_to_release, TRUE);
+            w95_v69_note("OWNER_REENABLED", v69_owner_to_release);
+        }
+    }
+    /* Do not dereference the destroyed window: its object may be gone. */
+    if (w95_v65_window_process()) {
+        FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
+        if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        if (f) {
+            fprintf(f, "V66 DESTROY API RETURN hwnd=%08lX result=%d lastError=%lu\n",
+                    (unsigned long)hwnd, ret, (unsigned long)GetLastError());
+            fclose(f);
+        }
+    }
     RELEASE_WNDOBJ(window);
     return ret;
 }
@@ -312,6 +534,7 @@ HWND WIN32API SetActiveWindow(HWND hwnd)
   Win32BaseWindow *window;
   HWND             hwndActive;
 
+    w95_v65_focus_event("SetActiveWindow/ENTER", hwnd, 0, 0);
     window = Win32BaseWindow::GetWindowFromHandle(hwnd);
     if(!window) {
         dprintf(("SetActiveWindow, window %x not found", hwnd));
@@ -328,6 +551,7 @@ HWND WIN32API SetActiveWindow(HWND hwnd)
       dprintf(("support for last active popup incorrectly implemented"));
     }
 
+    w95_v65_focus_event("SetActiveWindow/LEAVE", hwnd, 0, (unsigned long)hwndActive);
     RELEASE_WNDOBJ(window);
     return hwndActive;
 }
@@ -510,8 +734,18 @@ BOOL WIN32API EnableWindow(HWND hwnd, BOOL fEnable)
         SetLastError(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
+    w95_v65_focus_event("EnableWindow/ENTER", hwnd, (unsigned long)fEnable, 0);
     dprintf(("EnableWindow %x %d", hwnd, fEnable));
-    fEnabled = window->EnableWindow(fEnable);
+    /* V69: modal safety gate, only for a live Word 95 Customize window.
+       No other Office dialogs or native PM focus paths are modified. */
+    if (fEnable && w95_v69_owner == hwnd && w95_v69_customize &&
+        IsWindow(w95_v69_customize)) {
+        w95_v69_note("OWNER_ENABLE_SUPPRESSED", hwnd);
+        fEnabled = window->EnableWindow(FALSE);
+    } else {
+        fEnabled = window->EnableWindow(fEnable);
+    }
+    w95_v65_focus_event("EnableWindow/LEAVE", hwnd, (unsigned long)fEnable, (unsigned long)fEnabled);
     RELEASE_WNDOBJ(window);
     return fEnabled;
 }
@@ -587,6 +821,9 @@ BOOL WIN32API ShowWindow(HWND hwnd, INT nCmdShow)
         return 0;
     }
 
+    DWORD v39Before = window->getStyle();
+    w95_v65_window_trace("ShowWindow/ENTER", hwnd, nCmdShow, v39Before, v39Before, 0, -1);
+
     //PF Start PM restoration routine first if we restore from icon
     //so all internal PM logic will work - this routine will always
     //lead to ShowWindow(SW_RESTORE)
@@ -598,6 +835,8 @@ BOOL WIN32API ShowWindow(HWND hwnd, INT nCmdShow)
     }
     else
         ret = window->ShowWindow(nCmdShow);
+    w95_v65_window_trace("ShowWindow/LEAVE", hwnd, nCmdShow, v39Before,
+                         window->getStyle(), 0, ret);
     RELEASE_WNDOBJ(window);
     return ret;
 }
@@ -642,7 +881,66 @@ BOOL WIN32API SetWindowPos(HWND hwnd, HWND hwndInsertAfter, INT x,
     }
     dprintf(("SetWindowPos %x %x x=%d y=%d cx=%d cy=%d %x", hwnd, hwndInsertAfter, x, y, cx, cy, fuFlags));
     OdinTraceExt("SETWINPOS", (DWORD)hwnd, fuFlags);
+    {
+        // stretched DirectDraw game: the game sizes its window to the screen
+        // size it sees (the game mode, e.g. 640x480); give it the real screen,
+        // DDRAW stretches the picture into it (FS95 "640 X 480").
+        LONG gw, gh;
+        if(!(fuFlags & SWP_NOSIZE) && DDGetGameSize((ULONG)hwnd, &gw, &gh) &&
+           cx == gw && cy == gh && x == 0 && y == 0 && DD_CALLER_IS_APP())
+        {
+            cx = GetSystemMetrics(SM_CXSCREEN);
+            cy = GetSystemMetrics(SM_CYSCREEN);
+            dprintf(("SetWindowPos: game size %dx%d -> screen %dx%d", gw, gh, cx, cy));
+        }
+    }
+    DWORD v39Before = window->getStyle();
+    w95_v65_window_trace("SetWindowPos/ENTER", hwnd, 0, v39Before, v39Before, fuFlags, -1);
+    /* V66 controlled experiment: customization dialog already becomes visible
+     * with the V59 focus bypass. The final trace stopped inside a pure
+     * z-order SetWindowPos (SWP_NOSIZE|SWP_NOMOVE = 0x03).
+     * Suppress only that one call for Word 95's APPWINDOW Office dialog.
+     * This is deliberately NOT a general SetWindowPos fix. */
+    if (w95_v65_window_process() && fuFlags == (SWP_NOSIZE | SWP_NOMOVE) &&
+        (GetWindowLongA(hwnd, GWL_EXSTYLE) & 0x400L)) {
+        char v65klass[96];
+        v65klass[0] = 0;
+        GetClassNameA(hwnd, v65klass, sizeof(v65klass));
+        if (!strncmp(v65klass, "bosa_sdm_", 9)) {
+            w95_v65_window_trace("SetWindowPos/CUSTOMIZE_ZORDER_BYPASS", hwnd,
+                                 0, v39Before, v39Before, fuFlags, 1);
+            RELEASE_WNDOBJ(window);
+            return TRUE;
+        }
+    }
+    /* V66 experiment: V63 died during a second customization-dialog
+     * SetWindowPos with flags=SWP_NOSIZE (0x01), after WM_WINDOWPOSCHANGING
+     * had returned. Record the requested geometry and skip exactly this
+     * path for the same Office top-level window to isolate the failure.
+     * Moving the dialog may therefore be visually disabled in this build.
+     * Do NOT generalize to ordinary dialogs or other flags. */
+    if (w95_v65_window_process() && fuFlags == SWP_NOSIZE &&
+        (GetWindowLongA(hwnd, GWL_EXSTYLE) & 0x400L)) {
+        char v65klass[96];
+        v65klass[0] = 0;
+        GetClassNameA(hwnd, v65klass, sizeof(v65klass));
+        if (!strncmp(v65klass, "bosa_sdm_", 9)) {
+            FILE *v65f = fopen("Z:\\WORD95_TEST.LOG", "a");
+            if (!v65f) v65f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            if (v65f) {
+                fprintf(v65f, "V66 CUSTOMIZE SWP_NOSIZE requested after=%08lX x=%d y=%d cx=%d cy=%d flags=%08lX\n",
+                        (unsigned long)hwndInsertAfter, x, y, cx, cy,
+                        (unsigned long)fuFlags);
+                fclose(v65f);
+            }
+            w95_v65_window_trace("SetWindowPos/CUSTOMIZE_MOVE_BYPASS", hwnd,
+                                 0, v39Before, v39Before, fuFlags, 1);
+            RELEASE_WNDOBJ(window);
+            return TRUE;
+        }
+    }
     BOOL ret = window->SetWindowPos(hwndInsertAfter, x, y, cx, cy, fuFlags);
+    w95_v65_window_trace("SetWindowPos/LEAVE", hwnd, 0, v39Before, window->getStyle(), fuFlags, ret);
     RELEASE_WNDOBJ(window);
     return ret;
 }
@@ -665,7 +963,12 @@ BOOL WIN32API SetWindowPlacement(HWND hwnd, const WINDOWPLACEMENT *winpos)
         return FALSE;
     }
     dprintf(("USER32: SetWindowPlacement %x %x", hwnd, winpos));
+    DWORD v39Before = window->getStyle();
+    w95_v65_window_trace("SetWindowPlacement/ENTER", hwnd, winpos->showCmd,
+                         v39Before, v39Before, winpos->flags, -1);
     BOOL ret = window->SetWindowPlacement((WINDOWPLACEMENT *)winpos);
+    w95_v65_window_trace("SetWindowPlacement/LEAVE", hwnd, winpos->showCmd,
+                         v39Before, window->getStyle(), winpos->flags, ret);
     RELEASE_WNDOBJ(window);
     return ret;
 }
@@ -837,7 +1140,9 @@ HWND WIN32API SetFocus(HWND hwnd)
  BOOL activate, ret;
  TEB *teb;
 
+    w95_v65_focus_event("SetFocus/ENTER", hwnd, 0, 0);
     dprintf(("SetFocus %x", hwnd));
+    w95_v65_focus_event("SetFocus/TEB", hwnd, 0, 0);
     teb = GetThreadTEB();
     if(teb == NULL) {
         DebugInt3();
@@ -863,22 +1168,27 @@ HWND WIN32API SetFocus(HWND hwnd)
 
     //SetFocus is not allowed for minimized or disabled windows (this window
     //or any parent)
+    w95_v65_focus_event("SetFocus/STYLE_BEGIN", hwnd, 0, 0);
     hwndTop = hwnd;
     for (;;)
     {
         HWND parent;
 
         LONG style = GetWindowLongW( hwndTop, GWL_STYLE );
+        w95_v65_focus_event("SetFocus/STYLE", hwnd, (unsigned long)hwndTop, (unsigned long)style);
         if (style & (WS_MINIMIZE | WS_DISABLED)) {
             dprintf(("SetFocus, %x not allowed on minimized or disabled window (%x)", hwnd, style));
             return 0;
         }
         parent = GetAncestor(hwndTop, GA_PARENT);
+        w95_v65_focus_event("SetFocus/PARENT", hwnd, (unsigned long)hwndTop, (unsigned long)parent);
         if (!parent || parent == GetDesktopWindow()) break;
         hwndTop = parent;
     }
 
+    w95_v65_focus_event("SetFocus/GET_WND", hwnd, 0, 0);
     window = Win32BaseWindow::GetWindowFromHandle(hwnd);
+    w95_v65_focus_event("SetFocus/GOT_WND", hwnd, 0, (unsigned long)window);
     if(!window) {
         dprintf(("SetFocus, window %x not found", hwnd));
         //Note: last error not set (NT4, SP6), returns current focus window
@@ -887,32 +1197,92 @@ HWND WIN32API SetFocus(HWND hwnd)
     }
 
     hwnd_O = window->getOS2WindowHandle();
+    w95_v65_focus_event("SetFocus/OS2_HANDLE", hwnd, (unsigned long)hwnd_O, 0);
     lastFocus = OSLibWinQueryFocus (OSLIB_HWND_DESKTOP);
+    w95_v65_focus_event("SetFocus/OLD_OS2", hwnd, (unsigned long)lastFocus, 0);
 
     hwndTopParent = window->GetTopParent();
     activate = FALSE;
     lastFocus_W = OS2ToWin32Handle(lastFocus);
+    w95_v65_focus_event("SetFocus/OLD_WIN32", hwnd, (unsigned long)lastFocus_W, (unsigned long)hwndTopParent);
     if(lastFocus_W) {
          oldfocuswnd = Win32BaseWindow::GetWindowFromHandle(lastFocus_W);
-         if(lastFocus_W != hwnd && hwndTopParent != oldfocuswnd->GetTopParent()) {
+         w95_v65_focus_event("SetFocus/OLD_OBJ", hwnd, (unsigned long)lastFocus_W, (unsigned long)oldfocuswnd);
+         if(!oldfocuswnd) {
+             /* An unmapped native focus handle must not be dereferenced. */
+             activate = TRUE;
+             w95_v65_focus_event("SetFocus/OLD_UNMAPPED", hwnd, (unsigned long)lastFocus_W, 0);
+         }
+         else if(lastFocus_W != hwnd && hwndTopParent != oldfocuswnd->GetTopParent()) {
             activate = TRUE;
          }
-         RELEASE_WNDOBJ(oldfocuswnd);
+         if(oldfocuswnd) RELEASE_WNDOBJ(oldfocuswnd);
     }
     else activate = TRUE;
 
     dprintf(("SetFocus %x (%x) -> %x (%x) act %d", lastFocus_W, lastFocus, hwnd, hwnd_O, activate));
 
+    w95_v65_focus_event("SetFocus/HOOK_ENTER", hwnd, (unsigned long)lastFocus_W, (unsigned long)activate);
     if(HOOK_CallHooksA(WH_CBT, HCBT_SETFOCUS, hwnd, (LPARAM)lastFocus_W)) {
         dprintf(("hook cancelled SetFocus call!"));
         RELEASE_WNDOBJ(window);
         return 0;
     }
 
+    w95_v65_focus_event("SetFocus/HOOK_RETURN", hwnd, 0, 0);
     if(!IsWindow(hwnd)) return FALSE;       //abort if window destroyed
 
+    /* V66 isolated experiment: Word 95 Toolbar > Customize creates an Office
+     * top-level dialog with WS_EX_APPWINDOW (0x400).  On this dialog alone,
+     * native PM focus transfer did not return in V58; other Office dialogs
+     * with exstyle 0x1 focus normally.  Skip only this one native PM call to
+     * establish whether the exception is inside PM's synchronous focus path.
+     * This is NOT a general focus implementation or confirmed repair. */
+    if (w95_v65_window_process() && (GetWindowLongA(hwnd, GWL_EXSTYLE) & 0x400L)) {
+        char w95klass[96];
+        w95klass[0] = 0;
+        GetClassNameA(hwnd, w95klass, sizeof(w95klass));
+        if (!strncmp(w95klass, "bosa_sdm_", 9)) {
+            /* V65: V60 behavior restored. Before intentionally avoiding the
+             * crashing native focus transfer, log the Windows owner / parent
+             * relationship and current Win32 activation state. No focus or
+             * z-order changes are made by this diagnostic block. */
+            {
+                FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
+                if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+                if (f) {
+                    fprintf(f, "V66 CUSTOMIZE CONTEXT hwnd=%08lX owner=%08lX parent=%08lX "
+                               "native=%08lX oldNative=%08lX oldWin=%08lX "
+                               "active=%08lX foreground=%08lX enabled=%d "
+                               "style=%08lX exstyle=%08lX activate=%d\n",
+                            (unsigned long)hwnd,
+                            (unsigned long)GetWindow(hwnd, GW_OWNER),
+                            (unsigned long)GetParent(hwnd),
+                            (unsigned long)hwnd_O, (unsigned long)lastFocus,
+                            (unsigned long)lastFocus_W,
+                            (unsigned long)GetActiveWindow(),
+                            (unsigned long)GetForegroundWindow(),
+                            (int)IsWindowEnabled(hwnd),
+                            (unsigned long)GetWindowLongA(hwnd, GWL_STYLE),
+                            (unsigned long)GetWindowLongA(hwnd, GWL_EXSTYLE),
+                            (int)activate);
+                    fclose(f);
+                }
+            }
+            w95_v65_focus_event("SetFocus/CUSTOMIZE_PM_BYPASS", hwnd,
+                               (unsigned long)hwnd_O, (unsigned long)lastFocus_W);
+            RELEASE_WNDOBJ(window);
+            fIgnoreKeystrokes = FALSE;
+            w95_v65_focus_event("SetFocus/LEAVE_BYPASS", hwnd, 0,
+                               (unsigned long)lastFocus_W);
+            return lastFocus_W;
+        }
+    }
+
     //NOTE: Don't always activate the window or else the z-order will be changed!!
+    w95_v65_focus_event("SetFocus/PM_ENTER", hwnd, (unsigned long)hwnd_O, (unsigned long)activate);
     ret = (OSLibWinSetFocus(OSLIB_HWND_DESKTOP, hwnd_O, activate)) ? lastFocus_W : 0;
+    w95_v65_focus_event("SetFocus/PM_RETURN", hwnd, (unsigned long)lastFocus_W, (unsigned long)ret);
     RELEASE_WNDOBJ(window);
 
     //If keystrokes were ignored and focus is set to the old focus window, then
@@ -922,6 +1292,7 @@ HWND WIN32API SetFocus(HWND hwnd)
         SendMessageA(lastFocus_W, WM_SETFOCUS, 0, 0);
     }
     fIgnoreKeystrokes = FALSE;
+    w95_v65_focus_event("SetFocus/LEAVE", hwnd, 0, (unsigned long)ret);
     return ret;
 }
 //******************************************************************************
@@ -1028,6 +1399,12 @@ BOOL WIN32API GetWindowRect(HWND hwnd, PRECT pRect)
          MapWindowPoints(window->getParent()->getWindowHandle(), 0, (PPOINT)pRect, 2);
     }
     RELEASE_WNDOBJ(window);
+    {
+        LONG gw, gh;
+        if(hwnd != HWND_DESKTOP && DDGetGameSize((ULONG)hwnd, &gw, &gh) && DD_CALLER_IS_APP()) {
+            pRect->left = 0; pRect->top = 0; pRect->right = gw; pRect->bottom = gh;
+        }
+    }
     dprintf(("GetWindowRect %x (%d,%d) (%d,%d)", hwnd, pRect->left, pRect->top, pRect->right, pRect->bottom));
     return TRUE;
 }
@@ -1152,8 +1529,10 @@ int WIN32API InternalGetWindowText(HWND hwnd,
 BOOL WIN32API SetForegroundWindow(HWND hwnd)
 {
     dprintf((" SetForegroundWindow %x", hwnd));
-
-    return SetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    w95_v65_focus_event("SetForegroundWindow/ENTER", hwnd, 0, 0);
+    BOOL v65ret = SetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    w95_v65_focus_event("SetForegroundWindow/LEAVE", hwnd, 0, (unsigned long)v65ret);
+    return v65ret;
 }
 //******************************************************************************
 //******************************************************************************
@@ -1174,6 +1553,13 @@ BOOL WIN32API GetClientRect( HWND hwnd,  PRECT pRect)
         return FALSE;
     }
     window->getClientRect(pRect);
+    {
+        // stretched DirectDraw game: its window "is" the game resolution
+        LONG gw, gh;
+        if(DDGetGameSize((ULONG)hwnd, &gw, &gh) && DD_CALLER_IS_APP()) {
+            pRect->left = 0; pRect->top = 0; pRect->right = gw; pRect->bottom = gh;
+        }
+    }
     dprintf(("GetClientRect of %X returned (%d,%d) (%d,%d)\n", hwndWin32, pRect->left, pRect->top, pRect->right, pRect->bottom));
     RELEASE_WNDOBJ(window);
     return TRUE;

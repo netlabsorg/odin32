@@ -19,9 +19,26 @@ OLE32OS2=OLE32
 WNETAP32=NETAPI32
 
 [ODINSYSTEM]
+DisplayChangeRestart=0  (default = 1)
+Odin cannot change the screen mode. With 1, ChangeDisplaySettings answers
+DISP_CHANGE_RESTART for a mode other than the desktop (like Windows 95 when
+a mode cannot be set on the fly); games then use DirectDraw SetDisplayMode,
+which DiveBlit stretches to the whole screen (FS95 "640 X 480" needs
+DirectDraw=1 in [MAIN] of FLTSIM95.CFG). 0 = old behaviour (fake success).
+
+DIBAlwaysMapped=0  (default = 1)
+Keeps the memory of DIB sections always readable/writable, like Windows.
+0 = old Odin behaviour (write protected, changes detected by exceptions);
+that kills programs that use ESP as a register while drawing (FS95).
+
 HIGHMEM=0      (default = 1)
 Turns off high memory usage in Odin. Useful for Warp 4 (>fp12) systems
 that still use the old 16 bits TCPIP stack.
+
+LogPixels=120  (default = font resolution of the OS/2 display driver)
+Font resolution (dpi) the Win32 programs see on the screen, like the
+"large fonts" setting of Windows (96 = small, 120 = large, 144 = 150%).
+Text and dialogs of Win32 programs get bigger. Printers are not affected.
 
 OS2Look=1      (default = 0)
 Creates OS/2 Titlebar, system menu & min/max/close buttons. Also overrides
@@ -29,14 +46,26 @@ UseWinColors option (uses OS/2 colors).
 NOTE: Can interfere with windows applications that draw their own custom
       titlebar. (e.g. RealPlayer)
 
+[DEVDIRECTORIES]
+WINDOWS=<path>    Windows directory of the Win32 programs (setups put their
+                  DLLs into its SYSTEM subfolder, WIN.INI etc. into it).
+                  Default: <drive of KERNEL32.DLL>:\ODINWIN. The folders
+                  WINDOWS, SYSTEM, FONTS and TEMP are created automatically.
+                  Odin's own DLLs (KERNEL32, DDRAW, ...) are always loaded
+                  from Odin's folder, even if a setup copied old versions
+                  into SYSTEM. SET ODIN_COMPAT_WINDIR=<path> overrides this.
+
 [WinVersion]
 Version=Win98        -> Windows 98
 Version=WinME        -> Windows ME
 Version=NT40         -> Windows NT4  SP6 
-Version=Win2000      -> Windows 2000 SP2 (default)
+Version=Win2000      -> Windows 2000 SP2
 Version=WinXP        -> Windows XP
 Version=WinXPSP3     -> Windows XP SP3
 Used to override the version Odin reports to the application.
+Without this key Odin reports Windows 98 to programs whose EXE was linked
+before 2000 (made for Windows 95/98; some setups refuse NT, e.g. Need for
+Speed 3) and Windows XP SP3 to newer ones.
 
 [TWAIN]
 TwainIF         values 1,2,3 (default=1)
@@ -49,7 +78,28 @@ Windows         Windows codepage (i.e. 1251 for Cyrillic)
 Display         Display codepage (i.e. 1251 for Cyrillic)
 
 [DirectDraw]
-Fullscreen=[1|0]  Use/don't use fullscreen DirectDraw
+Fullscreen=[1|0]  Use/don't use fullscreen DirectDraw (old SVGA mode switching)
+DiveBlit=[1|0]    Never write to the video memory directly: games draw into
+                  system memory and DDRAW shows the primary surface in the
+                  game window with DiveBlitImage (colour conversion, scaling
+                  and clipping by DIVE). SetDisplayMode does not change the
+                  real screen mode. Also used automatically when DIVE gives
+                  no frame buffer address. (default = 1; 0 = old direct
+                  video memory access)
+DiveBlitInterval=n  DiveBlit: minimum milliseconds between two updates caused
+                  by Blt/BltFast to the primary surface (default = 16,
+                  0 = update on every call). Flip and Unlock always update.
+DiveBlitThread=[1|0]  DiveBlit: show the picture on an own thread, the game
+                  does not wait for it (default = 1)
+DiveBlitWindow=[1|0]  DiveBlit: run fullscreen games in a window with title
+                  bar, client area = game resolution (default = 0).
+                  EXPERIMENTAL: paint and mouse problems.
+                  SET DDRAW_WINDOW=1 or 0 overrides this setting.
+DiveBlitSwapRB=[1|0]  DiveBlit: use BGR instead of RGB for 24/32 bit modes,
+                  try this if red and blue are swapped (default = 0)
+GetDCMode=[0|1|2] GetDC on 8 bit surfaces: 0 = 8 bit DIB section (slow),
+                  1 = 32 bit DIB section, 2 = screen bitmap with a key
+                  colour, only the drawn pixels are copied back (default)
 
 [WINMM]
 DirectAudio=[1|0]   Use DirectAudio interface (if available) for wave playback

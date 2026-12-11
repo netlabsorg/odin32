@@ -112,6 +112,8 @@ const char * getWinmmMsg( MMRESULT result )
   return ret;
 }
 
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 /******************************************************************************/
 MMRESULT WINAPI midiConnect(HMIDI hMidiIn, HMIDIOUT hMidiOut, LPVOID pReserved)
 {
@@ -610,6 +612,7 @@ MMRESULT WINAPI midiOutGetID(HMIDIOUT hMidiOut,LPUINT puDeviceID)
 UINT WINAPI midiOutGetNumDevs()
 {
   UINT i = IRTMIDI->numOutInstances();
+  wmlog("WINMM: midiOutGetNumDevs -> %u", i);
   return i;
 }
 
@@ -690,6 +693,7 @@ MMRESULT WINAPI midiOutOpen(LPHMIDIOUT lphMidiOut, UINT uDeviceId,
   }
   else
     rc = MMSYSERR_BADDEVICEID;
+  wmlog("WINMM: midiOutOpen device %x flags %lx -> %u", uDeviceId, dwflags, rc);
   return rc;
 }
 
@@ -749,6 +753,11 @@ MMRESULT WINAPI midiOutSetVolume(HMIDIOUT hMidiOut, DWORD dwVolume)
 MMRESULT WINAPI midiOutShortMsg(HMIDIOUT hMidiOut, DWORD dwMsg)
 {
   dprintf(("WINMM:midiOutShortMsg(%X)\n", dwMsg ));
+  {
+    static ULONG cMsgs = 0;
+    if(++cMsgs <= 5 || (cMsgs % 1000) == 0)
+      wmlog("WINMM: midiOutShortMsg #%lu %lx", cMsgs, dwMsg);
+  }
   MMRESULT rc;
   MidiOut * midiOut = MidiOut::find( hMidiOut );
   if ( midiOut )

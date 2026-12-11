@@ -1288,7 +1288,14 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
     if(pERepRec->ExceptionNum != 0x80000001 &&
        (1 /*log every AV*/ || pERepRec->ExceptionInfo[1] < 0x10000)) {
         OdinTrace(fSEH ? "EXC-seh" : "EXC", NULL, pERepRec->ExceptionNum, pCtxRec ? pCtxRec->ctx_RegEip : 0);
-        if(pERepRec->ExceptionNum == XCPT_ACCESS_VIOLATION && pERepRec->ExceptionInfo[1] >= 0x10000 &&
+        if((pERepRec->ExceptionNum == 0xC0010001 || pERepRec->ExceptionNum == 0xC0010002 ||
+            pERepRec->ExceptionNum == 0xC0010003 || pERepRec->ExceptionNum == 0xC0000026) &&
+           !getenv("ODIN_TRACE_FULL")) {
+            //thread or process being terminated (TerminateThread, exit, unwind): one line only.
+            //The full dump took ~100 file writes in a thread that the program had just
+            //killed; NFS3 kills its movie thread and waits for it, so that stalled the game.
+        }
+        else if(pERepRec->ExceptionNum == XCPT_ACCESS_VIOLATION && pERepRec->ExceptionInfo[1] >= 0x10000 &&
            !getenv("ODIN_TRACE_FULL")) {
             //demand paging of image and mapped file pages: only the fault address (ODIN_TRACE_FULL=1 for the full dump)
             OdinTrace("EXC-info", NULL, pERepRec->ExceptionInfo[0], pERepRec->ExceptionInfo[1]);
@@ -1372,6 +1379,37 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
                 if(DosGetInfoBlocks(&tibT, &pibT) == 0 && tibT) {
                     OdinTrace("EXC-tid", NULL, tibT->tib_ptib2 ? tibT->tib_ptib2->tib2_ultid : 0, (DWORD)tibT->tib_pstack);
                     OdinTrace("EXC-stklim", NULL, (DWORD)tibT->tib_pstacklimit, (DWORD)tibT);
+                    // stack used up (XCPT_UNABLE_TO_GROW_STACK): count the
+                    // return addresses on the whole stack, the recursion that
+                    // ate it shows up as the most frequent ones
+                    if(pERepRec->ExceptionNum == 0x80010001) {
+                        OdinTrace("EXC-stkscan", NULL, (DWORD)tibT->tib_pstack, (DWORD)tibT->tib_pstacklimit);
+                        static DWORD aVal[64], aCnt[64];
+                        int nVal = 0, i, j;
+                        DWORD lo = (DWORD)tibT->tib_pstack, hi = (DWORD)tibT->tib_pstacklimit;
+                        ULONG cb, fl;
+                        for(DWORD a = lo; a + 4 <= hi; a += 0x1000) {
+                            cb = 0x1000; fl = 0;
+                            if(DosQueryMem((PVOID)a, &cb, &fl) || !(fl & PAG_COMMIT) || !(fl & PAG_READ) || (fl & PAG_GUARD))
+                                continue;
+                            for(DWORD *pd = (DWORD *)a; (DWORD)pd < a + 0x1000; pd++) {
+                                DWORD v = *pd;
+                                if(v < 0x00401000 || v >= 0x20000000) continue;
+                                for(i = 0; i < nVal && aVal[i] != v; i++);
+                                if(i < nVal) aCnt[i]++;
+                                else if(nVal < 64) { aVal[nVal] = v; aCnt[nVal++] = 1; }
+                            }
+                        }
+                        for(j = 0; j < 20; j++) {
+                            int best = -1;
+                            for(i = 0; i < nVal; i++)
+                                if(aCnt[i] > 2 && (best < 0 || aCnt[i] > aCnt[best])) best = i;
+                            if(best < 0) break;
+                            OdinTrace("EXC-stkhist", NULL, aVal[best], aCnt[best]);
+                            OdinTraceModule("EXC-stkhist-mod", aVal[best]);
+                            aCnt[best] = 0;
+                        }
+                    }
                 }
             }
             if(pCtxRec->ctx_RegEip < 0x10000) {         //jump to NULL: scan the stack for code addresses
@@ -1576,6 +1614,7 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
                     OdinTrace("EXC-nomap-mem", NULL, cbq, flq);
                 else
                     OdinTrace("EXC-nomap-nomem", NULL, pERepRec->ExceptionInfo[0], pERepRec->ExceptionInfo[1]);
+                Win32MemMapView::traceViews(pERepRec->ExceptionInfo[1]);
                 goto continueFail;
             }
 
@@ -1584,6 +1623,7 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
             goto continueFail;
         }
         BOOL ret = map->commitPage(pERepRec->ExceptionInfo[1], offset, fWriteAccess);
+        OdinTrace("EXC-mapcommit", NULL, pERepRec->ExceptionInfo[1], (offset & ~0xFFF) | (ret ? 1 : 0));
         map->Release();
         if(ret == TRUE)
             goto continueexecution;
@@ -1597,6 +1637,13 @@ continueFail:
         OdinTrace("EXC-unresolved", NULL, pERepRec->ExceptionInfo[1], pCtxRec->ctx_RegEip);
         OdinTraceModule("EXC-unresolved-mod", pCtxRec->ctx_RegEip);
         OdinTrace("EXC-unresolved-regs", NULL, pCtxRec->ctx_RegEsp, pCtxRec->ctx_RegEbp);
+        OdinTrace("EXC-unresolved-eax-ebx", NULL, pCtxRec->ctx_RegEax, pCtxRec->ctx_RegEbx);
+        OdinTrace("EXC-unresolved-ecx-edx", NULL, pCtxRec->ctx_RegEcx, pCtxRec->ctx_RegEdx);
+        OdinTrace("EXC-unresolved-esi-edi", NULL, pCtxRec->ctx_RegEsi, pCtxRec->ctx_RegEdi);
+        //raw stack words: return addresses of frameless code (OdinTraceModule names the module)
+        for(DWORD sp = pCtxRec->ctx_RegEsp, n = 0; n < 24 && !IsBadReadPtr((LPCVOID)sp, 4); sp += 4, n++) {
+            OdinTrace("EXC-unresolved-stk", NULL, sp, *(DWORD *)sp);
+        }
         for(DWORD fp = pCtxRec->ctx_RegEbp, fr = 0; fr < 8 && fp >= 0x10000 && !(fp & 3) && !IsBadReadPtr((LPCVOID)fp, 8); fr++) {
             OdinTraceModule("EXC-unresolved-frame", *(DWORD *)(fp + 4));
             if(*(DWORD *)fp <= fp) break;

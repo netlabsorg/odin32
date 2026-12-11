@@ -18,6 +18,7 @@
 #include <os2win.h>
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define CINTERFACE
@@ -32,6 +33,8 @@
 #include <misc.h>
 
 #include "DSVolume.h"
+
+void dslog(const char *fmt, ...);   // initterm.cpp (DSOUND_LOG)
 
 WAVEFORMATEX wfxDefaultPrimaryBuf = { WAVE_FORMAT_PCM,
                                       2,
@@ -395,12 +398,83 @@ HRESULT __stdcall SoundBufGetCurrentPosition(THIS_ LPDWORD lpdwCurrentPlayCursor
    OS2IDirectSoundBuffer *me = (OS2IDirectSoundBuffer *)This;
 
    dprintf(("DSOUND-OS2IDirectSoundBuffer::SoundBufGetCurrentPosition (buf=%X)", me));
+   // Windows accepts NULL for either cursor (EACSND.DLL of Need for Speed 3
+   // asks for the play cursor only); answering DSERR_INVALIDPARAM left its
+   // mixer without a position, so it never wrote any sound.
+   DWORD dwDummyPlay, dwDummyWrite;
+   if (lpdwCurrentPlayCursor  == NULL) lpdwCurrentPlayCursor  = &dwDummyPlay;
+   if (lpdwCurrentWriteCursor == NULL) lpdwCurrentWriteCursor = &dwDummyWrite;
    if ( me == NULL || lpdwCurrentPlayCursor == NULL || lpdwCurrentWriteCursor == NULL) {
      dprintf(("  Invalid parameters %d %d %d",me,lpdwCurrentPlayCursor,lpdwCurrentWriteCursor));
      return DSERR_INVALIDPARAM;
    }
 
    dprintf(("  PlayPos %d, WritePos %d", me->playpos, me->writepos));
+   {
+      static ULONG c = 0;
+      if (++c <= 30 || (c % 2000) == 0)
+      {
+         dslog("DSOUND: buffer %p GetCurrentPosition #%lu -> play %lu write %lu (%s)", me, c,
+               me->playpos, me->writepos, me->fPlaying ? "playing" : "stopped");
+         // diagnostics for RA95's VQA player (DSOUND_LOG only): its audio
+         // state hangs off the global at 0x69c450
+         if (getenv("DSOUND_RA95"))
+         {
+            ULONG *g = (ULONG *)0x69c450;
+            if (!IsBadReadPtr(g, 4) && *g && !IsBadReadPtr((void *)(*g + 8), 4))
+            {
+               ULONG  p  = *(ULONG *)(*g + 8);
+               ULONG *b  = (ULONG *)(p + 0x14);
+               if (p && !IsBadReadPtr(b, 0xd0))
+               {
+                  dslog("RA95-VQA: played(b4) %lu next(b0) %lu last(b8) %lu cur %lu nxt %lu cnt %lu rd %lu under %lu wpos(c4) %lu",
+                        b[0xb4/4], b[0xb0/4], b[0xb8/4], b[0x10/4], b[0x14/4], b[0x0c/4], b[0x28/4], b[0x30/4], b[0xc4/4]);
+                  short *fl = (short *)b[0x08/4];
+                  if (fl && !IsBadReadPtr(fl, 32))
+                     dslog("RA95-VQA: flags %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", fl[0], fl[1], fl[2], fl[3],
+                           fl[4], fl[5], fl[6], fl[7], fl[8], fl[9], fl[10], fl[11], fl[12], fl[13], fl[14], fl[15]);
+                  if (!IsBadReadPtr((void *)p, 0x6a0))
+                  {
+                     // frame buffer ring of the loader/drawer
+                     char  line[256];
+                     int   n = 0, i;
+                     ULONG fb = *(ULONG *)(p + 0x110);
+                     for(i = 0; i < 12 && fb && !IsBadReadPtr((void *)fb, 0x18); i++)
+                     {
+                        n += sprintf(line + n, " [%lu:%x]", *(ULONG *)(fb + 0x14), *(BYTE *)(fb + 0x10));
+                        fb = *(ULONG *)(fb + 0x0c);
+                        if(fb == *(ULONG *)(p + 0x110)) break;
+                     }
+                     line[n] = 0;
+                     dslog("RA95-VQA: frames%s drawn %ld f548 %ld c560 %lu ld %lu dr %lu fl %lx",
+                           line, *(LONG *)(p + 0x110 + 0x54c), *(LONG *)(p + 0x110 + 0x548),
+                           *(ULONG *)(p + 0x110 + 0x560), *(ULONG *)(p + 0x694), *(ULONG *)(p + 0x698),
+                           *(ULONG *)(p + 0x67c));
+                  }
+                  {
+                     // values GetTime (0x5b08f0) computed last time, and the
+                     // player config it scales with
+                     ULONG *gt = (ULONG *)0x69c420;
+                     ULONG  a  = *g;
+                     dslog("RA95-VQA: gettime prev %lu raw %ld time %ld last %ld play %lu cs %lu b8 %lu | g420 %lu g424 %ld",
+                           gt[(0x438-0x420)/4], (LONG)gt[(0x43c-0x420)/4], (LONG)gt[(0x440-0x420)/4],
+                           (LONG)gt[(0x428-0x420)/4], gt[(0x444-0x420)/4], gt[(0x448-0x420)/4],
+                           gt[(0x44c-0x420)/4], gt[0], (LONG)gt[1]);
+                     if (!IsBadReadPtr((void *)a, 0x80))
+                        dslog("RA95-VQA: cfg a34 %lu a38 %lu a3c %lx a40 %lx a44 %lx a6c %lu | wf ch %u bits %u rate %u ac %lu",
+                              *(ULONG *)(a + 0x34), *(ULONG *)(a + 0x38), *(ULONG *)(a + 0x3c),
+                              *(ULONG *)(a + 0x40), *(ULONG *)(a + 0x44), *(ULONG *)(a + 0x6c),
+                              *(USHORT *)((ULONG)b + 0x86), *(USHORT *)((ULONG)b + 0x92),
+                              *(USHORT *)((ULONG)b + 0x34), b[0xac/4]);
+                  }
+                  dslog("RA95-VQA: g41c %lu method %lu ofs %ld g468 %lu g470 %lu g474 %lu",
+                        *(ULONG *)0x69c41c, *(ULONG *)0x69c464, *(LONG *)0x69c46c, *(ULONG *)0x69c468,
+                        *(ULONG *)0x69c470, *(ULONG *)0x69c474);
+               }
+            }
+         }
+      }
+   }
    *lpdwCurrentPlayCursor  = me->playpos;
    *lpdwCurrentWriteCursor = me->writepos;
    return DS_OK;
@@ -475,6 +549,11 @@ HRESULT __stdcall SoundBufGetStatus(THIS_ LPDWORD lpdwStatus)
       return DSERR_INVALIDPARAM;
    }
 
+   {
+      static ULONG c = 0;
+      if (++c <= 40 || (c % 500) == 0)
+         dslog("DSOUND: buffer %p GetStatus #%lu -> %s", me, c, me->fPlaying ? "playing" : "stopped");
+   }
    if (me->fPlaying)
       if (me->fLoop)
          me->status |= DSBSTATUS_PLAYING | DSBSTATUS_LOOPING;
@@ -537,6 +616,12 @@ HRESULT __stdcall SoundBufLock(THIS_ DWORD dwWriteCursor, DWORD dwWriteBytes,
    }
 
    me->fLocked = TRUE;
+   {
+      static ULONG c = 0;
+      if (++c <= 40 || (c % 200) == 0)
+         dslog("DSOUND: buffer %p Lock #%lu at %lu, %lu bytes, flags %lx (play %lu)", me, c,
+               dwWriteCursor, dwWriteBytes, dwFlags, me->playpos);
+   }
 
    return DS_OK;
 }
@@ -552,6 +637,17 @@ HRESULT __stdcall SoundBufPlay(THIS_ DWORD dwRes1, DWORD dwRes2, DWORD dwFlags)
       dprintf(("  Invalid parms - me is NULL"));
       return DSERR_INVALIDPARAM;
    }
+
+   {
+      static ULONG cPlays = 0;
+      if(++cPlays <= 60 || (cPlays % 100) == 0)
+         dslog("DSOUND: buffer %p Play #%lu flags %lx (%d bit %lu Hz %d ch, %lu bytes)", me, cPlays, dwFlags,
+               me->lpfxFormat->wBitsPerSample, me->lpfxFormat->nSamplesPerSec,
+               me->lpfxFormat->nChannels, me->bufferdesc.dwBufferBytes);
+   }
+   // the mixer runs while the primary buffer plays: make sure it does
+   if (OS2IDirectSoundBuffer::primary)
+      OS2IDirectSoundBuffer::primary->Vtbl.fnPlay(OS2IDirectSoundBuffer::primary, 0, 0, DSBPLAY_LOOPING);
 
    if (!me->fPlaying) {
       me->frac     = 0;
@@ -583,6 +679,12 @@ HRESULT __stdcall SoundBufSetCurrentPosition(THIS_ DWORD dwNewPosition)
    dprintf(("DSOUND-OS2IDirectSoundBuffer::SoundBufSetCurrentPosition (buf=%X) to %d", me, dwNewPosition));
    if (me == NULL) {
       return DSERR_INVALIDPARAM;
+   }
+   {
+      static ULONG c = 0;
+      if (++c <= 40 || (c % 500) == 0)
+         dslog("DSOUND: buffer %p SetCurrentPosition #%lu %lu (%s)", me, c, dwNewPosition,
+               me->fPlaying ? "playing" : "stopped");
    }
    me->playpos   = dwNewPosition;
 
@@ -695,6 +797,11 @@ HRESULT __stdcall SoundBufStop(THIS  )
       return DSERR_INVALIDPARAM;
    }
 
+   {
+      static ULONG c = 0;
+      if (++c <= 40 || (c % 500) == 0)
+         dslog("DSOUND: buffer %p Stop #%lu", me, c);
+   }
    me->fPlaying = FALSE;
    me->status  &= ~(DSBSTATUS_PLAYING | DSBSTATUS_LOOPING);
 

@@ -25,6 +25,370 @@
 #define DBG_LOCALLOG	DBG_winproc
 #include "dbglocal.h"
 
+/* WORD95 V65: bracket selected window-procedure callbacks.
+ * Log the call BEFORE entering Office code and its actual return afterward.
+ * Only MSO95 teardown messages are bypassed for this experiment. */
+#include <stdio.h>
+static int w95_v65_interesting(UINT msg)
+{
+    return msg == WM_NCCREATE || msg == WM_CREATE || msg == WM_COMMAND || msg == WM_CLOSE ||
+           msg == WM_DESTROY || msg == WM_NCDESTROY || msg == WM_INITDIALOG ||
+           msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU ||
+           msg == WM_NOTIFY || msg == WM_INITMENUPOPUP || msg == WM_SYSCOMMAND ||
+           msg == WM_SIZE || msg == WM_STYLECHANGING || msg == WM_STYLECHANGED;
+}
+/* V65: do not log thousands of WS_VISIBLE-only changes.  Preserve
+ * the exact old/new styles when WS_MAXIMIZE changes. */
+static int w95_v65_style_transition(UINT msg, LPARAM lp)
+{
+    const STYLESTRUCT *ss;
+    if (msg != WM_STYLECHANGING && msg != WM_STYLECHANGED) return 1;
+    if (!lp) return 0;
+    ss = (const STYLESTRUCT *)lp;
+    return ((ss->styleOld ^ ss->styleNew) & WS_MAXIMIZE) != 0;
+}
+static int w95_v65_watched(HWND hwnd)
+{
+    char klass[100];
+    if (!IsWindow(hwnd)) return 0;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    return !lstrcmpiA(klass, "OpusApp") ||
+           !lstrcmpiA(klass, "ToolbarWindow32") ||
+           !strncmp(klass, "bosa_sdm_", 9);
+}
+static void w95_v65_msg(const char *phase, const char *api, WNDPROC func,
+                       HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                       LRESULT result, int winvalid, int kind)
+{
+    FILE *f;
+    if (!w95_v65_interesting(msg) || !w95_v65_style_transition(msg, lp) || !w95_v65_watched(hwnd)) return;
+    f=fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f=fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f,"V66 %s %s proc=%08lX hwnd=%08lX msg=%04X wp=%08lX lp=%08lX result=%08lX win=%d kind=%d\n",
+            phase, api, (unsigned long)func, (unsigned long)hwnd,
+            (unsigned)msg, (unsigned long)wp, (unsigned long)lp,
+            (unsigned long)result, winvalid, kind);
+    if ((msg == WM_STYLECHANGING || msg == WM_STYLECHANGED) && lp) {
+        const STYLESTRUCT *ss = (const STYLESTRUCT *)lp;
+        fprintf(f, "V66 STYLE MAX TRANSITION hwnd=%08lX old=%08lX new=%08lX changed=%08lX\n",
+                (unsigned long)hwnd, (unsigned long)ss->styleOld,
+                (unsigned long)ss->styleNew,
+                (unsigned long)(ss->styleOld ^ ss->styleNew));
+    }
+    fclose(f);
+}
+
+
+/* V65: Record the office command route, including windows whose class is not
+ * ToolbarWindow32. Only Word and actionable messages, capped to avoid log flood. */
+static void w95_v65_action(const char *phase, WNDPROC proc, HWND hwnd,
+                           UINT msg, WPARAM wp, LPARAM lp)
+{
+    static unsigned long total = 0;
+    char exe[260], klass[100];
+    const char *name;
+    HMODULE office;
+    unsigned long base, callback;
+    FILE *f;
+    int isOffice;
+    if (total >= 2500) return;
+    if (msg != WM_COMMAND && msg != WM_CONTEXTMENU && msg != WM_RBUTTONDOWN &&
+        msg != WM_RBUTTONUP && msg != WM_NOTIFY && msg != WM_INITMENUPOPUP &&
+        msg != WM_DESTROY && msg != WM_NCDESTROY && msg != WM_SYSCOMMAND)
+        return;
+    if (!GetModuleFileNameA(NULL, exe, sizeof(exe))) return;
+    name = strrchr(exe, '\\');
+    if (!name) name = strrchr(exe, '/');
+    if (lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE")) return;
+    office = GetModuleHandleA("MSO95.DLL");
+    base = (unsigned long)office;
+    callback = (unsigned long)proc;
+    isOffice = office && callback >= base && callback < base + 0x200000UL;
+    if (!IsWindow(hwnd)) return;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    /* Record all Office callbacks; on other windows focus on user actions. */
+    if (!isOffice && msg != WM_CONTEXTMENU && msg != WM_RBUTTONUP &&
+        msg != WM_COMMAND && msg != WM_INITMENUPOPUP &&
+        !(msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_RESTORE)) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    ++total;
+    fprintf(f, "V66 ACTION %s #%lu proc=%08lX mso=%d offset=%08lX hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX\n",
+            phase,total,callback,isOffice,isOffice ? callback-base : 0UL,
+            (unsigned long)hwnd,klass,(unsigned)msg,(unsigned long)wp,(unsigned long)lp);
+    fclose(f);
+}
+
+/* V65: focused toolbar route, without changing callback semantics.
+ * Capture the exact last ENTER if Office fails before a matching LEAVE.
+ * No pointer dereferencing of Office-owned structures. */
+static void w95_v65_toolbar_trace(const char *phase, const char *api,
+                                   WNDPROC proc, HWND hwnd, UINT msg,
+                                   WPARAM wp, LPARAM lp, LRESULT ret)
+{
+    static unsigned long seq = 0;
+    static int active = -1;
+    char exe[260], klass[128];
+    const char *name;
+    unsigned long ptr, base;
+    HMODULE mso;
+    FILE *f;
+    int toolbar, action, office, officeDialog;
+    if (active == -1) {
+        active = 0;
+        if (GetModuleFileNameA(NULL, exe, sizeof(exe))) {
+            name = strrchr(exe, '\\');
+            if (!name) name = strrchr(exe, '/');
+            if (!lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE")) active = 1;
+        }
+    }
+    if (active != 1 || seq >= 12000) return;
+    if (!IsWindow(hwnd)) {
+        /* On teardown, the handle may become invalid on LEAVE. */
+        if (msg != WM_DESTROY && msg != WM_NCDESTROY) return;
+        klass[0] = 0;
+    } else {
+        klass[0] = 0;
+        GetClassNameA(hwnd, klass, sizeof(klass));
+    }
+    toolbar = !strncmp(klass, "T3", 2) || !strncmp(klass, "Mso", 3) ||
+              !strncmp(klass, "mso", 3) || !strncmp(klass, "Tbd", 3);
+    officeDialog = !strncmp(klass, "bosa_sdm_", 9) ||
+                   !strncmp(klass, "sa_sdm_", 7) ||
+                   !strncmp(klass, "_sdm_", 5);
+    mso = GetModuleHandleA("MSO95.DLL");
+    base = (unsigned long)mso;
+    ptr = (unsigned long)proc;
+    office = mso && ptr >= base && ptr < base + 0x200000UL;
+    action = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+             msg == WM_CONTEXTMENU || msg == WM_COMMAND || msg == WM_NOTIFY ||
+             msg == WM_INITMENU || msg == WM_INITMENUPOPUP ||
+             msg == WM_ENTERMENULOOP || msg == WM_EXITMENULOOP ||
+             msg == WM_DESTROY || msg == WM_NCDESTROY ||
+             msg == WM_CREATE || msg == WM_NCCREATE ||
+             msg == WM_CLOSE || msg == WM_ACTIVATE ||
+             msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+             msg == WM_ENABLE || msg == WM_DRAWITEM || msg == WM_MEASUREITEM ||
+             msg == WM_INITDIALOG || msg == WM_SHOWWINDOW ||
+             msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED;
+    /* V65: trace every callback on the Office setup dialog, not just
+     * menu-related messages. Bounded by the sequence cap above. */
+    if (officeDialog) action = 1;
+    /* V65: Office's customization dialog creates its own editing controls.
+     * Trace callbacks in these controls, including non-menu messages,
+     * to find the last unrecovered callback before the process terminates. */
+    {
+        HWND parent = GetParent(hwnd);
+        char parentClass[128];
+        int childOfOffice = 0;
+        parentClass[0] = 0;
+        if (parent && IsWindow(parent)) {
+            GetClassNameA(parent, parentClass, sizeof(parentClass));
+            childOfOffice = !strncmp(parentClass, "bosa_sdm_", 9) ||
+                            !strncmp(parentClass, "_sdm_", 5);
+        }
+        if (childOfOffice && (!lstrcmpiA(klass, "OpusFedt") ||
+                              !lstrcmpiA(klass, "SCROLLBAR"))) {
+            action = 1;
+            officeDialog = 1; /* include every message for this child */
+        }
+    }
+    if (!action || !(toolbar || office || officeDialog ||
+                     !lstrcmpiA(klass,"OpusApp"))) return;
+    /* Keep geometry noise off the main/toolbar window: only Office dialog setup. */
+    if ((msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED ||
+         msg == WM_SHOWWINDOW) && !officeDialog) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    ++seq;
+    fprintf(f, "V66 TOOL %s-%s #%lu class=%s hwnd=%08lX proc=%08lX mso=%d off=%08lX msg=%04X wp=%08lX lp=%08lX ret=%08lX\n",
+            phase,api,seq,klass,(unsigned long)hwnd,ptr,office,
+            office ? ptr-base : 0UL,(unsigned)msg,
+            (unsigned long)wp,(unsigned long)lp,(unsigned long)ret);
+    fclose(f);
+}
+
+/* V69: Diagnose der ersten Buchstabentasten vor/nach Numpad-Eingabe.
+   Keine Tastenumsetzung, maximal 100 Ereignisse im Word-Prozess. */
+static void w95_v69_keytrace(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    static unsigned count = 0;
+    char exe[260], klass[80];
+    const char *n;
+    FILE *f;
+    if (count >= 160 || (msg != WM_KEYDOWN && msg != WM_CHAR &&
+        msg != WM_SYSKEYDOWN && msg != WM_SETFOCUS && msg != WM_KILLFOCUS)) return;
+    if (!GetModuleFileNameA(NULL, exe, sizeof(exe))) return;
+    n = strrchr(exe, '\\');
+    if (!n) n = strrchr(exe, '/');
+    if (lstrcmpiA(n ? n+1 : exe, "WINWORD.EXE")) return;
+    if (!IsWindow(hwnd)) return;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    if (strncmp(klass,"Opus",4) && lstrcmpiA(klass,"OpusApp") &&
+        strncmp(klass,"_sdm_",5)) return;
+    f=fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f=fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    ++count;
+    fprintf(f,"V70 KEY #%u hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX focus=%08lX active=%08lX numlock=%d\n",
+        count, (unsigned long)hwnd, klass, (unsigned)msg,
+        (unsigned long)wp, (unsigned long)lp,
+        (unsigned long)GetFocus(), (unsigned long)GetActiveWindow(),
+        (int)(GetKeyState(VK_NUMLOCK) & 1));
+    fclose(f);
+}
+
+/* V65: Read-only tracing of Odin's window-procedure thunk lifecycle.
+ * Track allocations/chain manipulation during Word 95 Office dialog setup.
+ * Never dereference arbitrary Office callback addresses here. */
+static void w95_v65_thunk_trace(const char *event, const void *slot,
+                                const void *proc, unsigned long kind,
+                                unsigned long owner)
+{
+    static unsigned long count = 0;
+    char exe[260];
+    const char *name;
+    FILE *f;
+    if (count >= 1200) return;
+    if (!GetModuleFileNameA(NULL, exe, sizeof(exe))) return;
+    name = strrchr(exe, '\\');
+    if (!name) name = strrchr(exe, '/');
+    if (lstrcmpiA(name ? name+1 : exe, "WINWORD.EXE")) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    ++count;
+    fprintf(f, "V66 THUNK #%lu %s slot=%08lX proc=%08lX kind=%lu owner=%lu\n",
+            count, event, (unsigned long)slot, (unsigned long)proc, kind, owner);
+    fclose(f);
+}
+
+/* Word 95 V66 diagnostic ONLY: bypass WM_DESTROY and WM_NCDESTROY
+ * for MSO95.DLL+0x5211 in WINWORD.EXE. V33 showed that bypassing
+ * only WM_DESTROY moves the fault to WM_NCDESTROY. This deliberately
+ * skips Office cleanup and must NOT be used as a permanent fix. */
+static int w95_v65_skip_destroy(WNDPROC func, UINT msg)
+{
+    char exe[260];
+    const char *name;
+    HMODULE mod;
+    if (msg != WM_DESTROY && msg != WM_NCDESTROY) return 0;
+    mod = GetModuleHandleA("MSO95.DLL");
+    if (!mod) return 0;
+    if ((unsigned long)func != (unsigned long)mod + 0x5211UL) return 0;
+    if (!GetModuleFileNameA(NULL, exe, sizeof(exe))) return 0;
+    name = strrchr(exe, '\\');
+    if (!name) name = strrchr(exe, '/');
+    name = name ? name + 1 : exe;
+    return lstrcmpiA(name, "WINWORD.EXE") == 0;
+}
+
+
+/* V65: snapshot the Office-specific window storage during create and teardown. Read-only. */
+static void w95_v65_state(const char *api, WNDPROC func, HWND hwnd, UINT msg)
+{
+    HMODULE mod;
+    char exe[260];
+    const char *name;
+    char klass[128];
+    int cb, i, limit;
+    LONG userdata, style, exstyle;
+    FILE *f;
+    if (msg != WM_NCCREATE && msg != WM_CREATE &&
+        msg != WM_DESTROY && msg != WM_NCDESTROY &&
+        msg != WM_RBUTTONUP && msg != WM_CONTEXTMENU && msg != WM_NOTIFY) return;
+    mod = GetModuleHandleA("MSO95.DLL");
+    if (!mod || (unsigned long)func != (unsigned long)mod + 0x5211UL) return;
+    if (!GetModuleFileNameA(NULL, exe, sizeof(exe))) return;
+    name = strrchr(exe, '\\');
+    if (!name) name = strrchr(exe, '/');
+    name = name ? name + 1 : exe;
+    if (lstrcmpiA(name, "WINWORD.EXE")) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    klass[0] = 0;
+    if (!IsWindow(hwnd)) {
+        fprintf(f, "V66 %s msg=%04X hwnd=%08lX INVALID\n",api,(unsigned)msg,(unsigned long)hwnd);
+        fclose(f);
+        return;
+    }
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    cb = (int)GetClassLongA(hwnd, GCL_CBWNDEXTRA);
+    userdata = GetWindowLongA(hwnd, GWL_USERDATA);
+    style = GetWindowLongA(hwnd, GWL_STYLE);
+    exstyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
+    fprintf(f, "V66 %s msg=%04X hwnd=%08lX class=%s extra=%d userdata=%08lX style=%08lX exstyle=%08lX\n",
+            api,(unsigned)msg,(unsigned long)hwnd,klass,cb,(unsigned long)userdata,
+            (unsigned long)style,(unsigned long)exstyle);
+    /* Only read allocated window extra bytes, in DWORD slots (max 64). */
+    limit = cb;
+    if (limit > 64) limit = 64;
+    for (i = 0; i + 4 <= limit; i += 4) {
+        fprintf(f, "V66 EXTRA offset=%02X val=%08lX\n", i,
+                (unsigned long)GetWindowLongA(hwnd, i));
+    }
+    fclose(f);
+}
+
+/* V65: inspect placement independently of WS_MAXIMIZE on the actual WM_SIZE.
+ * This catches changes made through the PM backend without ShowWindow API. */
+static void w95_v65_placement(HWND hwnd, UINT msg, WPARAM wp, WNDPROC proc)
+{
+    char klass[80];
+    WINDOWPLACEMENT p;
+    RECT r;
+    FILE *f;
+    if (msg != WM_SIZE || !IsWindow(hwnd)) return;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    if (lstrcmpiA(klass, "OpusApp")) return;
+    /* Log exactly once for the application's WndProc, not for DefWindowProc. */
+    if ((unsigned long)proc == 0x50013018UL) return;
+    p.length = sizeof(p);
+    if (!GetWindowPlacement(hwnd, &p)) return;
+    if (!GetWindowRect(hwnd, &r)) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 PLACEMENT hwnd=%08lX sizeType=%lu showCmd=%u flags=%08lX "
+               "style=%08lX rect=%ld,%ld,%ld,%ld normal=%ld,%ld,%ld,%ld\n",
+            (unsigned long)hwnd, (unsigned long)wp, (unsigned)p.showCmd,
+            (unsigned long)p.flags, (unsigned long)GetWindowLongA(hwnd, GWL_STYLE),
+            r.left,r.top,r.right,r.bottom, p.rcNormalPosition.left,
+            p.rcNormalPosition.top,p.rcNormalPosition.right,p.rcNormalPosition.bottom);
+    fclose(f);
+}
+
+/* V65: non-invasive check for WM_SIZE/SC_RESTORE, including internal PM transitions. */
+static void w95_v65_maxstate(const char *api, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    FILE *f;
+    DWORD style;
+    char klass[80];
+    if (!IsWindow(hwnd)) return;
+    style = (DWORD)GetWindowLongA(hwnd, GWL_STYLE);
+    if (!(style & WS_CAPTION)) return;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    if (lstrcmpiA(klass, "OpusApp")) return;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 %s hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX style=%08lX maximized=%d\n",
+            api, (unsigned long)hwnd, klass, (unsigned)msg, (unsigned long)wp,
+            (unsigned long)lp, (unsigned long)style, !!(style & WS_MAXIMIZE));
+    fclose(f);
+}
+
 DECLARE_DEBUG_CHANNEL(relay)
 
 
@@ -172,10 +536,17 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
     BOOL bRecycle = FALSE;
     WINDOWPROC *proc, **ppPrev;
 
+    w95_v65_thunk_trace("SET_ENTER", pFirst, func, (unsigned long)type, (unsigned long)user);
     if(func == NULL) {
+        w95_v65_thunk_trace("SET_NULL", pFirst, 0, (unsigned long)type, (unsigned long)user);
         *(WINDOWPROC **)pFirst = 0;
         return TRUE;
     }
+
+    /* V65: record the chain head before any mutation.  No behavior change. */
+    w95_v65_thunk_trace("SET_HEAD", pFirst,
+                        pFirst ? *(WINDOWPROC **)pFirst : 0,
+                        (unsigned long)type, (unsigned long)user);
 
     /* Check if function is already in the list */
 
@@ -191,8 +562,12 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
                 {
                     /* terminal thunk is being restored */
 
+                    w95_v65_thunk_trace("RESTORE_TERMINAL", pFirst, *ppPrev,
+                                        (unsigned long)type, (unsigned long)user);
                     WINPROC_FreeProc( *pFirst, (*ppPrev)->user );
                     *(WINDOWPROC **)pFirst = *ppPrev;
+                    w95_v65_thunk_trace("RESTORE_DONE", pFirst, *ppPrev,
+                                        (unsigned long)type, (unsigned long)user);
                     return TRUE;
                 }
                 bRecycle = TRUE;
@@ -216,6 +591,8 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
 
     if (bRecycle)
     {
+        w95_v65_thunk_trace("RECYCLE", pFirst, *ppPrev,
+                            (unsigned long)type, (unsigned long)user);
         /* Extract this thunk from the list */
         proc = *ppPrev;
         *ppPrev = proc->next;
@@ -228,6 +605,8 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
             func = WINPROC_THUNKPROC(proc);
         }
         proc = WINPROC_AllocWinProc( func, type, user );
+        w95_v65_thunk_trace(proc ? "ALLOC_OK" : "ALLOC_FAILED", pFirst,
+                            proc, (unsigned long)type, (unsigned long)user);
         if (!proc) return FALSE;
     }
 
@@ -235,6 +614,7 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
 
     proc->next  = *(WINDOWPROC **)pFirst;
     *(WINDOWPROC **)pFirst = proc;
+    w95_v65_thunk_trace("SET_DONE", pFirst, proc, (unsigned long)type, (unsigned long)user);
     return TRUE;
 }
 
@@ -246,10 +626,17 @@ BOOL WINPROC_SetProc( HWINDOWPROC *pFirst, WNDPROC func,
  */
 void WINPROC_FreeProc( HWINDOWPROC proc, WINDOWPROCUSER user )
 {
+    w95_v65_thunk_trace("FREE_ENTER", 0, proc, 0, (unsigned long)user);
     while (proc)
     {
         WINDOWPROC *next = ((WINDOWPROC *)proc)->next;
-        if (((WINDOWPROC *)proc)->user != user) break;
+        if (((WINDOWPROC *)proc)->user != user) {
+            w95_v65_thunk_trace("FREE_OWNER_STOP", 0, proc,
+                                (unsigned long)((WINDOWPROC *)proc)->user,
+                                (unsigned long)user);
+            break;
+        }
+        w95_v65_thunk_trace("FREE_ITEM", 0, proc, 0, (unsigned long)user);
         free( proc );
         proc = next;
     }
@@ -294,39 +681,58 @@ WINDOWPROCTYPE WINPROC_GetProcType( HWINDOWPROC proc )
  *   ECMA-234, Win32
  */
 LRESULT WINAPI CallWindowProcA(
-    WNDPROC func, /* window procedure */
-    HWND hwnd, /* target window */
-    UINT msg,  /* message */
-    WPARAM wParam, /* message dependent parameter */
-    LPARAM lParam    /* message dependent parameter */
-) {
-    WINDOWPROC *proc = WINPROC_GetPtr( func );
-
-    if(proc) {
-          dprintf2(("CallWindowProcA %x %x %x %x %x -> proc %x, type %d, org func %x", func, hwnd, msg, wParam, lParam, proc, proc->type, WINPROC_THUNKPROC(proc)));
-    }
-    else  dprintf2(("CallWindowProcA %x %x %x %x %x (unknown proc)", func, hwnd, msg, wParam, lParam));
-
-    if(!IsWindow(hwnd)) {
-        dprintf2(("CallWindowProcA, window %x not found", hwnd));
-        //not fatal. WM_TIMER doesn't need a valid window handle
-        //Wine doesn't fail here either
-    }
-
-    if (!proc) return WrapCallback4(func, hwnd, msg, wParam, lParam );
-
-    switch(proc->type)
-    {
-    case WIN_PROC_32A:
-        return WrapCallback4(func, hwnd, msg, wParam, lParam );
-    case WIN_PROC_32W:
-        return WINPROC_CallProc32ATo32W( func, hwnd, msg, wParam, lParam );
-    default:
-        WARN_(relay)("Invalid proc %p\n", proc );
+    WNDPROC func, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam )
+{
+    WINDOWPROC *proc;
+    LRESULT result;
+    int kind;
+    int winvalid;
+    /* Only call IsWindow for selected messages to avoid extra work elsewhere. */
+    winvalid = w95_v65_interesting(msg) ? IsWindow(hwnd) : -1;
+    w95_v65_msg("ENTER", "A", func, hwnd, msg, wParam, lParam,
+                0, winvalid, -1);
+    w95_v65_action("ENTER-A", func, hwnd, msg, wParam, lParam);
+    w95_v69_keytrace(hwnd, msg, wParam, lParam);
+    w95_v65_toolbar_trace("ENTER", "A", func, hwnd, msg, wParam, lParam, 0);
+    w95_v65_state("ENTER-A", func, hwnd, msg);
+    w95_v65_placement(hwnd, msg, wParam, func);
+    if (msg == WM_SIZE || msg == WM_SYSCOMMAND || ((msg == WM_STYLECHANGING || msg == WM_STYLECHANGED) && w95_v65_style_transition(msg, lParam)))
+        w95_v65_maxstate("A", hwnd, msg, wParam, lParam);
+    if (w95_v65_skip_destroy(func, msg)) {
+        w95_v65_toolbar_trace("SKIP", "A", func, hwnd, msg, wParam, lParam, 0);
+        w95_v65_msg("SKIP-MSO95-TEARDOWN", "A", func, hwnd, msg,
+                    wParam, lParam, 0, winvalid, -1);
         return 0;
     }
+    proc = WINPROC_GetPtr(func);
+    kind = proc ? (int)proc->type : -1;
+    if(proc) {
+        dprintf2(("CallWindowProcA %x %x %x %x %x -> proc %x, type %d, org func %x", func, hwnd, msg, wParam, lParam, proc, proc->type, WINPROC_THUNKPROC(proc)));
+    }
+    else dprintf2(("CallWindowProcA %x %x %x %x %x (unknown proc)", func, hwnd, msg, wParam, lParam));
+    if(!IsWindow(hwnd)) {
+        dprintf2(("CallWindowProcA, window %x not found", hwnd));
+    }
+    if(!proc) result = WrapCallback4(func, hwnd, msg, wParam, lParam);
+    else switch(proc->type) {
+    case WIN_PROC_32A:
+        result = WrapCallback4(func, hwnd, msg, wParam, lParam);
+        break;
+    case WIN_PROC_32W:
+        result = WINPROC_CallProc32ATo32W(func, hwnd, msg, wParam, lParam);
+        break;
+    default:
+        WARN_(relay)("Invalid proc %p\n", proc);
+        result = 0;
+        break;
+    }
+    w95_v65_state("LEAVE-A", func, hwnd, msg);
+    w95_v65_action("LEAVE-A", func, hwnd, msg, wParam, lParam);
+    w95_v65_toolbar_trace("LEAVE", "A", func, hwnd, msg, wParam, lParam, result);
+    w95_v65_msg("LEAVE", "A", func, hwnd, msg, wParam, lParam,
+                result, w95_v65_interesting(msg) ? IsWindow(hwnd) : -1, kind);
+    return result;
 }
-
 
 /**********************************************************************
  *           CallWindowProc32W    (USER32.19)
@@ -334,30 +740,43 @@ LRESULT WINAPI CallWindowProcA(
 LRESULT WINAPI CallWindowProcW( WNDPROC func, HWND hwnd, UINT msg,
                                 WPARAM wParam, LPARAM lParam )
 {
-    WINDOWPROC *proc = WINPROC_GetPtr( func );
-
+    WINDOWPROC *proc;
+    LRESULT result;
+    int kind;
+    int winvalid;
+    winvalid = w95_v65_interesting(msg) ? IsWindow(hwnd) : -1;
+    w95_v65_msg("ENTER", "W", func, hwnd, msg, wParam, lParam,
+                0, winvalid, -1);
+    w95_v65_action("ENTER-W", func, hwnd, msg, wParam, lParam);
+    w95_v69_keytrace(hwnd, msg, wParam, lParam);
+    w95_v65_toolbar_trace("ENTER", "W", func, hwnd, msg, wParam, lParam, 0);
+    w95_v65_state("ENTER-W", func, hwnd, msg);
+    if (msg == WM_SIZE || msg == WM_SYSCOMMAND || ((msg == WM_STYLECHANGING || msg == WM_STYLECHANGED) && w95_v65_style_transition(msg, lParam)))
+        w95_v65_maxstate("W", hwnd, msg, wParam, lParam);
+    proc = WINPROC_GetPtr(func);
+    kind = proc ? (int)proc->type : -1;
     if(proc) {
-          dprintf2(("CallWindowProcW %x %x %x %x %x -> proc %x, type %d, org func %x", func, hwnd, msg, wParam, lParam, proc, proc->type, WINPROC_THUNKPROC(proc)));
+        dprintf2(("CallWindowProcW %x %x %x %x %x -> proc %x, type %d, org func %x", func, hwnd, msg, wParam, lParam, proc, proc->type, WINPROC_THUNKPROC(proc)));
     }
-    else  dprintf2(("CallWindowProcW %x %x %x %x %x (unknown proc)", func, hwnd, msg, wParam, lParam));
-
+    else dprintf2(("CallWindowProcW %x %x %x %x %x (unknown proc)", func, hwnd, msg, wParam, lParam));
     if(!IsWindow(hwnd)) {
         dprintf2(("CallWindowProcW, window %x not found", hwnd));
-        //not fatal. WM_TIMER doesn't need a valid window handle
-        //Wine doesn't fail here either
     }
-
-    if (!proc) return WrapCallback4(func,  hwnd, msg, wParam, lParam );
-
-    switch(proc->type)
-    {
+    if(!proc) result = WrapCallback4(func, hwnd, msg, wParam, lParam);
+    else switch(proc->type) {
     case WIN_PROC_32A:
-        return WINPROC_CallProc32WTo32A( func, hwnd, msg, wParam, lParam );
+        result = WINPROC_CallProc32WTo32A(func, hwnd, msg, wParam, lParam);
+        break;
     case WIN_PROC_32W:
-        return WrapCallback4(func, hwnd, msg, wParam, lParam );
+        result = WrapCallback4(func, hwnd, msg, wParam, lParam);
+        break;
     default:
-        WARN_(relay)("Invalid proc %p\n", proc );
-        return 0;
+        WARN_(relay)("Invalid proc %p\n", proc);
+        result = 0;
+        break;
     }
+    w95_v65_toolbar_trace("LEAVE", "W", func, hwnd, msg, wParam, lParam, result);
+    w95_v65_msg("LEAVE", "W", func, hwnd, msg, wParam, lParam,
+                result, w95_v65_interesting(msg) ? IsWindow(hwnd) : -1, kind);
+    return result;
 }
-

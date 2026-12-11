@@ -184,7 +184,7 @@ EXPORTS
   _adj_fprem = __adj_fprem @137
   _adj_fprem1 = __adj_fprem1 @138
   _adj_fptan = __adj_fptan @139
-  _adjust_fdiv = __adjust_fdiv @140
+  _adjust_fdiv = _MSVCRT__adjust_fdiv @140
   _amsg_exit = _MSVCRT__amsg_exit	@141
   _assert = _MSVCRT__assert	@142
   _beep	= __beep @143
@@ -723,7 +723,7 @@ EXPORTS
   strcspn = _strcspn	@676
   strerror = _MSVCRT_strerror	@677
   strftime = _strftime	@678
-  strlen = _strlen	@679
+  strlen = _MSVCRT_strlen_ms	@679
   strncat = _strncat	@680
   strncmp = _strncmp	@681
   strncpy = _strncpy	@682

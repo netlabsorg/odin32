@@ -2824,6 +2824,10 @@ BOOL WIN32API PeekConsoleInputW(HANDLE        hConsoleInput,
 {
   BOOL fResult;
 
+  // Windows reports 0 events when it fails (e.g. no console: NFS3 waited
+  // for its keyboard buffer to empty at exit and looped on garbage forever)
+  if(lpcRead) *lpcRead = 0;
+
   fResult = (BOOL)HMDeviceRequest(hConsoleInput,
                                   DRQ_PEEKCONSOLEINPUTW,
                                   (ULONG)pirBuffer,
@@ -2853,6 +2857,10 @@ BOOL WIN32API PeekConsoleInputA(HANDLE        hConsoleInput,
                                 LPDWORD       lpcRead)
 {
   BOOL fResult;
+
+  // Windows reports 0 events when it fails (e.g. no console: NFS3 waited
+  // for its keyboard buffer to empty at exit and looped on garbage forever)
+  if(lpcRead) *lpcRead = 0;
 
   fResult = (BOOL)HMDeviceRequest(hConsoleInput,
                                   DRQ_PEEKCONSOLEINPUTA,
@@ -2946,6 +2954,10 @@ BOOL WIN32API ReadConsoleInputA(HANDLE        hConsoleInput,
 {
   BOOL fResult;
 
+  // Windows reports 0 events when it fails (e.g. no console: NFS3 waited
+  // for its keyboard buffer to empty at exit and looped on garbage forever)
+  if(lpcRead) *lpcRead = 0;
+
   fResult = (BOOL)HMDeviceRequest(hConsoleInput,
                                   DRQ_READCONSOLEINPUTA,
                                   (ULONG)pirBuffer,
@@ -2975,6 +2987,10 @@ BOOL WIN32API ReadConsoleInputW(HANDLE        hConsoleInput,
                                 LPDWORD       lpcRead)
 {
   BOOL fResult;
+
+  // Windows reports 0 events when it fails (e.g. no console: NFS3 waited
+  // for its keyboard buffer to empty at exit and looped on garbage forever)
+  if(lpcRead) *lpcRead = 0;
 
   fResult = (BOOL)HMDeviceRequest(hConsoleInput,
                                   DRQ_READCONSOLEINPUTW,

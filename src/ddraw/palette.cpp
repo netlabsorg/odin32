@@ -29,6 +29,7 @@
 #include <misc.h>
 #include "os2palset.h"
 #include "os2fsdd.h"
+#include "oslibdive.h"
 #include <winerror.h>
 
 #undef THIS
@@ -43,14 +44,15 @@ OS2IDirectDrawPalette::OS2IDirectDrawPalette( VOID *lpDirectDraw,
                                               LPPALETTEENTRY lpColorTable,
                                               DWORD dwPalFlags) :
                                               Referenced(0), os2pal(NULL),
-                                              lastError(DD_OK), lpDraw(NULL)
+                                              lastError(DD_OK), lpDraw(NULL),
+                                              fAttachedToPrimary(FALSE)
 
 {
   Vtbl    = DDrawPaletteTable;
   lpVtbl  = &Vtbl;
 
   lpDraw  = lpDirectDraw;
-  ((OS2IDirectDraw*)lpDraw)->Vtbl.fnAddRef(lpDraw);
+  ((OS2IDirectDraw*)lpDraw)->ChildAddRef();
   hDive   = ((OS2IDirectDraw*)lpDirectDraw)->GetDiveInstance();
   dwCaps  = dwPalFlags;
   hDiveCC = ((OS2IDirectDraw*)lpDirectDraw)->GetCCDiveInstance();
@@ -75,9 +77,11 @@ OS2IDirectDrawPalette::OS2IDirectDrawPalette( VOID *lpDirectDraw,
               lpColorTable[i].peGreen,
               lpColorTable[i].peBlue,
               aPal16[i]));
-    aPal24[i] = (lpColorTable[i].peBlue <<8) +
-                (lpColorTable[i].peGreen<<16) +
-                (lpColorTable[i].peRed<<24);
+    // 0x00RRGGBB = B,G,R,0 in memory: the 24/32 bit desktop layout.
+    // Was 0xRRGGBB00 (one byte off -> all colours wrong on 32 bit desktops)
+    aPal24[i] = (lpColorTable[i].peBlue) +
+                (lpColorTable[i].peGreen<<8) +
+                (lpColorTable[i].peRed<<16);
   }
 }
 //******************************************************************************
@@ -86,7 +90,7 @@ OS2IDirectDrawPalette::~OS2IDirectDrawPalette()
 {
   if(os2pal)
     free(os2pal);
-  ((OS2IDirectDraw*)lpDraw)->Vtbl.fnRelease((OS2IDirectDraw*)lpDraw);
+  ((OS2IDirectDraw*)lpDraw)->ChildRelease();
 }
 //******************************************************************************
 //******************************************************************************
@@ -195,6 +199,13 @@ HRESULT WIN32API PalSetEntries(THIS This, DWORD dwFlags,
  OS2IDirectDrawPalette *me = (OS2IDirectDrawPalette *)This;
 
   dprintf(("DDRAW: OS2IDirectDrawPalette::PalSetEntries\n"));
+  {
+    static int nLog = 0;
+    if(nLog++ < 30 && lpNewEntries)
+      OSLibDDLog("DDRAW: Palette %x SetEntries flags %x base %d count %d primary %d, first=%02x%02x%02x",
+                 me, dwFlags, dwBase, dwNumEntries, me->fAttachedToPrimary,
+                 lpNewEntries[0].peRed, lpNewEntries[0].peGreen, lpNewEntries[0].peBlue);
+  }
   if ((NULL == lpNewEntries) || (0 != dwFlags) || (dwBase > 0xFFFF) ||
       ((dwBase + dwNumEntries) > me->dwSize))
     return(DDERR_INVALIDPARAMS);
@@ -215,11 +226,20 @@ HRESULT WIN32API PalSetEntries(THIS This, DWORD dwFlags,
               lpNewEntries[i].peGreen,
               lpNewEntries[i].peBlue,
               me->aPal16[dwBase+i]));
-    me->aPal24[dwBase+i] = (lpNewEntries[i].peBlue <<8) +
-                           (lpNewEntries[i].peGreen<<16) +
-                           (lpNewEntries[i].peRed<<24);
+    me->aPal24[dwBase+i] = (lpNewEntries[i].peBlue) +
+                           (lpNewEntries[i].peGreen<<8) +
+                           (lpNewEntries[i].peRed<<16);
   }
 
+  if(((OS2IDirectDraw*)me->lpDraw)->IsDiveBlit())
+  {
+    // DiveBlit mode: never touch the physical palette, DIVE converts the
+    // 8 bit image with the palette on every present.
+    OS2IDirectDraw *pDraw = (OS2IDirectDraw*)me->lpDraw;
+    if(me->fAttachedToPrimary && pDraw->pPrimSurf)
+      ((OS2IDirectDrawSurface*)pDraw->pPrimSurf)->PresentIfPrimary(TRUE);
+  }
+  else
   if (8==((OS2IDirectDraw*)me->lpDraw)->dCaps.ulDepth)
   {
     if(me->fAttachedToPrimary)
@@ -236,6 +256,9 @@ HRESULT WIN32API PalSetEntries(THIS This, DWORD dwFlags,
 //******************************************************************************
 void OS2IDirectDrawPalette::SetPhysPalette()
 {
+	if(lpDraw && ((OS2IDirectDraw*)lpDraw)->IsDiveBlit())
+		return;   // the PM palette stays untouched in DiveBlit mode
+
 	// Run appropriate code depening on whether FS DDraw is enabled
 	if (bUseFSDD)
 		SetSVGAPalette(os2pal);

@@ -29,6 +29,7 @@
 #include "clipper.h"
 #include "palette.h"
 #include "surface.h"
+#include "oslibdive.h"
 #include "surfacehlp.h"
 #include "os2util.h"
 #include "rectangle.h"
@@ -77,11 +78,11 @@ HRESULT WIN32API SurfBlt3(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE3 lpD
 }
 //******************************************************************************
 //******************************************************************************
-HRESULT WIN32API SurfBlt4(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lpDDSrcSurface,
+HRESULT WIN32API SurfBlt4Int(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lpDDSrcSurface,
         LPRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx)
 {
- OS2IDirectDrawSurface *dest = (OS2IDirectDrawSurface *)This;
- OS2IDirectDrawSurface *src  = (OS2IDirectDrawSurface *)lpDDSrcSurface;
+ OS2IDirectDrawSurface *dest = SurfFromIface(This);
+ OS2IDirectDrawSurface *src  = SurfFromIface(lpDDSrcSurface);
 
  DDSURFACEDESC2  DestSurfaceDesc, SrcSurfaceDesc;
  DDRectangle    *pIRectDest,*pIRectSrc,*pIRectTest;
@@ -258,6 +259,10 @@ HRESULT WIN32API SurfBlt4(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lpD
     SrcRect.bottom = src->height;
     SrcRect.right  = src->width;
    }
+   // NULL source rectangle means the whole source surface (like Windows):
+   // SrcRect is passed on to SurfDoBlt in that case too (see "doblit").
+   // Before, Blt(&dest, src, NULL) failed with DDERR_NOSTRETCHHW because
+   // SurfDoBlt got a dest rectangle but no source rectangle.
 
    if(src->fLocked)
    {
@@ -436,17 +441,23 @@ dodiveblit:
 
                   if(IntersectRect(&newdest, &DestRect, &lpClipRect[i]) == TRUE)
                   {
-                      //TODO: This is not correct for stretching blits
-                      if(lpSrcRect) {
-                          newsrc.left   = SrcRect.left + (newdest.left - DestRect.left);
-                          newsrc.top    = SrcRect.top + (newdest.top - DestRect.top);
-                          newsrc.right  = newsrc.left + RECT_WIDTH(&newdest);
-                          newsrc.bottom = newsrc.top + RECT_HEIGHT(&newdest);
+                      if(lpSrcRect || src) {
+                          // map the clipped dest part back into the source,
+                          // also correct for stretching blits
+                          LONG dw = RECT_WIDTH(&DestRect),  dh = RECT_HEIGHT(&DestRect);
+                          LONG sw = RECT_WIDTH(&SrcRect),   sh = RECT_HEIGHT(&SrcRect);
+                          if(dw <= 0 || dh <= 0) continue;
+                          newsrc.left   = SrcRect.left + (newdest.left   - DestRect.left) * sw / dw;
+                          newsrc.top    = SrcRect.top  + (newdest.top    - DestRect.top)  * sh / dh;
+                          newsrc.right  = SrcRect.left + (newdest.right  - DestRect.left) * sw / dw;
+                          newsrc.bottom = SrcRect.top  + (newdest.bottom - DestRect.top)  * sh / dh;
+                          if(newsrc.right  <= newsrc.left) newsrc.right  = newsrc.left + 1;
+                          if(newsrc.bottom <= newsrc.top)  newsrc.bottom = newsrc.top + 1;
                       }
 //                      DDSURFACEDESC2 surfdesc = {0};
 //                      SurfLock4(dest, &newdest, &surfdesc, 0, 0);
 
-                      ret = SurfDoBlt(This, &newdest, lpDDSrcSurface, (lpSrcRect) ? &newsrc : NULL, dwFlags, lpDDBltFx);
+                      ret = SurfDoBlt(This, &newdest, lpDDSrcSurface, (lpSrcRect || src) ? &newsrc : NULL, dwFlags, lpDDBltFx);
                       if(ret != DD_OK) {
                           break;
                       }
@@ -468,7 +479,77 @@ dodiveblit:
       }
   }
 doblit:
-  return SurfDoBlt(This, &DestRect, lpDDSrcSurface, (lpSrcRect) ? &SrcRect : NULL, dwFlags, lpDDBltFx);
+  return SurfDoBlt(This, &DestRect, lpDDSrcSurface, (lpSrcRect || src) ? &SrcRect : NULL, dwFlags, lpDDBltFx);
+}
+//******************************************************************************
+// Nearest neighbour stretch blit between surfaces of the same pixel format.
+// Reads and writes the application-format buffers (pFrameBuffer); if the
+// destination keeps a converted copy for the screen, that is updated after.
+//******************************************************************************
+HRESULT SurfStretchBlt(OS2IDirectDrawSurface *dest, LPRECT lpDestRect,
+                       OS2IDirectDrawSurface *src,  LPRECT lpSrcRect)
+{
+  DWORD dbits = dest->DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount;
+  DWORD sbits = src->DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount;
+  LONG  dw = RECT_WIDTH(lpDestRect), dh = RECT_HEIGHT(lpDestRect);
+  LONG  sw = RECT_WIDTH(lpSrcRect),  sh = RECT_HEIGHT(lpSrcRect);
+  LONG  x, y, bpp;
+
+  if(dbits == 0) dbits = dest->lpDraw->GetScreenBpp();
+  if(sbits == 0) sbits = src->lpDraw->GetScreenBpp();
+
+  if(dbits != sbits || (dbits != 8 && dbits != 16 && dbits != 24 && dbits != 32))
+  {
+    dprintf(("DDRAW: StretchBlt: %d -> %d bit not supported", sbits, dbits));
+    return DDERR_NOSTRETCHHW;
+  }
+  if(dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+    return DD_OK;
+  if(dest->pFrameBuffer == NULL || src->pFrameBuffer == NULL)
+    return DDERR_GENERIC;
+
+  bpp = dbits / 8;
+  dprintf(("DDRAW: StretchBlt %dx%d -> %dx%d, %d bit", sw, sh, dw, dh, dbits));
+
+  for(y = 0; y < dh; y++)
+  {
+    LONG  sy   = lpSrcRect->top + (y * sh) / dh;
+    char *pDst = dest->pFrameBuffer + (lpDestRect->top + y) * dest->dwPitchFB + lpDestRect->left * bpp;
+    char *pSrc = src->pFrameBuffer  + sy * src->dwPitchFB + lpSrcRect->left * bpp;
+
+    switch(bpp)
+    {
+      case 1:
+        for(x = 0; x < dw; x++) pDst[x] = pSrc[(x * sw) / dw];
+        break;
+      case 2:
+        for(x = 0; x < dw; x++) ((WORD*)pDst)[x] = ((WORD*)pSrc)[(x * sw) / dw];
+        break;
+      case 3:
+        for(x = 0; x < dw; x++)
+        {
+          char *s = pSrc + ((x * sw) / dw) * 3;
+          pDst[x*3] = s[0]; pDst[x*3+1] = s[1]; pDst[x*3+2] = s[2];
+        }
+        break;
+      case 4:
+        for(x = 0; x < dw; x++) ((DWORD*)pDst)[x] = ((DWORD*)pSrc)[(x * sw) / dw];
+        break;
+    }
+  }
+
+  if(dest->pFrameBuffer != dest->pDiveBuffer)
+  {
+    // ColorConversion expects top and bottom swapped (see SurfUnlock)
+    RECT cc;
+    cc.left   = lpDestRect->left;
+    cc.right  = lpDestRect->right;
+    cc.top    = lpDestRect->bottom;
+    cc.bottom = lpDestRect->top;
+    dest->ColorConversion(&cc);
+  }
+  SurfChangeUniquenessValue(dest);
+  return DD_OK;
 }
 //******************************************************************************
 //******************************************************************************
@@ -487,8 +568,8 @@ HRESULT WIN32API SurfDoBlt(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lp
    // But even then this could be faster as the SetupBlitter call is timeconsumeing and DIVE does emulate
    // the blit in SW anyway as there is no interface in the driver to blit with HW support from the sysmem.
 
- OS2IDirectDrawSurface *dest = (OS2IDirectDrawSurface *)This;
- OS2IDirectDrawSurface *src  = (OS2IDirectDrawSurface *)lpDDSrcSurface;
+ OS2IDirectDrawSurface *dest = SurfFromIface(This);
+ OS2IDirectDrawSurface *src  = SurfFromIface(lpDDSrcSurface);
 
  int                    x, i, BlitWidth, BlitHeight;
  char                  *pBltPos, *pSrcPos;
@@ -596,9 +677,12 @@ HRESULT WIN32API SurfDoBlt(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lp
       ( RECT_HEIGHT(lpDestRect) != RECT_HEIGHT(lpSrcRect) )
     )
   {
-    // Stretching not supported
-    dprintf(("DDRAW: No stretched blits\n"));
+    // Stretching: done in software (Windows' HEL does the same).
+    // Only plain copies, no colour keys or effects.
+    if(dwFlags == 0)
+      return SurfStretchBlt(dest, lpDestRect, src, lpSrcRect);
 
+    dprintf(("DDRAW: No stretched blits with flags %x\n", dwFlags));
     return DDERR_NOSTRETCHHW;
   }
 
@@ -635,7 +719,9 @@ HRESULT WIN32API SurfDoBlt(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lp
     }
     else
     {
-      if( src->diveBufNr>0)
+      // not in DiveBlit mode: this blits to the screen with whatever blitter
+      // setup happens to be active and bypasses the virtual screen
+      if( src->diveBufNr>0 && !dest->lpDraw->IsDiveBlit())
       {
         dprintf(("DDRAW: DIVE Blit of all"));
         if( (NULL==lpSrcRect)&&( NULL== lpDestRect))
@@ -708,7 +794,8 @@ HRESULT WIN32API SurfDoBlt(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lp
 
       if( (NULL==lpDestRect) &&
           (NULL==lpSrcRect) &&
-          (dest->diveBufNr>0) )
+          (dest->diveBufNr>0) &&
+          !dest->lpDraw->IsDiveBlit() )
       {
         // Blitting everything from frontbuffer to a Divebuffer
         // ToDo: Might should add checking for flags here
@@ -1336,15 +1423,15 @@ HRESULT WIN32API SurfBltFast3(THIS This ,
 }
 //******************************************************************************
 //******************************************************************************
-HRESULT WIN32API SurfBltFast4( THIS This,
+HRESULT WIN32API SurfBltFast4Int( THIS This,
                                 DWORD dwX,
                                 DWORD dwY,
                                 LPDIRECTDRAWSURFACE4 lpDDSrcSurface,
                                 LPRECT lpSrcRect,
                                 DWORD dwTrans)
 {
-  OS2IDirectDrawSurface *dest = (OS2IDirectDrawSurface *)This;
-  OS2IDirectDrawSurface *src  = (OS2IDirectDrawSurface *)lpDDSrcSurface;
+  OS2IDirectDrawSurface *dest = SurfFromIface(This);
+  OS2IDirectDrawSurface *src  = SurfFromIface(lpDDSrcSurface);
   RECTL SrcRect;
   char *pBltPos, *pSrcPos;
   DWORD dwDestColor, dwSrcColor, BlitWidth, BlitHeight, x;
@@ -1679,3 +1766,149 @@ HRESULT WIN32API SurfBltFast4( THIS This,
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// Present hooks for the DIVE blit mode (see divepresent.cpp). Blt and BltFast
+// to the primary surface are throttled (DiveBlitInterval), because some games
+// put many small pieces directly onto the primary surface.
+//******************************************************************************
+//******************************************************************************
+// Diagnostics (AoE2 control panel): how much of the lower quarter of a
+// surface that is copied to the primary is non-black?
+//******************************************************************************
+void DDPanelCheck(OS2IDirectDrawSurface *sr)
+{
+  static int   nCall = 0, nLog = 0;
+  static ULONG lastCnt = 0xFFFFFFFF;
+  ULONG cnt = 0, x, y, w, h;
+  if(!OSLibDDLogOn() || ++nCall % 20 || nLog >= 60 || sr->pFrameBuffer == NULL)
+    return;
+  w = sr->DDSurfaceDesc.dwWidth; h = sr->DDSurfaceDesc.dwHeight;
+  if(sr->DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount > 8 && sr->DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount != 0)
+    return;
+  for(y = h * 3 / 4; y < h; y++)
+  {
+    unsigned char *row = (unsigned char *)sr->pFrameBuffer + y * sr->dwPitchFB;
+    for(x = 0; x < w; x++)
+      if(row[x]) cnt++;
+  }
+  if(lastCnt == 0xFFFFFFFF || (cnt > lastCnt ? cnt - lastCnt : lastCnt - cnt) > (w * (h / 4)) / 50)
+  {
+    nLog++;
+    OSLibDDLog("DDRAW: panel check: surf %x %lux%lu rows %lu-%lu: %lu of %lu pixels non-black",
+               sr, w, h, h * 3 / 4, h, cnt, w * (h - h * 3 / 4));
+    lastCnt = cnt;
+  }
+}
+HRESULT WIN32API SurfBlt4(THIS This, LPRECT lpDestRect, LPDIRECTDRAWSURFACE4 lpDDSrcSurface,
+                          LPRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx)
+{
+  long long t0 = DDStatNow();
+  if(DDSurfIsLost(SurfFromIface(This)) ||
+     (lpDDSrcSurface && DDSurfIsLost(SurfFromIface(lpDDSrcSurface))))
+  {
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    DDSurfAct(d, DDSA_FAIL, d->DDSurfaceDesc.dwWidth, d->DDSurfaceDesc.dwHeight,
+              d->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    if(lpDDSrcSurface)
+    {
+      OS2IDirectDrawSurface *sr = SurfFromIface(lpDDSrcSurface);
+      DDSurfAct(sr, DDSA_FAIL, sr->DDSurfaceDesc.dwWidth, sr->DDSurfaceDesc.dwHeight,
+                sr->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    }
+    return DDERR_SURFACELOST;
+  }
+  HRESULT rc = SurfBlt4Int(This, lpDestRect, lpDDSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
+  if(rc == DD_OK && ddModeGen > 1 && lpDDSrcSurface && SurfFromIface(This)->IsPrimary())
+    DDPanelCheck(SurfFromIface(lpDDSrcSurface));
+  DDStatAdd(SurfFromIface(This)->IsPrimary() ? DDST_BLTPRIM : DDST_BLT, t0);
+  {
+    // diagnostics after a mode change (AoE2 control panel)
+    static int nLog = 0, nErr = 0;
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    OS2IDirectDrawSurface *sr = lpDDSrcSurface ? SurfFromIface(lpDDSrcSurface) : NULL;
+    if((ddModeGen > 1 && nLog < 30 && (d->IsPrimary() || (lpDestRect && lpDestRect->bottom > 560))) ||
+       (rc != DD_OK && nErr < 40))
+    {
+      if(rc != DD_OK) nErr++; else nLog++;
+      OSLibDDLog("DDRAW: Blt dst %x %dx%d%s rect %d,%d-%d,%d src %x %dx%d rect %d,%d-%d,%d flags %x -> %x",
+                 d, d->DDSurfaceDesc.dwWidth, d->DDSurfaceDesc.dwHeight, d->IsPrimary() ? " PRIMARY" : "",
+                 lpDestRect ? lpDestRect->left : -1, lpDestRect ? lpDestRect->top : -1,
+                 lpDestRect ? lpDestRect->right : -1, lpDestRect ? lpDestRect->bottom : -1,
+                 sr, sr ? sr->DDSurfaceDesc.dwWidth : 0, sr ? sr->DDSurfaceDesc.dwHeight : 0,
+                 lpSrcRect ? lpSrcRect->left : -1, lpSrcRect ? lpSrcRect->top : -1,
+                 lpSrcRect ? lpSrcRect->right : -1, lpSrcRect ? lpSrcRect->bottom : -1, dwFlags, rc);
+    }
+  }
+  if(ddModeGen > 1)
+  {
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    DDSurfAct(d, rc == DD_OK ? DDSA_BLTDST : DDSA_FAIL, d->DDSurfaceDesc.dwWidth,
+              d->DDSurfaceDesc.dwHeight, d->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    if(lpDDSrcSurface)
+    {
+      OS2IDirectDrawSurface *sr = SurfFromIface(lpDDSrcSurface);
+      DDSurfAct(sr, rc == DD_OK ? DDSA_BLTSRC : DDSA_FAIL, sr->DDSurfaceDesc.dwWidth,
+                sr->DDSurfaceDesc.dwHeight, sr->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    }
+  }
+  if(rc == DD_OK && ddRepaintStep >= 0 && SurfFromIface(This)->IsPrimary())
+    DDRepaintPending(SurfFromIface(This)->lpDraw);
+  if(rc == DD_OK)
+    SurfFromIface(This)->PresentIfPrimary(FALSE);
+  return rc;
+}
+//******************************************************************************
+//******************************************************************************
+HRESULT WIN32API SurfBltFast4(THIS This, DWORD dwX, DWORD dwY,
+                              LPDIRECTDRAWSURFACE4 lpDDSrcSurface,
+                              LPRECT lpSrcRect, DWORD dwTrans)
+{
+  long long t0 = DDStatNow();
+  if(DDSurfIsLost(SurfFromIface(This)) ||
+     (lpDDSrcSurface && DDSurfIsLost(SurfFromIface(lpDDSrcSurface))))
+  {
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    DDSurfAct(d, DDSA_FAIL, d->DDSurfaceDesc.dwWidth, d->DDSurfaceDesc.dwHeight,
+              d->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    if(lpDDSrcSurface)
+    {
+      OS2IDirectDrawSurface *sr = SurfFromIface(lpDDSrcSurface);
+      DDSurfAct(sr, DDSA_FAIL, sr->DDSurfaceDesc.dwWidth, sr->DDSurfaceDesc.dwHeight,
+                sr->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    }
+    return DDERR_SURFACELOST;
+  }
+  HRESULT rc = SurfBltFast4Int(This, dwX, dwY, lpDDSrcSurface, lpSrcRect, dwTrans);
+  DDStatAdd(SurfFromIface(This)->IsPrimary() ? DDST_BLTFASTPRIM : DDST_BLTFAST, t0);
+  {
+    static int nLog = 0, nErr = 0;
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    OS2IDirectDrawSurface *sr = lpDDSrcSurface ? SurfFromIface(lpDDSrcSurface) : NULL;
+    if((ddModeGen > 1 && nLog < 30 && (d->IsPrimary() || dwY > 560)) || (rc != DD_OK && nErr < 40))
+    {
+      if(rc != DD_OK) nErr++; else nLog++;
+      OSLibDDLog("DDRAW: BltFast dst %x %dx%d%s at %d,%d src %x %dx%d rect %d,%d-%d,%d trans %x -> %x",
+                 d, d->DDSurfaceDesc.dwWidth, d->DDSurfaceDesc.dwHeight, d->IsPrimary() ? " PRIMARY" : "",
+                 dwX, dwY, sr, sr ? sr->DDSurfaceDesc.dwWidth : 0, sr ? sr->DDSurfaceDesc.dwHeight : 0,
+                 lpSrcRect ? lpSrcRect->left : -1, lpSrcRect ? lpSrcRect->top : -1,
+                 lpSrcRect ? lpSrcRect->right : -1, lpSrcRect ? lpSrcRect->bottom : -1, dwTrans, rc);
+    }
+  }
+  if(ddModeGen > 1)
+  {
+    OS2IDirectDrawSurface *d = SurfFromIface(This);
+    DDSurfAct(d, rc == DD_OK ? DDSA_BLTDST : DDSA_FAIL, d->DDSurfaceDesc.dwWidth,
+              d->DDSurfaceDesc.dwHeight, d->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    if(lpDDSrcSurface)
+    {
+      OS2IDirectDrawSurface *sr = SurfFromIface(lpDDSrcSurface);
+      DDSurfAct(sr, rc == DD_OK ? DDSA_BLTSRC : DDSA_FAIL, sr->DDSurfaceDesc.dwWidth,
+                sr->DDSurfaceDesc.dwHeight, sr->DDSurfaceDesc.ddsCaps.dwCaps, 0);
+    }
+  }
+  if(rc == DD_OK && ddRepaintStep >= 0 && SurfFromIface(This)->IsPrimary())
+    DDRepaintPending(SurfFromIface(This)->lpDraw);
+  if(rc == DD_OK)
+    SurfFromIface(This)->PresentIfPrimary(FALSE);
+  return rc;
+}

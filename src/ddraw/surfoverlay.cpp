@@ -103,7 +103,7 @@ HRESULT WIN32API SurfUpdateOverlayZOrder4(THIS, DWORD, LPDIRECTDRAWSURFACE4)
 //******************************************************************************
 HRESULT WIN32API SurfGetOverlayPosition(THIS This, LPLONG lplX, LPLONG lplY)
 {
-  OS2IDirectDrawSurface *me = (OS2IDirectDrawSurface *)This;
+  OS2IDirectDrawSurface *me = SurfFromIface(This);
   dprintf(("DDRAW: SurfGetOverlayPosition\n"));
 
   // Maybe simply return dderr_notsupported as we retun a max overlay value of 0 in the caps ?
@@ -129,7 +129,7 @@ HRESULT WIN32API SurfGetOverlayPosition(THIS This, LPLONG lplX, LPLONG lplY)
 //******************************************************************************
 HRESULT WIN32API SurfSetOverlayPosition(THIS This, LONG lX, LONG lY)
 {
-  OS2IDirectDrawSurface *me = (OS2IDirectDrawSurface *)This;
+  OS2IDirectDrawSurface *me = SurfFromIface(This);
 
   dprintf(("DDRAW: SurfSetOverlayPosition\n"));
 

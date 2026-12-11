@@ -37,12 +37,15 @@ MMRESULT WINAPI midiStreamClose(HMIDISTRM hms)
   return rc;
 }
 
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 /******************************************************************************/
 MMRESULT WINAPI midiStreamOpen(LPHMIDISTRM phms, LPUINT puDeviceID,
                                DWORD cMidi, DWORD dwCallback,
                                DWORD dwInstance, DWORD fdwOpen)
 {
   dprintf(("WINMM:midiStreamOpen - stub\n" ));
+  wmlog("WINMM: midiStreamOpen device %u -> not implemented", puDeviceID ? *puDeviceID : 0);
   MMRESULT rc;
   rc = MMSYSERR_BADDEVICEID;
   return rc;

@@ -9,11 +9,23 @@ and it provides the Win32 API so Windows source code can be rebuilt for OS/2
 - License: Project Odin Software License, see [LICENSE.TXT](LICENSE.TXT)
 - Change history: [changelog](changelog)
 
-## Status: 0.9.1a16 (alpha)
+## Status: 0.9.1a17 (alpha)
 
 This tree is the 0.9.0 source plus a large set of changes that revive the build
 on a current ArcaOS toolchain and improve compatibility with newer Windows
 programs. It is an **alpha for community testing**, not a stable release.
+
+New in 0.9.1a17 (on top of 0.9.1a16), based on the 0.9.1-0.dx1 changes:
+
+- DirectX and game work from the "0.9.1-0.dx1" patch (made against netlabsorg/odin32 a4f60a2), merged into this
+  tree: ddraw DiveBlit mode (games draw into system memory, shown through DIVE, no screen mode change),
+  DirectDraw 2/4/7 interfaces, 8-bit palettes, clipper; dsound output through DART with a mixer thread;
+  winmm single timer thread; dinput relative mouse; kernel32/user32/gdi32 and installer fixes found with
+  Need for Speed III, Command & Conquer Red Alert 95 and Word 95 / Office 95 setup. Details in the changelog.
+- Merge fixes: programs are only reported as Windows 98 when they are also Win9x era (subsystem version
+  4.x or lower); `ODIN_WINDIR=<drive:\path>` sets the Windows directory (the new default is
+  `<drive>:\ODINWIN`) without the installer compatibility mode; the Java 21 test package uses it.
+- The game, Word 95 and installer parts were not retested after the merge (only Java 21 / Pixelitor).
 
 New in 0.9.1a16 (on top of 0.9.1a15):
 

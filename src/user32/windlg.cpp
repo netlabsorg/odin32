@@ -29,6 +29,17 @@
 #define DBG_LOCALLOG	DBG_windlg
 #include "dbglocal.h"
 
+/* WORD95 V30: dialog API trace. Kept out of DLL initialization. */
+static void w95_userdlg_trace(const char *tag, unsigned long a,
+                              unsigned long b, unsigned long c)
+{
+    FILE *fp = fopen("Z:\\WORD95_USER32_V30.LOG", "a");
+    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_USER32_V30.LOG", "a");
+    if (!fp) return;
+    fprintf(fp, "V30 %s %08lX %08lX %08lX\n", tag, a, b, c);
+    fclose(fp);
+}
+
 static INT  DIALOG_DlgDirListW( HWND hDlg, LPWSTR spec, INT idLBox, INT idStatic, UINT attrib, BOOL combo );
 static INT  DIALOG_DlgDirList( HWND hDlg, LPSTR spec, INT idLBox, INT idStatic, UINT attrib, BOOL combo );
 static BOOL DIALOG_DlgDirSelect( HWND hwnd, LPSTR str, INT len, INT id, BOOL win32, BOOL unicode, BOOL combo );
@@ -139,6 +150,7 @@ INT  WIN32API DialogBoxIndirectParamA(HINSTANCE hInst,
                       LPARAM lParamInit)
 {
     INT result;
+    w95_userdlg_trace("DialogBoxIndirectA ENTER", (unsigned long)hInst, (unsigned long)hwndOwner, (unsigned long)dlgproc);
     HWND hwnd = CreateDialogIndirectParamA(hInst, dlgtemplate, hwndOwner, dlgproc,
                                            lParamInit);
     if (hwnd)
@@ -154,8 +166,10 @@ INT  WIN32API DialogBoxIndirectParamA(HINSTANCE hInst,
         }
         result = dialog->doDialogBox();
         RELEASE_WNDOBJ(dialog);
+        w95_userdlg_trace("DialogBoxIndirectA RETURN", (unsigned long)hwnd, (unsigned long)result, 0);
         return result;
     }
+    w95_userdlg_trace("DialogBoxIndirectA FAILED", (unsigned long)hInst, 0, 0);
     return -1;
 }
 //******************************************************************************
@@ -165,6 +179,7 @@ INT  WIN32API DialogBoxIndirectParamW(HINSTANCE hInst, LPCVOID dlgtemplate,
                                       LPARAM lParamInit)
 {
     INT result;
+    w95_userdlg_trace("DialogBoxIndirectW ENTER", (unsigned long)hInst, (unsigned long)hwndOwner, (unsigned long)dlgproc);
     HWND hwnd = CreateDialogIndirectParamW(hInst, dlgtemplate, hwndOwner, dlgproc,
                                            lParamInit);
     if (hwnd)
@@ -180,8 +195,10 @@ INT  WIN32API DialogBoxIndirectParamW(HINSTANCE hInst, LPCVOID dlgtemplate,
         }
         result = dialog->doDialogBox();
         RELEASE_WNDOBJ(dialog);
+        w95_userdlg_trace("DialogBoxIndirectW RETURN", (unsigned long)hwnd, (unsigned long)result, 0);
         return result;
     }
+    w95_userdlg_trace("DialogBoxIndirectW FAILED", (unsigned long)hInst, 0, 0);
     return -1;
 }
 //******************************************************************************
@@ -435,14 +452,17 @@ BOOL WIN32API EndDialog(HWND hwnd, int retval)
   Win32Dialog *dialog;
   BOOL         ret;
 
+    w95_userdlg_trace("EndDialog ENTER", (unsigned long)hwnd, (unsigned long)retval, 0);
     dialog = (Win32Dialog *)Win32BaseWindow::GetWindowFromHandle(hwnd);
     if(!dialog || !dialog->IsDialog()) {
         dprintf(("GetDlgItem, window %x not found", hwnd));
         SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        w95_userdlg_trace("EndDialog INVALID", (unsigned long)hwnd, (unsigned long)retval, 0);
         return 0;
     }
     ret = dialog->endDialog(retval);
     RELEASE_WNDOBJ(dialog);
+    w95_userdlg_trace("EndDialog RETURN", (unsigned long)hwnd, (unsigned long)retval, (unsigned long)ret);
     return ret;
 }
 //******************************************************************************

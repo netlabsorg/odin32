@@ -1817,7 +1817,6 @@ BOOL HMGetFileNameFromHandle(HANDLE hObject, LPSTR lpszFileName, DWORD cbFileNam
 
   pHMHandle = &TabWin32Handles[iIndex];               /* call device handler */
   //SvL: Check if pDeviceHandler is set
-  OdinTrace("HMGetFileNameFromHandle", NULL, (DWORD)hObject, (DWORD)pHMHandle->pDeviceHandler);
   if (pHMHandle->pDeviceHandler && !IsBadReadPtr(pHMHandle->pDeviceHandler, 8))
   {
     fResult = pHMHandle->pDeviceHandler->GetFileNameFromHandle(&pHMHandle->hmHandleData,

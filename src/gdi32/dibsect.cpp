@@ -53,6 +53,7 @@
 #include "oslibgpi.h"
 #include "rgbcvt.h"
 #include <memmap.h>
+#include <win/options.h>
 
 #define DBG_LOCALLOG  DBG_dibsect
 #include "dbglocal.h"
@@ -61,6 +62,20 @@ static BOOL WIN32API DIBExceptionNotify(LPVOID lpBase, ULONG offset, BOOL fWrite
                                         DWORD dwSize, DWORD dwUserData);
 
 
+//******************************************************************************
+//ODIN.INI [ODINSYSTEM] DIBAlwaysMapped=1 (default): the DIB section bits are
+//always committed read/write, like on Windows. Without it Odin write-protects
+//them to detect changes; the first write then raises an exception, which kills
+//programs that use ESP as a general register in their rasterizers
+//(FS95 HG2D.DLL: SYS3171 with ESP=32AB0000). Costs a flush/sync around GDI
+//calls on DIB section DCs; DIBAlwaysMapped=0 restores the old tracking.
+//******************************************************************************
+static BOOL DIBAlwaysMapped()
+{
+    static int mode = -1;
+    if(mode < 0) mode = PROFILE_GetOdinIniInt(ODINSYSTEM_SECTION, "DIBAlwaysMapped", 1) ? 1 : 0;
+    return mode;
+}
 //******************************************************************************
 //******************************************************************************
 DIBSection::DIBSection(BITMAPINFOHEADER_W *pbmi, char *pColors, DWORD iUsage, DWORD hSection, DWORD dwOffset, HBITMAP hBitmap, int fFlip)
@@ -119,17 +134,26 @@ DIBSection::DIBSection(BITMAPINFOHEADER_W *pbmi, char *pColors, DWORD iUsage, DW
         }
    }
    if(!bmpBits) {
-        APIRET rc = DosAllocMem((PPVOID)&bmpBits, bmpsize*pbmi->biHeight, PAG_READ|PAG_COMMIT);
+        //Win9x apps (e.g. FS95) read a little past the end of a DIB section;
+        //Windows tolerates that (the memory behind it is mapped), so give the
+        //bits at least 64 KB of zeroed slack behind the bitmap, rounded to 64 KB
+        //(DosAllocMem reserves 64 KB granules anyway). The whole allocation is
+        //registered and commit-tracked, so reads and writes there are harmless.
+        DWORD cbBits  = bmpsize*pbmi->biHeight;
+        DWORD cbAlloc = (cbBits + 0x10000 + 0xFFFF) & ~0xFFFF;
+        APIRET rc = DosAllocMem((PPVOID)&bmpBits, cbAlloc,
+                                DIBAlwaysMapped() ? (PAG_READ|PAG_WRITE|PAG_COMMIT) : (PAG_READ|PAG_COMMIT));
+        if(DIBAlwaysMapped()) fDirty = TRUE;
         if(rc) {
             dprintf(("DosAllocMem failed with %d", rc));
             DebugInt3();
         }
-        if(MMAP_RegisterMemoryRange(DIBExceptionNotify, bmpBits, bmpsize*pbmi->biHeight, hBitmap) == FALSE) 
+        if(MMAP_RegisterMemoryRange(DIBExceptionNotify, bmpBits, cbAlloc, hBitmap) == FALSE) 
         {
             dprintf(("MMAP_RegisterMemoryRange failed!!"));
             DebugInt3();
         }
-        dwSize = bmpsize*pbmi->biHeight;
+        dwSize = cbAlloc;
    }
    else memset(bmpBits, 0, bmpsize*pbmi->biHeight);
 
@@ -837,6 +861,12 @@ void DIBSection::flush(HDC hdc, DWORD nYdest, DWORD nDestHeight, BOOL orgYInvers
 //******************************************************************************
 void DIBSection::setInvalid()
 {
+    if(DIBAlwaysMapped()) {
+        //keep the bits mapped: copy the GDI result back right away
+        fInvalid = TRUE;
+        sync();
+        return;
+    }
     if(!fInvalid) {
         dprintf(("DIBSection::setInvalid %x (%x)", GetBitmapHandle(), GetDIBObject()));
         APIRET rc = DosSetMem(bmpBits, dwSize, PAG_DECOMMIT);
@@ -866,6 +896,8 @@ void DIBSection::flush()
          DeleteDC(hdcFlush);
     }
     else flush(hdc, 0, pOS2bmp->cy); 
+
+    if(DIBAlwaysMapped()) return;   //stays read/write and dirty
 
     APIRET rc = DosSetMem(bmpBits, dwSize, PAG_READ);
     if(rc) {
@@ -904,6 +936,8 @@ void DIBSection::sync()
     else sync(hdc, 0, pOS2bmp->cy); 
    
     fInvalid = FALSE;
+
+    if(DIBAlwaysMapped()) return;   //stays read/write and dirty
 
     //Set bitmap memory to readonly again to detect updates
     rc = DosSetMem(bmpBits, dwSize, PAG_READ);

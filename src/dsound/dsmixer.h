@@ -9,6 +9,7 @@
 #ifndef __MIXER_H__
 #define __MIXER_H__
 
-void MixCallback(ULONG cbMix);
+// mixes cbMix bytes into the primary buffer; returns their start offset
+ULONG MixCallback(ULONG cbMix);
 
 #endif

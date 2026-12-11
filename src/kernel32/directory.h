@@ -6,6 +6,7 @@ void InitDirectories();
 
 char *InternalGetWindowsDirectoryA();
 char *InternalGetSystemDirectoryA();
+char *InternalGetWinSystemDirectoryA();
 
 #endif //__FILEIO_H__
  

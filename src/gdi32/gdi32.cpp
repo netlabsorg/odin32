@@ -24,6 +24,7 @@
 #include <dcdata.h>
 #include <winuser32.h>
 #include "font.h"
+#include <win/options.h>
 #include <stats.h>
 #include <objhandle.h>
 #include <winspool.h>
@@ -630,6 +631,28 @@ int WIN32API GetDeviceCaps(HDC hdc, int nIndex)
  int rc;
 
     rc = O32_GetDeviceCaps(hdc, nIndex);
+    // ODIN.INI [ODINSYSTEM] LogPixels=120 (or 144, ...): font resolution the
+    // Win32 programs see on the screen, like the Windows "large fonts"
+    // setting. Programs and dialogs size their fonts with it, so text and
+    // dialogs get bigger on high resolution screens. Printers are untouched.
+    if((nIndex == LOGPIXELSX || nIndex == LOGPIXELSY) && rc > 0)
+    {
+        static int logPixels = -1;
+        if(logPixels < 0)
+        {
+            logPixels = PROFILE_GetOdinIniInt(ODINSYSTEM_SECTION, "LogPixels", 0);
+            if(logPixels < 72 || logPixels > 480)
+                logPixels = 0;
+        }
+        if(logPixels)
+        {
+            // Open32 does not report DT_RASDISPLAY reliably: exclude printers
+            // by the DC data instead
+            pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
+            if(pHps == NULL || !pHps->isPrinter)
+                rc = logPixels;
+        }
+    }
     dprintf(("GDI32: GetDeviceCaps %x %s returned %d\n", hdc, GetDeviceCapsString(nIndex), rc));
     //SvL: 13-9-'98: NT returns -1 when using 16 bits colors, NOT 65536!
     if(nIndex == NUMCOLORS && rc > 256)

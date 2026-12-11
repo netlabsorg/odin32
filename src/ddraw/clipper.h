@@ -30,6 +30,8 @@ class OS2IDirectDrawClipper
         int             Referenced;
         inline  HRESULT       GetLastError() { return lastError; };
 
+        inline  HWND    GetClipWindow() { return clipWindow; }
+
         BOOL IsClipListChangedInt() 
         {
            BOOL ret = fClipListChangedInt;

@@ -78,6 +78,9 @@ class OS2TimerResolution
  * Class: OS2Timer                                                          *
  ****************************************************************************/
 
+class OS2Timer;
+BOOL timeOneShotDone(UINT IDEvent, OS2Timer *timer);   // time.cpp
+
 class OS2Timer
 {
 public:

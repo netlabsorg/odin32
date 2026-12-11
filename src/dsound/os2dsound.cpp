@@ -30,6 +30,8 @@
 #include "OS2Notify.h"
 #include <misc.h>
 
+void dslog(const char *fmt, ...);   // initterm.cpp (DSOUND_LOG)
+
 // TODO: handle cooperative levels properly!!
 
 // this flag is set if the OS2IDirectObject exists
@@ -166,6 +168,16 @@ HRESULT WIN32API SoundCreateSoundBuffer(THIS_
       return DSERR_INVALIDPARAM;
    }
 
+   if (lpDSBufferDesc->lpwfxFormat)
+      dslog("DSOUND: CreateSoundBuffer flags %lx size %lu: %d bit, %lu Hz, %d ch",
+            lpDSBufferDesc->dwFlags, lpDSBufferDesc->dwBufferBytes,
+            lpDSBufferDesc->lpwfxFormat->wBitsPerSample,
+            lpDSBufferDesc->lpwfxFormat->nSamplesPerSec,
+            lpDSBufferDesc->lpwfxFormat->nChannels);
+   else
+      dslog("DSOUND: CreateSoundBuffer flags %lx size %lu (primary)",
+            lpDSBufferDesc->dwFlags, lpDSBufferDesc->dwBufferBytes);
+
    if (lpDSBufferDesc->dwFlags & DSBCAPS_PRIMARYBUFFER) {
       *lplpDirectSoundBuffer = (LPDIRECTSOUNDBUFFER)me->primary;
       return DS_OK;
@@ -177,6 +189,7 @@ HRESULT WIN32API SoundCreateSoundBuffer(THIS_
    }
    if (sndbuf->GetLastError() != DS_OK) {
       ULONG lastErr = sndbuf->GetLastError();
+      dslog("DSOUND: CreateSoundBuffer failed %lx", lastErr);
       delete sndbuf;
       return lastErr;
    }
@@ -253,6 +266,11 @@ HRESULT WIN32API SoundDuplicateSoundBuffer(THIS_ LPDIRECTSOUNDBUFFER lpBuf, LPLP
    tgtBuf->Vtbl.fnAddRef(tgtBuf);
 
    *lplpDirectSoundBuffer = (LPDIRECTSOUNDBUFFER)tgtBuf;
+   {
+      static ULONG c = 0;
+      if (++c <= 40 || (c % 100) == 0)
+         dslog("DSOUND: DuplicateSoundBuffer #%lu %p -> %p", c, lpBuf, tgtBuf);
+   }
 
    return DS_OK;
 }
@@ -269,6 +287,7 @@ HRESULT WIN32API SoundSetCooperativeLevel(THIS_ HWND hwndClient, DWORD level)
    }
    me->hwndClient = (HWND)hwndClient;
    me->CoopLevel  = level;
+   dslog("DSOUND: SetCooperativeLevel %lx", level);
    return DS_OK;
 }
 

@@ -2446,6 +2446,14 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
     BOOL  fInheritEnvSet = FALSE;
     LPSTR lpstr;
 
+    /* Word 95: determine whether self-registration starts a helper program. */
+    if(getenv("ODIN_WORD95_TRACE") && getenv("ODIN_WORD95_TRACE")[0] == '1') {
+        OdinTrace("W95-CreateProcess-App", lpApplicationName ? lpApplicationName : "(null)",
+                  (DWORD)dwCreationFlags, (DWORD)lpCurrentDirectory);
+        OdinTrace("W95-CreateProcess-Cmd", lpCommandLine ? lpCommandLine : "(null)",
+                  (DWORD)bInheritHandles, (DWORD)lpEnvironment);
+    }
+
     dprintf(("KERNEL32: CreateProcessA %s cline:%s inherit:%d cFlags:%x Env:%x CurDir:%s StartupFlags:%x\n",
             lpApplicationName, lpCommandLine, bInheritHandles, dwCreationFlags,
             lpEnvironment, lpCurrentDirectory, lpStartupInfo));
@@ -2913,6 +2921,8 @@ HINSTANCE WIN32API WinExec(LPCSTR lpCmdLine, UINT nCmdShow)
  DWORD               rc;
  HINSTANCE           hInstance;
 
+    if(getenv("ODIN_WORD95_TRACE") && getenv("ODIN_WORD95_TRACE")[0] == '1')
+        OdinTrace("W95-WinExec", lpCmdLine ? lpCmdLine : "(null)", (DWORD)nCmdShow, 0);
     dprintf(("KERNEL32: WinExec lpCmdLine='%s' nCmdShow=%d\n", lpCmdLine));
     startinfo.cb = sizeof(startinfo);
     startinfo.dwFlags = STARTF_USESHOWWINDOW;
@@ -3023,6 +3033,61 @@ HINSTANCE WINAPI LoadModule( LPCSTR name, LPVOID paramBlock )
 }
 //******************************************************************************
 //******************************************************************************
+/* Office 95 direct DllRegisterServer diagnostics.  The installer resolves
+ * exports directly, so tracing the regsvr32 utility cannot observe them.
+ * Preserve every HRESULT and the Win32 calling convention.  Only enabled
+ * in the isolated ODIN_COMPAT_WINDIR process.
+ */
+typedef HRESULT (WIN32API *O95REGPROC)(void);
+static O95REGPROC o95RegOriginal[8] = {0};
+static HMODULE o95RegModules[8] = {0};
+static HRESULT o95RegDispatch(unsigned idx)
+{
+    HRESULT hr;
+    OdinTrace("O95-DllRegEnter", "DllRegisterServer", (DWORD)o95RegModules[idx], (DWORD)idx);
+    hr = o95RegOriginal[idx]();
+    OdinTrace("O95-DllRegHRESULT", "DllRegisterServer", (DWORD)o95RegModules[idx], (DWORD)hr);
+    return hr;
+}
+#define O95_REG_WRAPPER(n) static HRESULT WIN32API o95RegWrapper##n(void) { return o95RegDispatch(n); }
+O95_REG_WRAPPER(0)
+O95_REG_WRAPPER(1)
+O95_REG_WRAPPER(2)
+O95_REG_WRAPPER(3)
+O95_REG_WRAPPER(4)
+O95_REG_WRAPPER(5)
+O95_REG_WRAPPER(6)
+O95_REG_WRAPPER(7)
+#undef O95_REG_WRAPPER
+static FARPROC o95RegWrappers[8] = {
+    (FARPROC)o95RegWrapper0, (FARPROC)o95RegWrapper1,
+    (FARPROC)o95RegWrapper2, (FARPROC)o95RegWrapper3,
+    (FARPROC)o95RegWrapper4, (FARPROC)o95RegWrapper5,
+    (FARPROC)o95RegWrapper6, (FARPROC)o95RegWrapper7
+};
+static FARPROC o95RegMaybeWrap(HMODULE mod, LPCSTR name, FARPROC proc)
+{
+    unsigned i;
+    const char *windir = getenv("ODIN_COMPAT_WINDIR");
+    if (!windir || !*windir || !name || (DWORD)name <= 0xFFFF ||
+        strcmp(name, "DllRegisterServer") || !proc)
+        return proc;
+    for (i = 0; i < 8; ++i) {
+        if (o95RegModules[i] == mod && o95RegOriginal[i] == (O95REGPROC)proc)
+            return o95RegWrappers[i];
+    }
+    for (i = 0; i < 8; ++i) {
+        if (!o95RegOriginal[i]) {
+            o95RegOriginal[i] = (O95REGPROC)proc;
+            o95RegModules[i] = mod;
+            OdinTrace("O95-DllRegWrapped", "DllRegisterServer", (DWORD)mod, (DWORD)i);
+            return o95RegWrappers[i];
+        }
+    }
+    OdinTrace("O95-DllRegSlotsFull", "DllRegisterServer", (DWORD)mod, (DWORD)proc);
+    return proc;
+}
+
 FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
 {
  Win32ImageBase *winmod;
@@ -3059,6 +3124,7 @@ FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
                 dprintf(("KERNEL32:  GetProcAddress %s from %X returned %X\n", lpszProc, hModule, proc));
         else    dprintf(("KERNEL32:  GetProcAddress %x from %X returned %X\n", lpszProc, hModule, proc));
 
+        proc = o95RegMaybeWrap(hModule, lpszProc, proc);
         SetLastError(ERROR_SUCCESS);
         return proc;
   }
@@ -3067,6 +3133,7 @@ FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
   if(HIWORD(lpszProc))
         dprintf(("KERNEL32:  GetProcAddress %s from %X returned %X\n", lpszProc, hModule, proc));
   else  dprintf(("KERNEL32:  GetProcAddress %x from %X returned %X\n", lpszProc, hModule, proc));
+  proc = o95RegMaybeWrap(hModule, lpszProc, proc);
   SetLastError(ERROR_SUCCESS);
   return(proc);
 }

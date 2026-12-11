@@ -316,9 +316,13 @@ static DWORD WINAPI PlaySound_Thread(LPVOID arg)
  * Author    : Patrick Haller [Tue, 1998/05/05 10:44]
  *****************************************************************************/
 
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 BOOL WINAPI PlaySoundA(LPCSTR pszSound, HMODULE hmod, DWORD fdwSound)
 {
     static LPSTR StrDup = NULL;
+
+    wmlog("WINMM: PlaySoundA flags %lx", fdwSound);
 
     TRACE("pszSound='%p' hmod=%04X fdwSound=%08lX\n",
 	  pszSound, hmod, fdwSound);

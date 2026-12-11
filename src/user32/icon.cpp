@@ -39,6 +39,8 @@
 #define CBM_INIT_W         4
 
 
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);   // kernel32
+extern "C" BOOL WIN32API IsBadReadPtr(const void *lp, UINT cb);             // kernel32
 //******************************************************************************
 //******************************************************************************
 ULONG QueryConvertedIconSize(WINBITMAPINFOHEADER *bmpHdr, int size, BOOL fResizeTo40x40 = FALSE)
@@ -58,14 +60,8 @@ ULONG QueryConvertedIconSize(WINBITMAPINFOHEADER *bmpHdr, int size, BOOL fResize
         rgbsize = (1<<bmpHdr->biBitCount)*sizeof(RGB2);
   else  rgbsize = 0;
 
-  if(bmpHdr->biSizeImage == 0 && bmpHdr->biCompression == 0) {
-        bmpHdr->biSizeImage = bwsize + colorsize;
-  }
-
-  //SvL: 28-09-'98: cllngenu.dll has an incorrect size in the header
-  if(bmpHdr->biSizeImage < colorsize) {
-        bmpHdr->biSizeImage = colorsize;
-  }
+  // (biSizeImage is not needed here; don't write into the resource: it may
+  //  be read-only, e.g. the icon of a program a setup creates a link to)
   //bitmapfileheader for AndXor mask + 2 RGB structs + bitmapfileheader
   //for color bitmap + RGB structs for all the colors
   //SvL, 3-3-98: 2*bwsize
@@ -103,9 +99,6 @@ void *ConvertIcon(WINBITMAPINFOHEADER *bmpHdr, int size, int *os2size, int offse
         rgbsize = (1<<bmpHdr->biBitCount)*sizeof(RGB2);
   else  rgbsize = 0;
 
-  if(bmpHdr->biSizeImage == 0 && bmpHdr->biCompression == 0) {
-        bmpHdr->biSizeImage = bwsize + colorsize;
-  }
   dprintf(("Icon size    : %d", bmpHdr->biSizeImage));
   dprintf(("Icon Width   : %d", bmpHdr->biWidth));
   //height for both the XOR and AND bitmap (color & BW)
@@ -113,10 +106,6 @@ void *ConvertIcon(WINBITMAPINFOHEADER *bmpHdr, int size, int *os2size, int offse
   dprintf(("Icon Bitcount: %d", bmpHdr->biBitCount));
   dprintf(("Icon Compress: %d", bmpHdr->biCompression));
 
-  //SvL: 28-09-'98: cllngenu.dll has an incorrect size in the header
-  if(bmpHdr->biSizeImage < colorsize) {
-        bmpHdr->biSizeImage = colorsize;
-  }
   //bitmapfileheader for AndXor mask + 2 RGB structs + bitmapfileheader
   //for color bitmap + RGB structs for all the colors
   //SvL, 3-3-98: 2*bwsize
@@ -273,6 +262,63 @@ void *ConvertIcon(WINBITMAPINFOHEADER *bmpHdr, int size, int *os2size, int offse
   return (void *)iconhdr;
 }
 
+//******************************************************************************
+// A Windows DIB icon of size bytes we can convert?
+//******************************************************************************
+static BOOL IconDIBValid(WINBITMAPINFOHEADER *bmp, int size)
+{
+  if(bmp == NULL || size < (int)sizeof(WINBITMAPINFOHEADER)) return FALSE;
+  if(bmp->biSize < sizeof(WINBITMAPINFOHEADER) || bmp->biWidth <= 0 || bmp->biWidth > 256 ||
+     bmp->biHeight <= 0 || bmp->biHeight > 512 || bmp->biCompression != 0 ||
+     (bmp->biBitCount != 1 && bmp->biBitCount != 4 && bmp->biBitCount != 8 &&
+      bmp->biBitCount != 16 && bmp->biBitCount != 24 && bmp->biBitCount != 32))
+      return FALSE;
+  if(DIB_GetDIBImageBytes(bmp->biWidth, bmp->biHeight/2, bmp->biBitCount) +
+     DIB_GetDIBImageBytes(bmp->biWidth, bmp->biHeight/2, 1) +
+     (int)bmp->biSize > size + 4)
+      return FALSE;
+  return TRUE;
+}
+//******************************************************************************
+// An icon resource we can convert? (Windows DIB icon, sane size and depth,
+// completely inside the resource.) Broken or PNG icons are skipped.
+//******************************************************************************
+static WINBITMAPINFOHEADER *IconResource(HINSTANCE hInstance, WORD id, int *pSize)
+{
+  HRSRC  hRes = FindResourceA(hInstance, (LPCSTR)(ULONG)id, (LPSTR)NTRT_ICON);
+  HGLOBAL hGlob;
+  WINBITMAPINFOHEADER *bmp;
+  int    size;
+
+  if(hRes == NULL) return NULL;
+  size = SizeofResource(hInstance, hRes);
+  hGlob = LoadResource(hInstance, hRes);
+  if(hGlob == NULL) return NULL;
+  bmp = (WINBITMAPINFOHEADER *)LockResource(hGlob);
+  if(bmp == NULL || size < (int)sizeof(WINBITMAPINFOHEADER)) return NULL;
+  if(IsBadReadPtr(bmp, size)) {
+      OdinTraceExt("ICO-badptr", (DWORD)bmp, (DWORD)size);
+      return NULL;
+  }
+  if(bmp->biSize < sizeof(WINBITMAPINFOHEADER) || bmp->biWidth <= 0 || bmp->biWidth > 256 ||
+     bmp->biHeight <= 0 || bmp->biHeight > 512 || bmp->biCompression != 0 ||
+     (bmp->biBitCount != 1 && bmp->biBitCount != 4 && bmp->biBitCount != 8 &&
+      bmp->biBitCount != 16 && bmp->biBitCount != 24 && bmp->biBitCount != 32))
+  {
+      dprintf(("ConvertIconGroup: icon %d skipped (not a supported icon)", id));
+      return NULL;
+  }
+  if(DIB_GetDIBImageBytes(bmp->biWidth, bmp->biHeight/2, bmp->biBitCount) +
+     DIB_GetDIBImageBytes(bmp->biWidth, bmp->biHeight/2, 1) +
+     (int)bmp->biSize > size + 4)
+  {
+      dprintf(("ConvertIconGroup: icon %d skipped (resource too small)", id));
+      return NULL;
+  }
+  *pSize = size;
+  return bmp;
+}
+
 extern "C" {
 
 //******************************************************************************
@@ -288,6 +334,14 @@ void * WIN32API ConvertIconGroup(void *hdr, HINSTANCE hInstance, DWORD *ressize)
  HRSRC                   hRes;
  int                     nricons = 0;
 
+  OdinTraceExt("ICO-group", (DWORD)hdr, (DWORD)hInstance);
+  if(hdr == NULL || IsBadReadPtr(hdr, sizeof(IconHeader)) ||
+     IsBadReadPtr(hdr, sizeof(IconHeader) + ihdr->wCount * sizeof(ResourceDirectory)))
+  {
+      OdinTraceExt("ICO-group-bad", (DWORD)hdr, 0);
+      *ressize = 0;
+      return NULL;
+  }
   dprintf(("Icon Group type :%d", ihdr->wType));
   dprintf(("Icon Group count:%d", ihdr->wCount));
   for(i=0;i<ihdr->wCount;i++) {
@@ -297,16 +351,18 @@ void * WIN32API ConvertIconGroup(void *hdr, HINSTANCE hInstance, DWORD *ressize)
         dprintf2(("Colors  : %d", (int)rdir->bColorCount));
         dprintf2(("Bits    : %d", rdir->wBitCount));
         dprintf2(("ResBytes: %d", rdir->lBytesInRes));
-	hRes = FindResourceA(hInstance, 
-                             (LPCSTR)rdir->wNameOrdinal, (LPSTR)NTRT_ICON);
-
-        groupsize += QueryConvertedIconSize((WINBITMAPINFOHEADER *)LockResource(LoadResource(hInstance, hRes)),
-                                            SizeofResource(hInstance, hRes));
+        int icoSize;
+        WINBITMAPINFOHEADER *ico = IconResource(hInstance, rdir->wNameOrdinal, &icoSize);
+        if(ico == NULL) {
+            rdir++;
+            continue;
+        }
+        groupsize += QueryConvertedIconSize(ico, icoSize);
         //add centered icon if size is 32x32
-        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4) 
+        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4 &&
+           ico->biWidth == 32 && ico->biHeight == 64)
         {
-            groupsize += QueryConvertedIconSize((WINBITMAPINFOHEADER *)LockResource(LoadResource(hInstance, hRes)),
-                                                SizeofResource(hInstance, hRes), TRUE);
+            groupsize += QueryConvertedIconSize(ico, icoSize, TRUE);
             //extra pixels
             groupsize += (40*8 + 8*32)*rdir->wBitCount/8;
             nricons++;
@@ -325,22 +381,22 @@ void * WIN32API ConvertIconGroup(void *hdr, HINSTANCE hInstance, DWORD *ressize)
         bafh->cbSize    = sizeof(BITMAPARRAYFILEHEADER2);
         bafh->cxDisplay = 0;
         bafh->cyDisplay = 0;
-	hRes = FindResourceA(hInstance, 
-                             (LPCSTR)rdir->wNameOrdinal, (LPSTR)NTRT_ICON);
-        if(hRes == NULL) {
+        int icoSize2 = 0;
+	iconhdr = IconResource(hInstance, rdir->wNameOrdinal, &icoSize2);
+        if(iconhdr == NULL) {
                 dprintf(("Can't find icon!"));
                 rdir++;
                 continue;
         }
-	iconhdr = (WINBITMAPINFOHEADER *)LockResource(LoadResource(hInstance, hRes));
-	os2icon = ConvertIcon(iconhdr, SizeofResource(hInstance, hRes), &os2iconsize, (ULONG)bafh - (ULONG)orgbafh + sizeof(BITMAPARRAYFILEHEADER2)-sizeof(BITMAPFILEHEADER2));
+	os2icon = ConvertIcon(iconhdr, icoSize2, &os2iconsize, (ULONG)bafh - (ULONG)orgbafh + sizeof(BITMAPARRAYFILEHEADER2)-sizeof(BITMAPFILEHEADER2));
         if(os2icon == NULL) {
                 dprintf(("Can't convert icon!"));
                 rdir++;
                 continue;
         }
 
-        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4) 
+        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4 &&
+           iconhdr->biWidth == 32 && iconhdr->biHeight == 64)
         {
                 //add 40x40 icon by centering 32x32 icon in 40x40 grid
                 //(resize is really ugly)
@@ -350,7 +406,7 @@ void * WIN32API ConvertIconGroup(void *hdr, HINSTANCE hInstance, DWORD *ressize)
 
 	        bafh = (BITMAPARRAYFILEHEADER2 *)((ULONG)&bafh->bfh2 + os2iconsize);
 
-                os2icon = ConvertIcon(iconhdr, SizeofResource(hInstance, hRes), &os2iconsize, (ULONG)bafh - (ULONG)orgbafh + sizeof(BITMAPARRAYFILEHEADER2)-sizeof(BITMAPFILEHEADER2), TRUE);
+                os2icon = ConvertIcon(iconhdr, icoSize2, &os2iconsize, (ULONG)bafh - (ULONG)orgbafh + sizeof(BITMAPARRAYFILEHEADER2)-sizeof(BITMAPFILEHEADER2), TRUE);
         	if(os2icon == NULL) {
                 	dprintf(("Can't convert icon!"));
 	                rdir++;
@@ -387,6 +443,25 @@ void *WIN32API ConvertIconGroupIndirect(void *lpIconData, DWORD iconsize,
  int                     nricons = 0;
  void                   *winicon;
 
+  // Is this really an .ICO file? (setups create links to AVI files and the
+  // like; FS95 crashed converting a 14 MB video as icon)
+  if(lpIconData == NULL || iconsize < sizeof(ICONDIR) || ihdr->idReserved != 0 ||
+     ihdr->idType != 1 || ihdr->idCount == 0 || ihdr->idCount > 64 ||
+     sizeof(ICONDIR) + ihdr->idCount * sizeof(ICONDIRENTRY) > iconsize)
+  {
+      dprintf(("ConvertIconGroupIndirect: not an icon file"));
+      *ressize = 0;
+      return NULL;
+  }
+  for(i=0;i<ihdr->idCount;i++) {
+      if(rdir[i].dwImageOffset >= iconsize || rdir[i].dwBytesInRes > iconsize - rdir[i].dwImageOffset ||
+         !IconDIBValid((WINBITMAPINFOHEADER *)((char *)lpIconData + rdir[i].dwImageOffset), rdir[i].dwBytesInRes))
+      {
+          dprintf(("ConvertIconGroupIndirect: icon %d invalid", i));
+          *ressize = 0;
+          return NULL;
+      }
+  }
   dprintf(("Icon Group type :%d", ihdr->idType));
   dprintf(("Icon Group count:%d", ihdr->idCount));
   for(i=0;i<ihdr->idCount;i++) {
@@ -434,7 +509,8 @@ void *WIN32API ConvertIconGroupIndirect(void *lpIconData, DWORD iconsize,
                 continue;
         }
 
-        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4) 
+        if(rdir->bWidth == 32 && rdir->bHeight == 32 && rdir->wBitCount >= 4 &&
+           iconhdr->biWidth == 32 && iconhdr->biHeight == 64)
         {
                 //add 40x40 icon by centering 32x32 icon in 40x40 grid
                 //(resize is really ugly)

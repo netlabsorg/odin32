@@ -18,6 +18,7 @@
 #include <odinwrap.h>
 #include <misc.h>
 #include <handlemanager.h>
+#include <vmutex.h>
 
 #include "os2timer.h"
 #include "time.h"
@@ -135,15 +136,50 @@ MMRESULT WINAPI timeEndPeriod(UINT cMilliseconds)
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-MMRESULT WINAPI timeKillEvent(UINT IDEvent)
+// timeKillEvent and the automatic end of a fired one-shot timer race for
+// the timer id: whoever frees the handle owns the creation reference.
+static VMutex timerIdMutex;
+
+static OS2Timer *timerDetachID(UINT IDEvent, OS2Timer *expect)
 {
   OS2Timer *os2timer = NULL;
 
-  if(HMHandleTranslateToOS2(IDEvent, (PULONG)&os2timer) != NO_ERROR) {
+  timerIdMutex.enter();
+  if(HMHandleTranslateToOS2(IDEvent, (PULONG)&os2timer) != NO_ERROR ||
+     (expect && os2timer != expect))
+      os2timer = NULL;
+  else
+      HMHandleFree(IDEvent);
+  timerIdMutex.leave();
+  return os2timer;
+}
+
+// Windows deletes a TIME_ONESHOT event after it fired; the program does not
+// have to call timeKillEvent. Without this every one-shot kept its thread
+// (Need for Speed 3 sets one per frame: hundreds of idle timer threads).
+BOOL timeOneShotDone(UINT IDEvent, OS2Timer *timer)
+{
+  return timerDetachID(IDEvent, timer) != NULL;
+}
+
+UINT MMTimerSet(UINT wDelay, LPTIMECALLBACK lptc, DWORD dwUser, UINT fuEvent);  // os2timer.cpp
+BOOL MMTimerKill(UINT id);
+
+MMRESULT WINAPI timeKillEvent(UINT IDEvent)
+{
+  // all timers run on the one timer thread now (os2timer.cpp)
+  MMTimerKill(IDEvent);
+  return TIMERR_NOERROR;
+}
+
+static MMRESULT WINAPI timeKillEvent_old(UINT IDEvent)
+{
+  OS2Timer *os2timer = timerDetachID(IDEvent, NULL);
+
+  if(os2timer == NULL) {
       dprintf(("invalid timer id"));
       return TIMERR_NOERROR; //TODO: should we return an error here??
   }
-  HMHandleFree(IDEvent);
 
   os2timer->KillTimer();
   os2timer->release();
@@ -197,6 +233,10 @@ MMRESULT WINAPI timeSetEvent(UINT wDelay, UINT wResolution,
      if ((wResolution < OS2TIMER_RESOLUTION_MINIMUM) ||
          (wResolution > OS2TIMER_RESOLUTION_MAXIMUM))
       return NULL;
+
+  // one thread for all timers, callbacks catch up after each system tick
+  // (os2timer.cpp); the per-timer OS2Timer threads are no longer used
+  return (MMRESULT)MMTimerSet(wDelay, lptc, dwUser, fuEvent);
 
   timer = new OS2Timer();
   if(timer == NULL)

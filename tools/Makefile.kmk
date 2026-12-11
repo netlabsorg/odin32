@@ -11,6 +11,7 @@ include $(KBUILD_PATH)/subheader.kmk
 include $(PATH_SUB_CURRENT)/common/Makefile.kmk
 include $(PATH_SUB_CURRENT)/impdef/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wrc/Makefile.kmk
+include $(PATH_SUB_CURRENT)/word95reg/Makefile.kmk
 # install/ builds odininst.exe, the end-user installer, which links the RUNTIME
 # import libs (kernel32.lib/user32.lib/advapi32.lib).  Those don't exist until
 # the DLLs are built, so odininst cannot be part of the early host-tool

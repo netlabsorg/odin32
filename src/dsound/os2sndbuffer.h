@@ -103,7 +103,7 @@ class OS2IDirectSoundBuffer
     friend    HRESULT __stdcall SoundBufUnlock(THIS_ LPVOID,DWORD,LPVOID,DWORD ) ;
     friend    HRESULT __stdcall SoundBufRestore(THIS  ) ;
 
-    friend    void MixCallback(ULONG cbMix);
+    friend    ULONG MixCallback(ULONG cbMix);
     friend    void MixFunc (OS2IDirectSoundBuffer *firstBuf, OS2IDirectSoundBuffer *outBuf, ULONG cbMix);
     friend    void MixOneBuffer(OS2IDirectSoundBuffer *inBuf, int tomix, int outrate);
 };

@@ -767,6 +767,7 @@ EXPORTS
     "_clipboardOdinToPMFormat@4"                                 @2044 NONAME
 
     "_GetOS2Icon@4"                                              @2045 NONAME
+    "_OdinSetDDrawMouseScale@12"                                 @2066 NONAME
 
     GetWindowInfo = "_GetWindowInfo@8"                           @2046
     _HPSToHDC                                                    @2047

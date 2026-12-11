@@ -130,3 +130,27 @@ int MSVCRT_strncmp (const char* a,const char* b,MSVCRT(size_t) c)
   return strncmp(a,b,c);
 }
 
+
+/*********************************************************************
+ *		strlen (MSVCRT.@)
+ *
+ * Microsoft's strlen (intel/strlen.asm) returns with ECX = the string
+ * pointer ("mov ecx,string; sub eax,ecx") and hand written code relies on
+ * it: FS95 MODULES\NUMERIC.DLL calls strlen through the EXE and keeps using
+ * ECX as the string pointer afterwards. The libc strlen leaves ECX = -7
+ * for a five character string (repne scasb), so Time & Season crashed
+ * reading address 0xFFFFFFFA. Keep EDX untouched as well.
+ */
+__asm__(
+"\t.text\n"
+"\t.globl _MSVCRT_strlen_ms\n"
+"_MSVCRT_strlen_ms:\n"
+"\tmovl 4(%esp),%ecx\n"
+"\tmovl %ecx,%eax\n"
+"1:\tcmpb $0,(%eax)\n"
+"\tje 2f\n"
+"\tincl %eax\n"
+"\tjmp 1b\n"
+"2:\tsubl %ecx,%eax\n"
+"\tret\n"
+);

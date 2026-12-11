@@ -31,14 +31,14 @@
 
   dprintf(("DDRAW: Conv8to16(%d,%d ,%d,%d)",dwTop,dwLeft,dwWidth,dwHeight));
 
-  pSrcLine = pFB + (dwTop*dwPitchDB) + dwLeft;
-  pDstLine = pDB + (dwTop*dwPitchFB) + (dwLeft*2);
+  pSrcLine = pFB + (dwTop*dwPitchFB) + dwLeft;    // pitches were swapped
+  pDstLine = pDB + (dwTop*dwPitchDB) + (dwLeft*2);
 
   for ( ; dwHeight; dwHeight--)
   {
     for (int x=0; x<dwWidth; x++)
     {
-      *(((WORD*)pDstLine)+x) = ((WORD*)pPalette)[pSrcLine[x]];
+      *(((WORD*)pDstLine)+x) = ((WORD*)pPalette)[(unsigned char)pSrcLine[x]]  /* was signed */;
 
     }
     pSrcLine += dwPitchFB;
@@ -61,8 +61,10 @@
 
   dprintf(("DDRAW: Conv8to24"));
 
-  pSrcLine = pFB + (dwTop*dwPitchDB) + dwLeft;
-  pDstLine = pDB + (dwTop*dwPitchFB) + (dwLeft*3);
+  // src is the 8 bit buffer (pitch FB), dst the screen copy (pitch DB);
+  // the start offsets used the pitches the wrong way round
+  pSrcLine = pFB + (dwTop*dwPitchFB) + dwLeft;
+  pDstLine = pDB + (dwTop*dwPitchDB) + (dwLeft*3);
 
   for (;dwHeight;dwHeight--)
   {
@@ -70,7 +72,7 @@
     pIter=pDstLine;
     for (int x=0;x<dwWidth;x++)
     {
-      *((DWORD*)pIter) = ((DWORD*)pPalette)[pSrcLine[x]];
+      *((DWORD*)pIter) = ((DWORD*)pPalette)[(unsigned char)pSrcLine[x]]  /* was signed: index>=128 read before the table */;
       pIter+=3;
     }
     pSrcLine += dwPitchFB;
@@ -92,14 +94,16 @@
 
   dprintf(("DDRAW: Conv8to32"));
 
-  pSrcLine = pFB + (dwTop*dwPitchDB) + dwLeft;
-  pDstLine = pDB + (dwTop*dwPitchFB) + (dwLeft*4);
+  // src is the 8 bit buffer (pitch FB), dst the screen copy (pitch DB);
+  // the start offsets used the pitches the wrong way round
+  pSrcLine = pFB + (dwTop*dwPitchFB) + dwLeft;
+  pDstLine = pDB + (dwTop*dwPitchDB) + (dwLeft*4);
 
   for(;dwHeight;dwHeight--)
   {
     for(int x=0;x<dwWidth;x++)
     {
-      *(((DWORD*)pDstLine)+x) = ((DWORD*)pPalette)[pSrcLine[x]];
+      *(((DWORD*)pDstLine)+x) = ((DWORD*)pPalette)[(unsigned char)pSrcLine[x]]  /* was signed: index>=128 read before the table */;
 
     }
     pSrcLine += dwPitchFB;

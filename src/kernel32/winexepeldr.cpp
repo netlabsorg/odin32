@@ -192,7 +192,11 @@ ULONG Win32PeLdrExe::getDefaultStackSize()
 {
     //Note: MUST use 128kb as a minimum. Or else the workarounds for out of
     //      stack space in 16 bits code (thread entrypoint) might fail.
-    return (poh->SizeOfStackReserve > 128*1024) ? poh->SizeOfStackReserve : 128*1024;
+    //      Windows itself never gives a thread less than 1MB: Watcom built
+    //      games (Need for Speed 3: SizeOfStackReserve 32000 bytes) run their
+    //      window thread with big local buffers and overran Odin's 128kb.
+    //      Only reserved address space; OS/2 commits the pages on use.
+    return (poh->SizeOfStackReserve > 1024*1024) ? poh->SizeOfStackReserve : 1024*1024;
 }
 //******************************************************************************
 //******************************************************************************

@@ -270,11 +270,24 @@ static BOOL SaveIconFileAsOS2ICO(const char *szFileName, const char *szXPMFileNa
     DWORD ressize, filesize;
     BOOL  ret = FALSE;
 
-    if (!(fICOFile = _lopen(szFileName, OF_READ)))
+    fICOFile = _lopen(szFileName, OF_READ);
+    if (fICOFile == HFILE_ERROR || fICOFile == 0) {
+        fICOFile = 0;
         goto failure;
+    }
     _llseek(fICOFile, 0, FILE_END);
     filesize = _llseek(fICOFile, 0, FILE_CURRENT);
     _llseek(fICOFile, 0, FILE_BEGIN);
+    {
+        // only real .ICO files (header 0, 1, count); links may point to
+        // videos or documents (FS95: a 14 MB AVI)
+        WORD hdr[3];
+        if (filesize < 6 || filesize > 1024*1024 ||
+            _lread(fICOFile, hdr, sizeof(hdr)) != sizeof(hdr) ||
+            hdr[0] != 0 || hdr[1] != 1 || hdr[2] == 0)
+            goto failure;
+        _llseek(fICOFile, 0, FILE_BEGIN);
+    }
 
     lpWinIcon = malloc(filesize);
     if(lpWinIcon == NULL) goto failure;
@@ -308,7 +321,12 @@ static BOOL SaveIconResAsOS2ICO(GRPICONDIR *pIconDir, HINSTANCE hInstance,
     if (!(fXPMFile = fopen(szXPMFileName, "wb")))
         return 0;
 
-    lpOS2Icon = ConvertIconGroup((void *)pIconDir, hInstance, &ressize);
+    lpOS2Icon = NULL;
+    ressize = 0;
+    // the icon directory of a program loaded as data file may not be readable
+    // (FS95 setup crashed here while creating its start menu link)
+    if(pIconDir && !IsBadReadPtr(pIconDir, sizeof(GRPICONDIR)))
+        lpOS2Icon = ConvertIconGroup((void *)pIconDir, hInstance, &ressize);
     if(lpOS2Icon) {
         fwrite(lpOS2Icon, 1, ressize, fXPMFile);
         free(lpOS2Icon);

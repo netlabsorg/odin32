@@ -23,6 +23,7 @@
 #include "wine/port.h"
 
 #include <string.h>
+#include <stdlib.h>
 #ifdef HAVE_SYS_ERRNO_H
 # include <sys/errno.h>
 #endif
@@ -346,6 +347,14 @@ static HRESULT WINAPI SysMouseAImpl_SetDataFormat(
 
 /* low-level mouse hook */
 #ifdef __WIN32OS2__
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);   /* kernel32 (ODIN_TRACE) */
+static BOOL fRecenterBroken = FALSE;    /* recentering does not work here: off */
+static int  cFailed = 0;
+static BOOL fRecentered = FALSE;        /* pointer was just put into the middle */
+static int  cSnapBack = 0;
+static LONG recX, recY, recThrX, recThrY;
+#endif
+#ifdef __WIN32OS2__
 static LRESULT CALLBACK dinput_mouse_hook(SysMouseAImpl* This, int code, WPARAM wparam, LPARAM lparam )
 #else
 static LRESULT CALLBACK dinput_mouse_hook( int code, WPARAM wparam, LPARAM lparam )
@@ -395,6 +404,23 @@ static LRESULT CALLBACK dinput_mouse_hook( int code, WPARAM wparam, LPARAM lpara
 	  if (hook->pt.y != This->prevY)
 	    GEN_EVENT(This->offset_array[WINE_MOUSE_Y_POSITION], hook->pt.y, hook->time, 0);
 	} else {
+#ifdef __WIN32OS2__
+	  /* An absolute pointing device (VirtualBox/VMware mouse integration,
+	     tablets) puts the pointer straight back where the host pointer is
+	     after we moved it to the middle: that is no movement of the mouse.
+	     Twice in a row: recentering is useless here, switch it off. */
+	  if (fRecentered) {
+	    fRecentered = FALSE;
+	    if (abs(hook->pt.x - recX) > recThrX || abs(hook->pt.y - recY) > recThrY) {
+	      This->prevX = hook->pt.x;
+	      This->prevY = hook->pt.y;
+	      if (++cSnapBack >= 2) fRecenterBroken = TRUE;
+	      OdinTraceExt("DINPUT-snapback", (DWORD)hook->pt.x, (DWORD)hook->pt.y);
+	      goto end;
+	    }
+	    cSnapBack = 0;
+	  }
+#endif
 	  /* Now, warp handling */
 	  if ((This->need_warp == WARP_STARTED) &&
 	      (hook->pt.x == This->mapped_center.x) && (hook->pt.y == This->mapped_center.y)) {
@@ -495,6 +521,67 @@ end:
   return ret;
 }
 
+
+#ifdef __WIN32OS2__
+/* Relative mouse in exclusive mode: the deltas come from the PM pointer, and
+ * that stops at the screen edge. A game that starts its own cursor in the
+ * middle (NFS3) could then not reach the right or bottom border until the
+ * pointer had been moved against the other edges. Windows has no such edge
+ * for DirectInput. So put the (hidden) pointer back into the middle of the
+ * screen whenever it gets near an edge; prevX/prevY follow, so the jump does
+ * not count as movement. */
+
+static void dinput_recenter(SysMouseAImpl* This)
+{
+  POINT pt, after;
+  int cx, cy;
+
+  if (!This->acquired || This->absolute || !(This->dwCoopLevel & DISCL_EXCLUSIVE))
+    return;
+  {
+    /* the screen size does not change while a game runs: ask once a second */
+    static int scrCx = 0, scrCy = 0;
+    static DWORD tScr = 0;
+    DWORD tNow = GetTickCount();
+    if (scrCx <= 0 || tNow - tScr > 1000) {
+      scrCx = GetSystemMetrics(SM_CXSCREEN);
+      scrCy = GetSystemMetrics(SM_CYSCREEN);
+      tScr = tNow;
+    }
+    cx = scrCx;
+    cy = scrCy;
+  }
+  if (cx <= 0 || cy <= 0 || !GetCursorPos(&pt))
+    return;
+  if (pt.x > cx / 4 && pt.x < cx - cx / 4 && pt.y > cy / 4 && pt.y < cy - cy / 4)
+    return;
+  if (fRecenterBroken)
+    return;
+  after = pt;
+  EnterCriticalSection(&(This->crit));
+  SetCursorPos(cx / 2, cy / 2);
+  /* take where the pointer really is now: if it did not move, a fake jump
+     to the middle would be counted as a huge movement (patch 89 did that) */
+  if (GetCursorPos(&after)) {
+    This->prevX = after.x;
+    This->prevY = after.y;
+  }
+  recX = after.x; recY = after.y; recThrX = cx / 4; recThrY = cy / 4;
+  fRecentered = TRUE;
+  LeaveCriticalSection(&(This->crit));
+  if (abs(after.x - cx / 2) > 8 || abs(after.y - cy / 2) > 8) {
+    if (++cFailed >= 3) fRecenterBroken = TRUE;
+  }
+  else cFailed = 0;
+  {
+    static DWORD cRe = 0;
+    if (++cRe <= 8 || (cRe % 500) == 0) {
+      OdinTraceExt("DINPUT-recenter", (DWORD)pt.x, (DWORD)pt.y);
+      OdinTraceExt("DINPUT-recenter-now", (DWORD)after.x, (DWORD)after.y);
+    }
+  }
+}
+#endif
 
 static void dinput_window_check(SysMouseAImpl* This)
 {
@@ -612,6 +699,10 @@ static HRESULT WINAPI SysMouseAImpl_Acquire(LPDIRECTINPUTDEVICE8A iface)
 #endif
 
     This->acquired = 1;
+#ifdef __WIN32OS2__
+    OdinTraceExt("DINPUT-acquire", This->dwCoopLevel, (DWORD)This->absolute);
+    dinput_recenter(This);
+#endif
     return DI_OK;
   }
   return S_FALSE;
@@ -641,6 +732,9 @@ static HRESULT WINAPI SysMouseAImpl_Unacquire(LPDIRECTINPUTDEVICE8A iface)
 
         /* No more locks */
         current_lock = NULL;
+#ifdef __WIN32OS2__
+        OdinTraceExt("DINPUT-unacquire", This->dwCoopLevel, 0);
+#endif
 
         /* Unacquire device */
         This->acquired = 0;
@@ -711,6 +805,9 @@ static HRESULT WINAPI SysMouseAImpl_GetDeviceState(
   }
 #endif
   LeaveCriticalSection(&(This->crit));
+#ifdef __WIN32OS2__
+  dinput_recenter(This);
+#endif
 
   TRACE("(X: %ld - Y: %ld   L: %02x M: %02x R: %02x)\n",
 	This->m_state.lX, This->m_state.lY,
@@ -774,6 +871,9 @@ static HRESULT WINAPI SysMouseAImpl_GetDeviceData(LPDIRECTINPUTDEVICE8A iface,
     This->queue_tail = nqtail;
 
   LeaveCriticalSection(&(This->crit));
+#ifdef __WIN32OS2__
+  dinput_recenter(This);
+#endif
 
 #ifndef __WIN32OS2__
   //SvL: Completely breaks some apps

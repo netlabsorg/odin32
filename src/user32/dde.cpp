@@ -9,12 +9,302 @@
  * Project Odin Software License can be found in LICENSE.TXT
  *
  */
+#include <string.h>
 #include <os2win.h>
 #include <unicode.h>
 #include <ddeml.h>
 #include <dde.h>
 #include <odinwrap.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <ctype.h>
+#include <winbase.h>
 #include <dbgwrap.h>
+
+/* Office 95 DDE diagnostics: do not change any Win32 return values. */
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+/* kernel32: setup program running (or ODIN_COMPAT_WINDIR set)? */
+extern "C" BOOL WIN32API OdinInstallerCompat(void);
+static BOOL o95DdeTraceEnabled(void)
+{
+    return OdinInstallerCompat();
+}
+/* the Windows directory the programs see (private Odin Windows folder) */
+static const char *o95WinDir(void)
+{
+    static char dir[260];
+    if (!dir[0])
+        GetWindowsDirectoryA(dir, sizeof(dir));
+    return dir;
+}
+
+/* Office 95: a real, opt-in DDEML PROGMAN service.  Service lifetime is
+ * the USER32 module; every XTYP_EXECUTE command must actually succeed before
+ * we acknowledge it.  No fabricated client handles or transaction results.
+ */
+extern "C" BOOL WIN32API OSLibWinCreateObject(LPSTR, LPSTR, LPSTR, LPSTR,
+                                                LPSTR, LPSTR, INT, BOOL);
+static DWORD o95ProgmanInst = 0;
+static HSZ o95ProgmanService = 0;
+static char o95ProgmanGroup[128] = "Microsoft Office";
+
+static void o95ProgmanTrace(const char *name, DWORD a, DWORD b)
+{
+    if (o95DdeTraceEnabled()) OdinTraceExt(name, a, b);
+}
+
+static BOOL o95ProgmanSame(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b))
+            return FALSE;
+        ++a; ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* Read a quoted or unquoted DDE argument, preserving Windows backslashes.
+ * The old Program Manager syntax doubles quotes ("") inside quoted fields.
+ */
+static const char *o95ProgmanArg(const char *p, char *out, size_t cap)
+{
+    size_t n = 0;
+    BOOL quoted = FALSE;
+    if (!p || !out || !cap) return NULL;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '"') { quoted = TRUE; ++p; }
+    while (*p) {
+        if (quoted && *p == '"') {
+            if (p[1] == '"') { ++p; }
+            else { ++p; break; }
+        }
+        else if (!quoted && (*p == ',' || *p == ')')) break;
+        if (n+1 < cap) out[n++] = *p;
+        ++p;
+    }
+    out[n] = 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    return (*p == ',') ? p+1 : p;
+}
+
+static BOOL o95ProgmanSafeName(const char *p)
+{
+    if (!p || !*p || strlen(p) > 95 || strstr(p, "..")) return FALSE;
+    for (; *p; ++p)
+        if (*p == '\\' || *p == '/' || *p == ':' || *p == '*' ||
+            *p == '?' || *p == '<' || *p == '>' || *p == '|' || *p == '"')
+            return FALSE;
+    return TRUE;
+}
+
+static BOOL o95ProgmanDirectories(char *base, size_t size)
+{
+    const char *windir = o95WinDir();
+    size_t n;
+    if (!windir || !*windir || strlen(windir) + 56 +
+        strlen(o95ProgmanGroup) >= size) return FALSE;
+    strcpy(base, windir);
+    n = strlen(base);
+    while (n && (base[n-1] == '\\' || base[n-1] == '/')) base[--n] = 0;
+    strcat(base, "\\Start Menu");
+    if (!CreateDirectoryA(base, NULL)) return FALSE;
+    strcat(base, "\\Programs");
+    if (!CreateDirectoryA(base, NULL)) return FALSE;
+    strcat(base, "\\");
+    strcat(base, o95ProgmanGroup);
+    return CreateDirectoryA(base, NULL);
+}
+
+static BOOL o95ProgmanExecuteOne(const char *cmd)
+{
+    char op[40], a[512], b[128], folder[512], link[640];
+    const char *p = cmd;
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '[') ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    while (isalpha((unsigned char)*p) && n+1 < sizeof(op)) op[n++] = *p++;
+    op[n] = 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '(') return FALSE;
+    ++p;
+    if (o95ProgmanSame(op, "CreateGroup")) {
+        o95ProgmanArg(p, a, sizeof(a));
+        if (!o95ProgmanSafeName(a)) return FALSE;
+        strcpy(o95ProgmanGroup, a);
+        return o95ProgmanDirectories(folder, sizeof(folder));
+    }
+    if (o95ProgmanSame(op, "ShowGroup")) {
+        o95ProgmanArg(p, a, sizeof(a));
+        if (!o95ProgmanSafeName(a)) return FALSE;
+        strcpy(o95ProgmanGroup, a);
+        /* There is no window to show: the corresponding WPS group exists. */
+        return o95ProgmanDirectories(folder, sizeof(folder));
+    }
+    if (o95ProgmanSame(op, "AddItem")) {
+        p = o95ProgmanArg(p, a, sizeof(a));
+        o95ProgmanArg(p, b, sizeof(b));
+        if (!b[0]) {
+            const char *base = strrchr(a, '\\');
+            base = base ? base+1 : a;
+            strncpy(b, base, sizeof(b)-1);
+            b[sizeof(b)-1] = 0;
+        }
+        if (!a[0] || !o95ProgmanSafeName(b) || !o95ProgmanDirectories(folder, sizeof(folder)))
+            return FALSE;
+        if (strlen(folder) + strlen(b) + 7 >= sizeof(link)) return FALSE;
+        strcpy(link, folder);
+        strcat(link, "\\");
+        strcat(link, b);
+        strcat(link, ".lnk");
+        /* Existing Odin WPS bridge creates WPFolder and WPProgram objects,
+         * plus a corresponding .lnk record in the isolated start menu. */
+        return OSLibWinCreateObject(a, (LPSTR)"", (LPSTR)"", link,
+                                    b, (LPSTR)"", 0, FALSE);
+    }
+    return FALSE;
+}
+
+static BOOL o95ProgmanExecute(HDDEDATA data)
+{
+    char command[4096];
+    DWORD got = O32_DdeGetData(data, command, sizeof(command)-1, 0);
+    const char *p;
+    BOOL seen = FALSE;
+    if (!got || got >= sizeof(command)) return FALSE;
+    command[got] = 0;
+    o95ProgmanTrace("O95-PROGMAN-ExecuteLength", got, 0);
+    p = command;
+    while (*p) {
+        const char *end;
+        char one[2048];
+        size_t len;
+        while (*p && *p != '[') ++p;
+        if (!*p) break;
+        end = strchr(p, ']');
+        if (!end) return FALSE;
+        len = (size_t)(end-p+1);
+        if (len >= sizeof(one)) return FALSE;
+        memcpy(one, p, len);
+        one[len] = 0;
+        seen = TRUE;
+        if (o95DdeTraceEnabled()) {
+            char tag[110];
+            sprintf(tag, "O95-PROGMAN-Cmd:%-.85s", one);
+            OdinTraceExt(tag, (DWORD)len, 0);
+        }
+        if (!o95ProgmanExecuteOne(one)) {
+            o95ProgmanTrace("O95-PROGMAN-CommandFAIL", (DWORD)one[1], len);
+            return FALSE;
+        }
+        o95ProgmanTrace("O95-PROGMAN-CommandOK", (DWORD)one[1], len);
+        p = end+1;
+    }
+    return seen;
+}
+
+/* PROGMAN [Groups] is a DDE XTYP_REQUEST, not an execute command.
+ * Return the actual group names under the isolated compatibility Start Menu.
+ * An empty NUL-terminated CF_TEXT handle represents no groups.
+ */
+static HDDEDATA o95ProgmanRequestGroups(HSZ item, UINT fmt)
+{
+    const char *windir = o95WinDir();
+    char pattern[640];
+    char result[8192];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    size_t used = 0;
+    size_t n;
+    HDDEDATA data;
+
+    if (!windir || !*windir || strlen(windir) + 36 >= sizeof(pattern) ||
+        fmt != CF_TEXT) return 0;
+    strcpy(pattern, windir);
+    n = strlen(pattern);
+    while (n && (pattern[n-1] == '\\' || pattern[n-1] == '/'))
+        pattern[--n] = 0;
+    strcat(pattern, "\\Start Menu\\Programs\\*");
+    result[0] = 0;
+    h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            size_t len;
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                !strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, ".."))
+                continue;
+            len = strlen(fd.cFileName);
+            if (used + len + 3 >= sizeof(result)) {
+                FindClose(h);
+                o95ProgmanTrace("O95-PROGMAN-GroupsOverflow", used, len);
+                return 0;
+            }
+            memcpy(result + used, fd.cFileName, len);
+            used += len;
+            result[used++] = '\r';
+            result[used++] = '\n';
+            result[used] = 0;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    data = O32_DdeCreateDataHandle(o95ProgmanInst, result,
+                    (DWORD)(used + 1), 0, item, CF_TEXT, 0);
+    o95ProgmanTrace("O95-PROGMAN-GroupsResult", (DWORD)data, (DWORD)used);
+    return data;
+}
+
+static HDDEDATA EXPENTRY_O32 o95ProgmanCallback(UINT type, UINT fmt, HCONV conv,
+                HSZ topic, HSZ item, HDDEDATA data, DWORD x1, DWORD x2)
+{
+    char name[64];
+    (void)fmt; (void)conv; (void)item; (void)x1; (void)x2;
+    if (type == XTYP_CONNECT) {
+        if (!topic || !O32_DdeQueryString(o95ProgmanInst, topic, name,
+                                           sizeof(name), CP_WINANSI)) return 0;
+        return o95ProgmanSame(name, "PROGMAN") ? (HDDEDATA)TRUE : 0;
+    }
+    if (type == XTYP_REQUEST) {
+        if (!item || !O32_DdeQueryString(o95ProgmanInst, item, name,
+                                           sizeof(name), CP_WINANSI)) return 0;
+        o95ProgmanTrace("O95-PROGMAN-Request", (DWORD)item, (DWORD)fmt);
+        if (o95ProgmanSame(name, "Groups"))
+            return o95ProgmanRequestGroups(item, fmt);
+        o95ProgmanTrace("O95-PROGMAN-UnknownRequest", (DWORD)item, 0);
+        return 0;
+    }
+    if (type == XTYP_EXECUTE) {
+        BOOL ok = o95ProgmanExecute(data);
+        o95ProgmanTrace("O95-PROGMAN-ExecuteResult", (DWORD)ok, 0);
+        return (HDDEDATA)(ok ? DDE_FACK : DDE_FNOTPROCESSED);
+    }
+    return 0;
+}
+
+static BOOL o95ProgmanStart(void)
+{
+    UINT err;
+    if (o95ProgmanInst) return TRUE;
+    err = O32_DdeInitialize(&o95ProgmanInst, (PFNCALLBACK_O32)o95ProgmanCallback, 0, 0);
+    if (err) {
+        o95ProgmanInst = 0;
+        o95ProgmanTrace("O95-PROGMAN-InitFAIL", err, 0);
+        return FALSE;
+    }
+    o95ProgmanService = O32_DdeCreateStringHandle(o95ProgmanInst,
+                                                   "PROGMAN", CP_WINANSI);
+    if (!o95ProgmanService ||
+        !O32_DdeNameService(o95ProgmanInst, o95ProgmanService, 0, DNS_REGISTER)) {
+        o95ProgmanTrace("O95-PROGMAN-RegisterFAIL", o95ProgmanInst,
+                         O32_DdeGetLastError(o95ProgmanInst));
+        if (o95ProgmanService) O32_DdeFreeStringHandle(o95ProgmanInst, o95ProgmanService);
+        O32_DdeUninitialize(o95ProgmanInst);
+        o95ProgmanService = 0;
+        o95ProgmanInst = 0;
+        return FALSE;
+    }
+    o95ProgmanTrace("O95-PROGMAN-Registered", o95ProgmanInst, (DWORD)o95ProgmanService);
+    return TRUE;
+}
 
 #define DBG_LOCALLOG	DBG_dde
 #include "dbglocal.h"
@@ -93,7 +383,13 @@ HDDEDATA WIN32API DdeClientTransaction(LPBYTE arg1, DWORD arg2, HCONV arg3,
 {
     dprintf(("USER32: DdeClientTransaction %x %x %x %x %x %x %x %x", arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8));
 
-    return O32_DdeClientTransaction((PVOID)arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+    HDDEDATA result = O32_DdeClientTransaction((PVOID)arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+    if (o95DdeTraceEnabled()) {
+        OdinTraceExt("O95-DDE-Transaction", (DWORD)arg3, (DWORD)result);
+        if (!result)
+            OdinTraceExt("O95-DDE-TransactionFAIL", arg6, arg7);
+    }
+    return result;
 }
 //******************************************************************************
 //******************************************************************************
@@ -110,8 +406,23 @@ HCONV WIN32API DdeConnect(DWORD idInst, HSZ hszService, HSZ hszTopic,
 {
  HCONV rc;
 
+    /* Only intercept actual PROGMAN conversations in the isolated Office
+     * test.  All other DDE conversations keep their original behavior. */
+    if (o95DdeTraceEnabled() && hszService && hszTopic) {
+        char service[64], topic[64];
+        if (O32_DdeQueryString(idInst, hszService, service, sizeof(service), CP_WINANSI) &&
+            O32_DdeQueryString(idInst, hszTopic, topic, sizeof(topic), CP_WINANSI) &&
+            o95ProgmanSame(service, "PROGMAN") && o95ProgmanSame(topic, "PROGMAN"))
+            o95ProgmanStart();
+    }
     rc = O32_DdeConnect(idInst, hszService, hszTopic, pCC);
     dprintf(("USER32: DdeConnect %x %x %x %x returned %d (%x)", idInst, hszService, hszTopic, pCC, rc, DdeGetLastError(idInst)));
+    if (o95DdeTraceEnabled()) {
+        OdinTraceExt("O95-DDE-ConnectServiceTopic", (DWORD)hszService, (DWORD)hszTopic);
+        OdinTraceExt("O95-DDE-Connect", idInst, (DWORD)rc);
+        if (!rc)
+            OdinTraceExt("O95-DDE-ConnectFAIL", idInst, O32_DdeGetLastError(idInst));
+    }
     return rc;
 }
 //******************************************************************************
@@ -139,6 +450,11 @@ HSZ WIN32API DdeCreateStringHandleA(DWORD idInst, LPCSTR lpszString, int codepag
 
     rc = O32_DdeCreateStringHandle(idInst, lpszString, codepage);
     dprintf(("USER32: DdeCreateStringHandleA %x %s %x returned %x", idInst, lpszString, codepage, rc));
+    if (o95DdeTraceEnabled()) {
+        char tag[128];
+        sprintf(tag, "O95-DDE-StringA:%-.80s", lpszString ? lpszString : "(null)");
+        OdinTraceExt(tag, (DWORD)rc, (DWORD)codepage);
+    }
     return rc;
 }
 //******************************************************************************
@@ -150,6 +466,11 @@ HSZ WIN32API DdeCreateStringHandleW(DWORD arg1, LPCWSTR arg2, int arg3)
 
     dprintf(("USER32:  DdeCreateStringHandleW DOESN'T WORK\n"));
     rc = O32_DdeCreateStringHandle(arg1, astring, arg3);
+    if (o95DdeTraceEnabled()) {
+        char tag[128];
+        sprintf(tag, "O95-DDE-StringW:%-.80s", astring ? astring : "(null)");
+        OdinTraceExt(tag, (DWORD)rc, (DWORD)arg3);
+    }
     FreeAsciiString(astring);
     return rc;
 }
@@ -207,7 +528,10 @@ UINT WIN32API DdeGetLastError(DWORD arg1)
 {
     dprintf(("USER32: DdeGetLastError %x", arg1));
 
-    return O32_DdeGetLastError(arg1);
+    UINT result = O32_DdeGetLastError(arg1);
+    if (o95DdeTraceEnabled() && result)
+        OdinTraceExt("O95-DDE-LastError", arg1, result);
+    return result;
 }
 #ifdef USING_OPEN32
 //******************************************************************************
@@ -234,6 +558,11 @@ UINT WIN32API DdeInitializeA(PDWORD lpidInst, PFNCALLBACK pfnCallback,
     ret = O32_DdeInitialize(lpidInst, (PFNCALLBACK_O32)pfnCallback, afCmd, ulRes);
 #endif
     dprintf(("USER32: DdeInitialize %x %x %x %x returned %x", lpidInst, pfnCallback, afCmd, ulRes, ret));
+    if (o95DdeTraceEnabled()) {
+        OdinTraceExt("O95-DDE-InitializeA", ret, lpidInst ? *lpidInst : 0);
+        if (ret)
+            OdinTraceExt("O95-DDE-InitFAIL", afCmd, ret);
+    }
     return ret;
 }
 //******************************************************************************
@@ -250,6 +579,11 @@ UINT WIN32API DdeInitializeW(PDWORD lpidInst, PFNCALLBACK pfnCallback,
     ret = O32_DdeInitialize(lpidInst, (PFNCALLBACK_O32)pfnCallback, afCmd, ulRes);
 #endif
     dprintf(("USER32: DdeInitializeW %x %x %x %x returned %x", lpidInst, pfnCallback, afCmd, ulRes, ret));
+    if (o95DdeTraceEnabled()) {
+        OdinTraceExt("O95-DDE-InitializeW", ret, lpidInst ? *lpidInst : 0);
+        if (ret)
+            OdinTraceExt("O95-DDE-InitFAIL", afCmd, ret);
+    }
     return ret;
 //    return O32_DdeInitialize(arg1, arg2, arg3, arg4);
 }

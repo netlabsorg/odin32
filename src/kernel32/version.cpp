@@ -121,6 +121,9 @@ static VERSION_DATA VersionData[WINVERSION_MAX] =
     }
 };
 
+class Win32ExeBase;
+extern Win32ExeBase *WinExe;
+
 static BOOL fCheckVersion = FALSE;
 static int  winversion    = WINVERSION_WINXPSP3;
 
@@ -142,6 +145,7 @@ void WIN32API OdinSetVersion(ULONG version)
         return;
     }
     winversion = version;
+    fCheckVersion = TRUE;     // explicit choice wins over ODIN.INI/auto
 }
 //******************************************************************************
 //******************************************************************************
@@ -180,7 +184,44 @@ void CheckVersion()
 		    winversion = WINVERSION_WIN7;
 	    }
     }
+    else
+    {
+        // No [WinVersion] in ODIN.INI: programs built before 2000 were made
+        // for Windows 95/98 and some refuse to run on NT ("Dieses Spiel
+        // laeuft nur unter Windows 95 oder 98", Need for Speed 3 setup).
+        // Decide by the link time stamp of the EXE; wait until it is loaded.
+        HMODULE hExe = GetModuleHandleA(NULL);
+        IMAGE_DOS_HEADER *pDos = (IMAGE_DOS_HEADER *)hExe;
+
+        if(hExe == 0 || WinExe == NULL)
+            return;     // not known yet, keep the default and ask again later
+        if(!IsBadReadPtr(pDos, sizeof(IMAGE_DOS_HEADER)) && pDos->e_magic == IMAGE_DOS_SIGNATURE &&
+           pDos->e_lfanew > 0 && pDos->e_lfanew < 0x10000)
+        {
+            IMAGE_NT_HEADERS *pNt = (IMAGE_NT_HEADERS *)((char *)pDos + pDos->e_lfanew);
+            if(!IsBadReadPtr(pNt, sizeof(IMAGE_NT_HEADERS)) && pNt->Signature == IMAGE_NT_SIGNATURE)
+            {
+                DWORD stamp = pNt->FileHeader.TimeDateStamp;
+                // 0x386D4380 = 2000-01-01.  Reproducible builds (e.g. the JDK) have a
+                // made-up time stamp, so also require the subsystem version of a Win9x era
+                // program (4.x or lower; newer programs have 5.x/6.x).
+                if(stamp != 0 && stamp >= 0x2F000000 && stamp < 0x386D4380 &&
+                   pNt->OptionalHeader.MajorSubsystemVersion <= 4) {
+                    winversion = WINVERSION_WIN98;
+                    dprintf(("KERNEL32: EXE linked %x (before 2000): report Windows 98", stamp));
+                }
+            }
+        }
+    }
     fCheckVersion = TRUE;
+}
+//******************************************************************************
+//******************************************************************************
+static int CurWinVersion()
+{
+    if(fCheckVersion == FALSE)
+        CheckVersion();
+    return winversion;
 }
 //******************************************************************************
 //******************************************************************************
@@ -204,11 +245,11 @@ BOOL WIN32API GetVersionExA(OSVERSIONINFOA *lpVersionInformation)
     if(fCheckVersion == FALSE) {
     	CheckVersion();
     }
-    lpVersionInformation->dwMajorVersion = VersionData[winversion].getVersionEx.dwMajorVersion;
-    lpVersionInformation->dwMinorVersion = VersionData[winversion].getVersionEx.dwMinorVersion;
-    lpVersionInformation->dwBuildNumber  = VersionData[winversion].getVersionEx.dwBuildNumber;
-    lpVersionInformation->dwPlatformId   = VersionData[winversion].getVersionEx.dwPlatformId;
-    strcpy(lpVersionInformation->szCSDVersion, VersionData[winversion].getVersionEx.szCSDVersion );
+    lpVersionInformation->dwMajorVersion = VersionData[CurWinVersion()].getVersionEx.dwMajorVersion;
+    lpVersionInformation->dwMinorVersion = VersionData[CurWinVersion()].getVersionEx.dwMinorVersion;
+    lpVersionInformation->dwBuildNumber  = VersionData[CurWinVersion()].getVersionEx.dwBuildNumber;
+    lpVersionInformation->dwPlatformId   = VersionData[CurWinVersion()].getVersionEx.dwPlatformId;
+    strcpy(lpVersionInformation->szCSDVersion, VersionData[CurWinVersion()].getVersionEx.szCSDVersion );
 
     dprintf(("version      %x.%x", lpVersionInformation->dwMajorVersion, lpVersionInformation->dwMinorVersion));
     dprintf(("build nr     %x", lpVersionInformation->dwBuildNumber));
@@ -219,10 +260,10 @@ BOOL WIN32API GetVersionExA(OSVERSIONINFOA *lpVersionInformation)
     {//Windows 2000 (and up) extension
         LPOSVERSIONINFOEXA lpVersionExInformation = (LPOSVERSIONINFOEXA)lpVersionInformation;
 
-        lpVersionExInformation->wServicePackMajor = VersionData[winversion].getVersionEx.wServicePackMajor;
-        lpVersionExInformation->wServicePackMinor = VersionData[winversion].getVersionEx.wServicePackMinor;
-        lpVersionExInformation->wReserved[0]      = VersionData[winversion].getVersionEx.wReserved[0];
-        lpVersionExInformation->wReserved[1]      = VersionData[winversion].getVersionEx.wReserved[1];
+        lpVersionExInformation->wServicePackMajor = VersionData[CurWinVersion()].getVersionEx.wServicePackMajor;
+        lpVersionExInformation->wServicePackMinor = VersionData[CurWinVersion()].getVersionEx.wServicePackMinor;
+        lpVersionExInformation->wReserved[0]      = VersionData[CurWinVersion()].getVersionEx.wReserved[0];
+        lpVersionExInformation->wReserved[1]      = VersionData[CurWinVersion()].getVersionEx.wReserved[1];
     
         dprintf(("service pack version %x.%x", lpVersionExInformation->wServicePackMajor, lpVersionExInformation->wServicePackMinor));
     }
@@ -252,20 +293,20 @@ BOOL WIN32API GetVersionExW(OSVERSIONINFOW *lpVersionInformation)
     if(fCheckVersion == FALSE) {
     	CheckVersion();
     }
-    lpVersionInformation->dwMajorVersion = VersionData[winversion].getVersionEx.dwMajorVersion;
-    lpVersionInformation->dwMinorVersion = VersionData[winversion].getVersionEx.dwMinorVersion;
-    lpVersionInformation->dwBuildNumber  = VersionData[winversion].getVersionEx.dwBuildNumber;
-    lpVersionInformation->dwPlatformId   = VersionData[winversion].getVersionEx.dwPlatformId;
-    lstrcpyAtoW(lpVersionInformation->szCSDVersion, VersionData[winversion].getVersionEx.szCSDVersion);
+    lpVersionInformation->dwMajorVersion = VersionData[CurWinVersion()].getVersionEx.dwMajorVersion;
+    lpVersionInformation->dwMinorVersion = VersionData[CurWinVersion()].getVersionEx.dwMinorVersion;
+    lpVersionInformation->dwBuildNumber  = VersionData[CurWinVersion()].getVersionEx.dwBuildNumber;
+    lpVersionInformation->dwPlatformId   = VersionData[CurWinVersion()].getVersionEx.dwPlatformId;
+    lstrcpyAtoW(lpVersionInformation->szCSDVersion, VersionData[CurWinVersion()].getVersionEx.szCSDVersion);
 
     if(lpVersionInformation->dwOSVersionInfoSize == sizeof(OSVERSIONINFOEXW)) 
     {//Windows 2000 (and up) extension
         LPOSVERSIONINFOEXW lpVersionExInformation = (LPOSVERSIONINFOEXW)lpVersionInformation;
     
-        lpVersionExInformation->wServicePackMajor = VersionData[winversion].getVersionEx.wServicePackMajor;
-        lpVersionExInformation->wServicePackMinor = VersionData[winversion].getVersionEx.wServicePackMinor;
-        lpVersionExInformation->wReserved[0]      = VersionData[winversion].getVersionEx.wReserved[0];
-        lpVersionExInformation->wReserved[1]      = VersionData[winversion].getVersionEx.wReserved[1];
+        lpVersionExInformation->wServicePackMajor = VersionData[CurWinVersion()].getVersionEx.wServicePackMajor;
+        lpVersionExInformation->wServicePackMinor = VersionData[CurWinVersion()].getVersionEx.wServicePackMinor;
+        lpVersionExInformation->wReserved[0]      = VersionData[CurWinVersion()].getVersionEx.wReserved[0];
+        lpVersionExInformation->wReserved[1]      = VersionData[CurWinVersion()].getVersionEx.wReserved[1];
     }
     SetLastError(ERROR_SUCCESS);
     return(TRUE);
@@ -278,7 +319,7 @@ LONG WIN32API GetVersion()
     if(fCheckVersion == FALSE) {
 	    CheckVersion();
     }
-    return VersionData[winversion].getVersion;
+    return VersionData[CurWinVersion()].getVersion;
 }
 //******************************************************************************
 //******************************************************************************
@@ -302,7 +343,7 @@ static BOOL verifyVersion(DWORD typeMask, DWORDLONG condMask,
     if(fCheckVersion == FALSE) {
         CheckVersion();
     }
-    cur = &VersionData[winversion].getVersionEx;
+    cur = &VersionData[CurWinVersion()].getVersionEx;
     act[0] = cur->dwMinorVersion;           req[0] = reqMinor;
     act[1] = cur->dwMajorVersion;           req[1] = reqMajor;
     act[2] = cur->dwBuildNumber & 0xFFFF;   req[2] = reqBuild;

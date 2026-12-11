@@ -84,6 +84,7 @@ kernel32_SOURCES    = \
     winimagebase.cpp \
     windllbase.cpp \
     winexebase.cpp \
+    gamefix.cpp \
     time.cpp \
     mmap.cpp \
     mmapview.cpp \

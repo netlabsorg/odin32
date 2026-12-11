@@ -41,11 +41,60 @@
 #include "oslibdos.h"
 #include "profile.h"
 #include "fileio.h"
+#include "odintrace.h"
 
 #define DBG_LOCALLOG	DBG_directory
 #include "dbglocal.h"
 
 ODINDEBUGCHANNEL(KERNEL32-DIRECTORY)
+
+/*
+ * Installer compatibility (Office 95 / Microsoft ACME setup and friends).
+ * Active when ODIN_COMPAT_WINDIR is set (test override) or when the running
+ * EXE is a known setup program. Ordinary applications keep Windows semantics.
+ */
+const char *OdinGetExeFullPath();   // winimagebase.cpp: the Win32 EXE, NULL until loaded
+
+extern "C" BOOL WIN32API OdinInstallerCompat(void)
+{
+    static int state = -1;
+    if (state < 0)
+    {
+        static const char *setups[] = { "ACMSETUP.EXE", "SETUP.EXE", "SETUP32.EXE",
+                                        "INSTALL.EXE", "_INS0432._MP", "_INS5576._MP",
+                                        "IKERNEL.EXE", "_ISDEL.EXE", NULL };
+        const char *psz = getenv("ODIN_COMPAT_WINDIR");
+        char  exe[MAX_PATH];
+        char *base;
+        int   i, st = 0;
+        BOOL  fKnown = FALSE;
+
+        if (psz && psz[0])
+        {
+            st = 1;
+            fKnown = TRUE;
+        }
+        else if (OdinGetExeFullPath() && lstrcpynA(exe, OdinGetExeFullPath(), sizeof(exe)))
+        {
+            base = strrchr(exe, '\\');
+            base = base ? base + 1 : exe;
+            for (i = 0; setups[i]; i++)
+                if (!lstrcmpiA(base, setups[i]))
+                    st = 1;
+            // early calls (DLL loading) may still see PE.EXE: decide later
+            fKnown = lstrcmpiA(base, "PE.EXE") && lstrcmpiA(base, "PEC.EXE");
+        }
+        if (!fKnown)
+            return FALSE;
+        state = st;
+        dprintf(("KERNEL32: installer compatibility %s (%s)", state ? "on" : "off", exe));
+    }
+    return state;
+}
+static BOOL O95DirectoryTraceActive(void)
+{
+    return OdinInstallerCompat();
+}
 
 
 /*****************************************************************************
@@ -55,6 +104,16 @@ ODINDEBUGCHANNEL(KERNEL32-DIRECTORY)
 
 static char DIR_Windows[MAX_PATHNAME_LEN];
 static char DIR_System[MAX_PATHNAME_LEN];
+static char DIR_WinSystem[MAX_PATHNAME_LEN];     // SYSTEM folder reported to programs
+
+//******************************************************************************
+// The SYSTEM folder of the private Windows directory (DLL search, see
+// Win32ImageBase::findDll)
+//******************************************************************************
+char *InternalGetWinSystemDirectoryA()
+{
+   return DIR_WinSystem;
+}
 static BOOL fDirInit = FALSE;
 
 //******************************************************************************
@@ -84,27 +143,37 @@ void InitDirectories()
    if(DIR_System[len-1] == '\\') {
 	DIR_System[len-1] = 0;
    }
-   len = PROFILE_GetOdinIniString(ODINDIRECTORIES,"WINDOWS","",DIR_Windows,sizeof(DIR_Windows));
-   if (len > 2) {
-	if(DIR_Windows[len-1] == '\\') {
-		DIR_Windows[len-1] = 0;
-	}
-   }
+   /*
+    * The Windows directory of the Win32 programs is a folder of its own, so
+    * setups don't copy their DLLs and INI files between Odin's DLLs:
+    *   1. ODIN_COMPAT_WINDIR (environment, test override)
+    *   2. ODIN.INI [ODINDIRECTORIES] WINDOWS=
+    *   3. <drive of KERNEL32.DLL>:\ODINWIN
+    * The system directory reported to programs is its SYSTEM subfolder;
+    * InternalGetSystemDirectoryA() stays Odin's DLL folder.
+    */
+   tmp = getenv("ODIN_WINDIR");     // plain override: Windows directory without installer compatibility
+   if (!(tmp && tmp[0] && tmp[1] == ':'))
+       tmp = getenv("ODIN_COMPAT_WINDIR");
+   if (tmp && tmp[0] && tmp[1] == ':' && strlen(tmp) < sizeof(DIR_Windows) - 16)
+       strcpy(DIR_Windows, tmp);
    else {
-   	strcpy(DIR_Windows, DIR_System);
-	endofwinpath = tmp = strchr(DIR_Windows, '\\');
-   	while(tmp) {
-		tmp = strchr(endofwinpath+1, '\\');
-		if(tmp)
-			endofwinpath = tmp;
-   	}
-   	if(endofwinpath) {
-		*endofwinpath = 0; //remove \SYSTEM32
-	}
-   	else DebugInt3();
+       len = PROFILE_GetOdinIniString(ODINDIRECTORIES,"WINDOWS","",DIR_Windows,sizeof(DIR_Windows) - 16);
+       if (len <= 2) {
+           DIR_Windows[0] = DIR_System[0];
+           strcpy(DIR_Windows + 1, ":\\ODINWIN");
+       }
    }
+   len = strlen(DIR_Windows);
+   while (len > 3 && (DIR_Windows[len-1] == '\\' || DIR_Windows[len-1] == '/'))
+       DIR_Windows[--len] = 0;
+   (void)endofwinpath;
+
+   strcpy(DIR_WinSystem, DIR_Windows);
+   strcat(DIR_WinSystem, "\\SYSTEM");
+   // the folders are created on first use (Office95CompatDirectory)
    dprintf(("Windows  dir: %s", DIR_Windows));
-   dprintf(("System32 dir: %s", DIR_System));
+   dprintf(("System32 dir: %s (Odin), %s (programs)", DIR_System, DIR_WinSystem));
 }
 //*****************************************************************************
 //*****************************************************************************
@@ -267,12 +336,21 @@ BOOL WIN32API SetCurrentDirectoryW(LPCWSTR lpPathName)
 
 BOOL WIN32API CreateDirectoryA(LPCSTR lpstrDirectory, PSECURITY_ATTRIBUTES arg2)
 {
+  BOOL fO95Trace = O95DirectoryTraceActive();
+  BOOL fResult;
+  DWORD dwError;
+
+  if (fO95Trace)
+      OdinTrace("O95-CreateDirA-IN", lpstrDirectory, (DWORD)arg2, 0);
+
   // 2001-05-28 PH
   // verify filename first (NT4SP6)
   // @@@PH: if (IsBadStringPtr( (LPVOID)lpstrDirectory, 0xFFFF))
   if (lpstrDirectory == NULL)
   {
       SetLastError(ERROR_PATH_NOT_FOUND);
+      if (fO95Trace)
+          OdinTrace("O95-CreateDirA-OUT", NULL, 0, ERROR_PATH_NOT_FOUND);
       return FALSE;
   }
 
@@ -297,11 +375,33 @@ BOOL WIN32API CreateDirectoryA(LPCSTR lpstrDirectory, PSECURITY_ATTRIBUTES arg2)
   {
       if (dwAttr & FILE_ATTRIBUTE_DIRECTORY)
       {
+          /* Office 95's installer treats ERROR_ALREADY_EXISTS as fatal.
+           * In this explicitly opt-in test mode, creating an already
+           * existing DIRECTORY is idempotent.  Do not turn real filesystem
+           * errors, or collisions with ordinary files, into success.
+           * Outside ODIN_COMPAT_WINDIR keep Windows semantics intact.
+           */
+          if (fO95Trace)
+          {
+              OdinTrace("O95-ExistingDirCompat", lpstrDirectory, 1, 0);
+              SetLastError(ERROR_SUCCESS);
+              OdinTrace("O95-CreateDirA-OUT", lpstrDirectory, 1, ERROR_SUCCESS);
+              return TRUE;
+          }
           SetLastError(ERROR_ALREADY_EXISTS);
+          if (fO95Trace)
+              OdinTrace("O95-CreateDirA-OUT", lpstrDirectory, 0, ERROR_ALREADY_EXISTS);
           return FALSE;
       }
   }
-  return(OSLibDosCreateDirectory(lpstrDirectory));
+  fResult = OSLibDosCreateDirectory(lpstrDirectory);
+  if (fO95Trace)
+  {
+      dwError = GetLastError();
+      OdinTrace("O95-CreateDirA-OUT", lpstrDirectory, (DWORD)fResult, dwError);
+      SetLastError(dwError);
+  }
+  return fResult;
 }
 
 /*****************************************************************************
@@ -417,15 +517,43 @@ BOOL WIN32API CreateDirectoryExW( LPCWSTR lpTemplateDirectory,
  * Author    : Patrick Haller [Wed, 1999/09/28 20:44]
  *****************************************************************************/
 
+/*
+ * Programs see the private Windows directory and its SYSTEM folder (see
+ * InitDirectories); Odin itself keeps using its own DLL folder.
+ */
+static const char *Office95CompatDirectory(BOOL fSystem)
+{
+    static BOOL fCreated = FALSE;
+    if (!fCreated)
+    {
+        // create the folders when a program first asks (too early in
+        // InitDirectories: the code page functions need the process heap)
+        char  sub[MAX_PATHNAME_LEN + 16];
+        DWORD err = GetLastError();
+        fCreated = TRUE;
+        OSLibDosCreateDirectory(DIR_Windows);
+        OSLibDosCreateDirectory(DIR_WinSystem);
+        strcpy(sub, DIR_Windows); strcat(sub, "\\FONTS");
+        OSLibDosCreateDirectory(sub);
+        strcpy(sub, DIR_Windows); strcat(sub, "\\TEMP");
+        OSLibDosCreateDirectory(sub);
+        SetLastError(err);
+    }
+    return fSystem ? DIR_WinSystem : DIR_Windows;
+}
+
 UINT WIN32API GetSystemDirectoryA(LPSTR lpBuffer, UINT uSize)
 {
  int   len;
  char *dir;
 
-	dir = InternalGetSystemDirectoryA();
+	dir = (char *)Office95CompatDirectory(TRUE);
+	if (!dir) dir = InternalGetSystemDirectoryA();
 	len = lstrlenA(dir);
 	if(lpBuffer)
 		lstrcpynA(lpBuffer, dir, uSize);
+	if (O95DirectoryTraceActive())
+	    OdinTrace("O95-GetSystemDirA", dir, (DWORD)uSize, (DWORD)len);
 	return len;
 }
 
@@ -480,10 +608,13 @@ UINT WIN32API GetWindowsDirectoryA(LPSTR lpBuffer, UINT uSize)
  char *dir;
  int   len;
 
-	dir = InternalGetWindowsDirectoryA();
+	dir = (char *)Office95CompatDirectory(FALSE);
+	if (!dir) dir = InternalGetWindowsDirectoryA();
 	len = lstrlenA(dir);
 	if(lpBuffer)
 		lstrcpynA(lpBuffer, dir, uSize);
+	if (O95DirectoryTraceActive())
+	    OdinTrace("O95-GetWindowsDirA", dir, (DWORD)uSize, (DWORD)len);
 	return len;
 }
 

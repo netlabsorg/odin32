@@ -42,6 +42,7 @@
 #include "os2ddrawmodes.h"
 #include "os2DDWindow.h"
 #include "os2palset.h"
+#include "oslibdive.h"
 
 #define KEY_DIRECT2 "\\Software\\Win32OS2\\Direct2"
 #define KEY_DIRECT2DRAW "\\Software\\Win32OS2\\Direct2\\Draw"
@@ -60,7 +61,34 @@ FOURCC DiveFOURCCs[MAX_DIVE_FOURCC] = {0};
 extern IDirectDrawVtbl  DDrawV1Table;
 extern IDirectDraw2Vtbl DDrawV2Table;
 extern IDirectDraw4Vtbl DDrawV4Table;
+extern IDirectDraw7Vtbl DDrawV7Table;
 extern IDirect3DVtbl    DDraw3DTable;
+
+static void DDUpdateMouseScale(OS2IDirectDraw *me, BOOL fOff);
+ULONG ddModeGen = 1;     // surface.h: incremented by a DiveBlit mode change
+DWORD ddRepaintStart = 0; // surface.h: GetTickCount of the last mode change/Restore
+int   ddRepaintStep  = -1; // next delayed repaint (-1: none pending)
+//******************************************************************************
+// Delayed repaints after a virtual mode switch. The repaint posted right in
+// SetDisplayMode arrives while the game still restores its lost surfaces, so
+// static parts (AoE2's control panel, resource bar) fail to draw. Repaint the
+// game window again a few times once it is presenting frames.
+//******************************************************************************
+void DDRepaintPending(OS2IDirectDraw *dd)
+{
+  static const DWORD delays[] = { 300, 1000, 2500, 5000 };
+  if(ddRepaintStep < 0 || dd == NULL || dd->GetClientWindow() == 0)
+    return;
+  if(GetTickCount() - ddRepaintStart < delays[ddRepaintStep])
+    return;
+  if(IsWindow(dd->GetClientWindow()))
+  {
+    InvalidateRect(dd->GetClientWindow(), NULL, TRUE);
+    OSLibDDLog("DDRAW: delayed repaint %d of hwnd %x", ddRepaintStep + 1, dd->GetClientWindow());
+  }
+  if(++ddRepaintStep >= (int)(sizeof(delays) / sizeof(delays[0])))
+    ddRepaintStep = -1;
+}
 
 //******************************************************************************
 //Force DirectDraw to report only one fullscreen mode (useful for custom builds)
@@ -88,9 +116,11 @@ BOOL WIN32API SetCustomHideCursorOnLock(BOOL state)
 //******************************************************************************
 //******************************************************************************
 OS2IDirectDraw::OS2IDirectDraw(GUID *lpGUID) :
-     Referenced(0), lastError(DD_OK),
+     Referenced(0), ChildRefs(0), lastError(DD_OK),
      pFrameBuffer(NULL), hwndClient(0), screenwidth(640),
-     screenheight(480), screenbpp(8),PrimaryExists(FALSE),pPrimSurf(NULL)
+     screenheight(480), screenbpp(8),PrimaryExists(FALSE),pPrimSurf(NULL),
+     fDiveBlit(FALSE), fModeSet(FALSE), pVirtScreenReal(NULL), virtWidth(0), virtHeight(0), virtBpp(0),
+     pPresentCtx(NULL), nOldVirtScreens(0)
 
 {
   HKEY  hkDirectDraw2;
@@ -104,6 +134,13 @@ OS2IDirectDraw::OS2IDirectDraw(GUID *lpGUID) :
   Vtbl  = DDrawV1Table;
   Vtbl2 = DDrawV2Table;
   Vtbl4 = DDrawV4Table;
+  Vtbl7 = DDrawV7Table;
+
+  // Separate interface pointer per version (see DDrawFromIface)
+  lpIfaceV1 = &Vtbl;
+  lpIfaceV2 = &Vtbl2;
+  lpIfaceV4 = &Vtbl4;
+  lpIfaceV7 = &Vtbl7;
 
 
   if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirect3D))
@@ -114,6 +151,12 @@ OS2IDirectDraw::OS2IDirectDraw(GUID *lpGUID) :
   }
   else
   {
+    if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirectDraw7))
+    {
+      dprintf(("DDRAW: V7 Interface\n"));
+      lpVtbl = (IDirectDraw4Vtbl *) &Vtbl7;
+    }
+    else
     if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirectDraw4))
     {
       dprintf(("DDRAW: V4 Interface\n"));
@@ -185,6 +228,51 @@ OS2IDirectDraw::OS2IDirectDraw(GUID *lpGUID) :
   else
     bScale = FALSE;
 
+  // Remember the real screen before anything virtualises dCaps
+  memcpy(&dCapsReal, &dCaps, sizeof(DIVE_CAPS));
+
+  // DIVE blit presentation (default since it works with clipping, scaling
+  // and every desktop depth; DiveBlit=0 in ODIN.INI selects the old direct
+  // video memory access): never write to the video memory directly,
+  // render into a system memory "virtual screen" and show it with
+  // DiveBlitImage in the application window (see divepresent.cpp).
+  // Also used automatically when DIVE gives us no frame buffer address.
+  if(hDive &&
+     (PROFILE_GetOdinIniBool(ODINDDRAW_SECTION, "DiveBlit", TRUE) || pFrameBuffer == NULL))
+  {
+    if(pFrameBuffer == NULL)
+      dprintf(("DDRAW: DIVE gives no frame buffer address -> DiveBlit mode"));
+
+    pPresentCtx = OSLibDivePresentCreate(
+                     PROFILE_GetOdinIniInt(ODINDDRAW_SECTION, "DiveBlitInterval", 16),
+                     PROFILE_GetOdinIniBool(ODINDDRAW_SECTION, "DiveBlitSwapRB", FALSE),
+                     dCaps.fccColorEncoding, dCaps.ulDepth);
+
+    if(pPresentCtx && AllocVirtualScreen(dCaps.ulHorizontalResolution,
+                                         dCaps.ulVerticalResolution,
+                                         dCaps.ulDepth))
+    {
+      fDiveBlit = TRUE;
+      fNoFSDD   = TRUE;   // mutually exclusive with the SVGA fullscreen code
+      // DiveBlitImage on an own thread: the game does not wait for it
+      OSLibDivePresentSetAsync(pPresentCtx,
+                               PROFILE_GetOdinIniBool(ODINDDRAW_SECTION, "DiveBlitThread", TRUE));
+      dprintf(("DDRAW: DiveBlit mode enabled"));
+      OSLibDDLog("DDRAW: DiveBlit mode enabled, desktop %dx%dx%d",
+                 dCapsReal.ulHorizontalResolution, dCapsReal.ulVerticalResolution, dCapsReal.ulDepth);
+    }
+    else
+    {
+      dprintf(("DDRAW: ERROR: DiveBlit requested but could not be set up"));
+      OSLibDivePresentDestroy(pPresentCtx);
+      pPresentCtx = NULL;
+    }
+  }
+
+  if(!fDiveBlit)
+    OSLibDDLog("DDRAW: direct video memory mode (DiveBlit off), desktop %dx%dx%d, framebuffer %x",
+               dCaps.ulHorizontalResolution, dCaps.ulVerticalResolution, dCaps.ulDepth, pFrameBuffer);
+
   // Check to see if FS DDraw is enabled in ODIN.INI
   if (!fNoFSDD && PROFILE_GetOdinIniBool(ODINDDRAW_SECTION, "Fullscreen", FALSE))
   {
@@ -217,6 +305,10 @@ OS2IDirectDraw::OS2IDirectDraw(GUID *lpGUID) :
 OS2IDirectDraw::~OS2IDirectDraw()
 {
   dprintf(("DDRAW: OS2IDirectDraw::~OS2IDirectDraw()"));
+
+  if(fDiveBlit)
+    DDUpdateMouseScale(this, TRUE);
+  FreeVirtualScreen();
 
   if (hDive)
     DiveClose(hDive);
@@ -252,23 +344,30 @@ BOOL OS2IDirectDraw::IsFourCCSupported(FOURCC fourcc)
 }
 //******************************************************************************
 //******************************************************************************
+LPVOID OS2IDirectDraw::GetInterface(int version)
+{
+  switch(version)
+  {
+    case 1:  return (LPVOID)&lpIfaceV1;
+    case 2:  return (LPVOID)&lpIfaceV2;
+    case 4:  return (LPVOID)&lpIfaceV4;
+    case 7:  return (LPVOID)&lpIfaceV7;
+    default: return (LPVOID)this;
+  }
+}
+//******************************************************************************
+//******************************************************************************
 HRESULT WIN32API DrawQueryInterface(THIS This, REFIID riid, LPVOID FAR * ppvObj)
 {
- OS2IDirectDraw *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: OS2IDirectDraw::QueryInterface %x %x %x", This, riid, ppvObj));
 
+  if(ppvObj == NULL)
+    return DDERR_INVALIDPARAMS;
+
   *ppvObj = NULL;
 
-  if(!IsEqualGUID(riid, &CLSID_DirectDraw) &&
-     !IsEqualGUID(riid, &IID_IDirectDraw) &&
-     !IsEqualGUID(riid, &IID_IDirectDraw2) &&
-     !IsEqualGUID(riid, &IID_IDirectDraw4) &&
-     !IsEqualGUID(riid, &IID_IDirect3D))
-//     !IsEqualGUID(riid, IID_IUnknown))
-  return E_NOINTERFACE;
-
-  // ToDo Better way of returning differnent interfaces for same class
   if(IsEqualGUID(riid, &IID_IDirect3D))
   {
     me->lpVtbl3D         = &me->Vtbl3D;
@@ -278,38 +377,50 @@ HRESULT WIN32API DrawQueryInterface(THIS This, REFIID riid, LPVOID FAR * ppvObj)
     DrawAddRef(This);
     return DD_OK;
   }
-  else
-  {
-    if(IsEqualGUID(riid, &IID_IDirectDraw4))
-    {
-      dprintf(("DDRAW: IID_IDirectDraw4 Interface"));
-      me->lpVtbl = &me->Vtbl4;
-    }
-    else
-    {
-      if(IsEqualGUID(riid, &IID_IDirectDraw2))
-      {
-        dprintf(("DDRAW: IID_IDirectDraw2 Interface"));
-        me->lpVtbl = (IDirectDraw4Vtbl *) &me->Vtbl2;
-      }
-      else
-      {
-        dprintf(("DDRAW: IID_IDirectDraw Interface"));
-        me->lpVtbl = (IDirectDraw4Vtbl *) &me->Vtbl;
-      }
-    }
-  }
-  me->lpVtbl2 = me->lpVtbl;
-  *ppvObj = This;
-  DrawAddRef(This);
 
+  // Every version gets its own interface pointer. The old code switched
+  // me->lpVtbl in place, which silently changed the method table behind
+  // pointers the application still held.
+  if(IsEqualGUID(riid, &IID_IDirectDraw7))
+  {
+    dprintf(("DDRAW: IID_IDirectDraw7 Interface"));
+    *ppvObj = me->GetInterface(7);
+  }
+  else
+  if(IsEqualGUID(riid, &IID_IDirectDraw4))
+  {
+    dprintf(("DDRAW: IID_IDirectDraw4 Interface"));
+    *ppvObj = me->GetInterface(4);
+  }
+  else
+  if(IsEqualGUID(riid, &IID_IDirectDraw2))
+  {
+    dprintf(("DDRAW: IID_IDirectDraw2 Interface"));
+    *ppvObj = me->GetInterface(2);
+  }
+  else
+  if(IsEqualGUID(riid, &IID_IDirectDraw) || IsEqualGUID(riid, &CLSID_DirectDraw))
+  {
+    dprintf(("DDRAW: IID_IDirectDraw Interface"));
+    *ppvObj = me->GetInterface(1);
+  }
+  else
+  if(IsEqualGUID(riid, &IID_IUnknown))
+  {
+    // COM identity: IUnknown is always the same pointer
+    *ppvObj = (LPVOID)me;
+  }
+  else
+    return E_NOINTERFACE;
+
+  DrawAddRef(This);
   return(DD_OK);
 }
 //******************************************************************************
 //******************************************************************************
 ULONG WIN32API DrawAddRef(THIS This)
 {
- OS2IDirectDraw *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: OS2IDirectDraw::AddRef %d", me->Referenced+1));
 
@@ -319,7 +430,7 @@ ULONG WIN32API DrawAddRef(THIS This)
 //******************************************************************************
 ULONG WIN32API DrawRelease(THIS This)
 {
- OS2IDirectDraw *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw *me = DDrawFromIface(This);
  ULONG rc;
 
   dprintf(("DDRAW: OS2IDirectDraw::Release %d", me->Referenced-1));
@@ -335,7 +446,7 @@ ULONG WIN32API DrawRelease(THIS This)
       rc = 0;
     }
     else
-      rc = me->Referenced;
+      rc = (me->Referenced > me->ChildRefs) ? me->Referenced - me->ChildRefs : 0;
   }
   else
     rc = 0;
@@ -354,7 +465,7 @@ HRESULT WIN32API DrawCompact(THIS)
 //******************************************************************************
 HRESULT WIN32API DrawCreateClipper(THIS This, DWORD, LPDIRECTDRAWCLIPPER FAR *lplpDD, IUnknown FAR * )
 {
- OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw        *me = DDrawFromIface(This);
  OS2IDirectDrawClipper *newclip;
  HRESULT                rc;
 
@@ -388,7 +499,7 @@ HRESULT WIN32API DrawCreatePalette(THIS This, DWORD dwFlags,
             LPDIRECTDRAWPALETTE FAR *lplpDD,
             IUnknown FAR *pUnkOuter)
 {
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
   OS2IDirectDrawPalette *newpal;
   HRESULT                rc = DD_OK;
   int                    palsize = 0;
@@ -412,6 +523,14 @@ HRESULT WIN32API DrawCreatePalette(THIS This, DWORD dwFlags,
   if(palsize == 0)
     rc = DDERR_INVALIDPARAMS;
 
+  OSLibDDLog("DDRAW: CreatePalette flags %x, %d colors, rc %x", dwFlags, palsize, rc);
+  if(lpColorTable && palsize >= 256)
+    OSLibDDLog("DDRAW:   entries 0=%02x%02x%02x 1=%02x%02x%02x 10=%02x%02x%02x 128=%02x%02x%02x 255=%02x%02x%02x (RGB)",
+               lpColorTable[0].peRed, lpColorTable[0].peGreen, lpColorTable[0].peBlue,
+               lpColorTable[1].peRed, lpColorTable[1].peGreen, lpColorTable[1].peBlue,
+               lpColorTable[10].peRed, lpColorTable[10].peGreen, lpColorTable[10].peBlue,
+               lpColorTable[128].peRed, lpColorTable[128].peGreen, lpColorTable[128].peBlue,
+               lpColorTable[255].peRed, lpColorTable[255].peGreen, lpColorTable[255].peBlue);
   if(DD_OK == rc)
   {
     dprintf(("DDRAW: CreatePalette with %d colors", palsize));
@@ -445,7 +564,7 @@ HRESULT WIN32API DrawCreateSurface(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc,
             LPDIRECTDRAWSURFACE FAR *lplpDD,
             IUnknown FAR *pUnkOuter)
 {
- OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw        *me = DDrawFromIface(This);
  OS2IDirectDrawSurface *newsurf;
  HRESULT                rc;
 
@@ -460,6 +579,15 @@ HRESULT WIN32API DrawCreateSurface(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc,
   dprintf(("DDRAW: dwAlphaBitDepth %d\n", lpDDSurfaceDesc->dwAlphaBitDepth));
   dprintf(("DDRAW: ddsCaps.dwCaps %X\n", lpDDSurfaceDesc->ddsCaps.dwCaps));
 
+  {
+    static int nLog = 0;
+    if(nLog++ < 120)
+      OSLibDDLog("DDRAW: CreateSurface caps %x flags %x %dx%d bpp %d backbuffers %d",
+                 lpDDSurfaceDesc->ddsCaps.dwCaps, lpDDSurfaceDesc->dwFlags,
+                 lpDDSurfaceDesc->dwWidth, lpDDSurfaceDesc->dwHeight,
+                 (lpDDSurfaceDesc->dwFlags & DDSD_PIXELFORMAT) ? lpDDSurfaceDesc->ddpfPixelFormat.dwRGBBitCount : 0,
+                 lpDDSurfaceDesc->dwBackBufferCount);
+  }
   newsurf = new OS2IDirectDrawSurface(me, (LPDDSURFACEDESC2)lpDDSurfaceDesc);
   if(newsurf == NULL)
   {
@@ -476,7 +604,10 @@ HRESULT WIN32API DrawCreateSurface(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc,
       delete newsurf;
     }
     else
+    {
+      newsurf->SetInterfaceVersion(2);   // V1 callers use the V2 table (superset)
       *lplpDD = (IDirectDrawSurface *)newsurf;
+    }
 
     dprintf(("DDRAW: New Surface created at %08X\n\n", newsurf));
   }
@@ -489,7 +620,7 @@ HRESULT WIN32API DrawCreateSurface4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc2
             LPDIRECTDRAWSURFACE4 FAR *lplpDD,
             IUnknown FAR *pUnkOuter)
 {
- OS2IDirectDraw         *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw         *me = DDrawFromIface(This);
  OS2IDirectDrawSurface *newsurf;
  HRESULT                rc;
 
@@ -503,6 +634,15 @@ HRESULT WIN32API DrawCreateSurface4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc2
   dprintf(("DDRAW: dwAlphaBitDepth %d\n", lpDDSurfaceDesc2->dwAlphaBitDepth));
   dprintf(("DDRAW: ddsCaps.dwCaps %X\n", lpDDSurfaceDesc2->ddsCaps.dwCaps));
 
+  {
+    static int nLog4 = 0;
+    if(nLog4++ < 40)
+      OSLibDDLog("DDRAW: CreateSurface4 caps %x flags %x %dx%d bpp %d backbuffers %d",
+                 lpDDSurfaceDesc2->ddsCaps.dwCaps, lpDDSurfaceDesc2->dwFlags,
+                 lpDDSurfaceDesc2->dwWidth, lpDDSurfaceDesc2->dwHeight,
+                 (lpDDSurfaceDesc2->dwFlags & DDSD_PIXELFORMAT) ? lpDDSurfaceDesc2->ddpfPixelFormat.dwRGBBitCount : 0,
+                 lpDDSurfaceDesc2->dwBackBufferCount);
+  }
   newsurf = new OS2IDirectDrawSurface(me, lpDDSurfaceDesc2);
 
   if(newsurf == NULL)
@@ -521,7 +661,12 @@ HRESULT WIN32API DrawCreateSurface4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc2
       delete newsurf;
     }
     else
+    {
+      // Was returned with the V2 method table before: DX6 calls beyond the
+      // V2 table (SetSurfaceDesc, private data, ...) jumped into garbage.
+      newsurf->SetInterfaceVersion(4);
       *lplpDD = (IDirectDrawSurface4 *)newsurf;
+    }
 
     dprintf(("DDRAW: New Surface created at %08X\n\n", newsurf));
   }
@@ -555,7 +700,7 @@ HRESULT WIN32API DrawEnumDisplayModes( THIS This,
   int iMode = 0;
   DDSURFACEDESC DDSurfAct;
   BOOL fCallAgain;
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: EnumDisplayModes\n"));
 
@@ -618,7 +763,7 @@ HRESULT WIN32API DrawEnumDisplayModes( THIS This,
         // if the mode fits in the current resolution report it
         // Change this if we support Fullscreen later !!!
 
-        if(ModesDive[iMode].iXRes <= me->dCaps.ulHorizontalResolution)
+        if(ModesDive[iMode].iXRes <= me->EnumMaxXRes())
         {
           DDSurfAct.dwHeight = ModesDive[iMode].iYRes;
           DDSurfAct.dwWidth  = ModesDive[iMode].iXRes;
@@ -657,7 +802,7 @@ HRESULT WIN32API DrawEnumDisplayModes( THIS This,
         iMode++;
       }
       while( (iMode < NUM_MODES_DIVE) &&
-             (ModesDive[iMode].iBits <= me->dCaps.ulDepth) &&
+             (ModesDive[iMode].iBits <= me->EnumMaxBpp()) &&
              (TRUE==fCallAgain) );
     }
     else
@@ -703,7 +848,7 @@ HRESULT WIN32API DrawEnumDisplayModes( THIS This,
       {
         // if the mode fits in the current resolution and the filter applies report it
         // Change this if we support Fullscreen later !!!
-        if( (ModesDive[iMode].iXRes <= me->dCaps.ulHorizontalResolution)&&
+        if( (ModesDive[iMode].iXRes <= me->EnumMaxXRes())&&
            (
             (((lpDDSurfaceDesc->dwFlags & DDSD_WIDTH)&&
               (ModesDive[iMode].iXRes==lpDDSurfaceDesc->dwWidth))||
@@ -749,7 +894,7 @@ HRESULT WIN32API DrawEnumDisplayModes( THIS This,
         }
         iMode++;
       }
-      while((ModesDive[iMode].iBits <= me->dCaps.ulDepth) &&
+      while((ModesDive[iMode].iBits <= me->EnumMaxBpp()) &&
             (iMode < NUM_MODES_DIVE) && (TRUE==fCallAgain));
 
     }
@@ -833,7 +978,7 @@ HRESULT WIN32API DrawEnumDisplayModes4(THIS This, DWORD dwFlags, LPDDSURFACEDESC
   int iMode = 0;
   DDSURFACEDESC2 DDSurfAct;
   BOOL fCallAgain;
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: EnumDisplayModes4"));
 
@@ -897,7 +1042,7 @@ HRESULT WIN32API DrawEnumDisplayModes4(THIS This, DWORD dwFlags, LPDDSURFACEDESC
         // if the mode fits in the current resolution report it
         // Change this if we support Fullscreen later !!!
 
-        if(ModesDive[iMode].iXRes <= me->dCaps.ulHorizontalResolution)
+        if(ModesDive[iMode].iXRes <= me->EnumMaxXRes())
         {
           DDSurfAct.dwHeight = ModesDive[iMode].iYRes;
           DDSurfAct.dwWidth  = ModesDive[iMode].iXRes;
@@ -936,7 +1081,7 @@ HRESULT WIN32API DrawEnumDisplayModes4(THIS This, DWORD dwFlags, LPDDSURFACEDESC
         iMode++;
       }
       while( (iMode < NUM_MODES_DIVE) &&
-             (ModesDive[iMode].iBits <= me->dCaps.ulDepth) &&
+             (ModesDive[iMode].iBits <= me->EnumMaxBpp()) &&
              (TRUE==fCallAgain) );
     }
     else
@@ -982,7 +1127,7 @@ HRESULT WIN32API DrawEnumDisplayModes4(THIS This, DWORD dwFlags, LPDDSURFACEDESC
       {
         // if the mode fits in the current resolution and the filter applies report it
         // Change this if we support Fullscreen later !!!
-        if( (ModesDive[iMode].iXRes <= me->dCaps.ulHorizontalResolution)&&
+        if( (ModesDive[iMode].iXRes <= me->EnumMaxXRes())&&
            (
             (((lpDDSurfaceDesc2->dwFlags & DDSD_WIDTH)&&
               (ModesDive[iMode].iXRes==lpDDSurfaceDesc2->dwWidth))||
@@ -1028,7 +1173,7 @@ HRESULT WIN32API DrawEnumDisplayModes4(THIS This, DWORD dwFlags, LPDDSURFACEDESC
         }
         iMode++;
       }
-      while((ModesDive[iMode].iBits <= me->dCaps.ulDepth) &&
+      while((ModesDive[iMode].iBits <= me->EnumMaxBpp()) &&
             (iMode < NUM_MODES_DIVE) && (TRUE==fCallAgain));
 
     }
@@ -1137,7 +1282,7 @@ HRESULT WIN32API DrawFlipToGDISurface(THIS)
 HRESULT WIN32API DrawGetCaps(THIS This, LPDDCAPS lpDDDriverCaps, LPDDCAPS lpDDHELCaps)
 {
  DWORD dwSize;
- OS2IDirectDraw *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: DDGetCaps %x %x %x", This, lpDDDriverCaps, lpDDHELCaps));
 
@@ -1400,7 +1545,7 @@ HRESULT WIN32API DrawGetCaps(THIS This, LPDDCAPS lpDDDriverCaps, LPDDCAPS lpDDHE
 //******************************************************************************
 HRESULT WIN32API DrawGetDisplayMode(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc)
 {
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: GetDisplayMode %x %x", This, lpDDSurfaceDesc));
 
@@ -1418,8 +1563,8 @@ HRESULT WIN32API DrawGetDisplayMode(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc)
 
   // Tell what we report
   lpDDSurfaceDesc->dwFlags  = DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT;
-  lpDDSurfaceDesc->dwHeight = me->dCaps.ulHorizontalResolution;
-  lpDDSurfaceDesc->dwWidth  = me->dCaps.ulVerticalResolution;
+  lpDDSurfaceDesc->dwHeight = me->dCaps.ulVerticalResolution;     // was swapped
+  lpDDSurfaceDesc->dwWidth  = me->dCaps.ulHorizontalResolution;
   // Set the PixelFormat
   lpDDSurfaceDesc->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
 
@@ -1513,7 +1658,7 @@ HRESULT WIN32API DrawGetDisplayMode(THIS This, LPDDSURFACEDESC lpDDSurfaceDesc)
 //******************************************************************************
 HRESULT WIN32API DrawGetDisplayMode4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc2)
 {
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: GetDisplayMode4 %x %x", This, lpDDSurfaceDesc2));
 
@@ -1521,7 +1666,9 @@ HRESULT WIN32API DrawGetDisplayMode4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc
   if(NULL==lpDDSurfaceDesc2)
     return(DDERR_INVALIDPARAMS);
 
-  if(sizeof(DDSURFACEDESC)!=lpDDSurfaceDesc2->dwSize)
+  // was: sizeof(DDSURFACEDESC) -> every correct DX6/DX7 call failed
+  if(sizeof(DDSURFACEDESC2)!=lpDDSurfaceDesc2->dwSize &&
+     sizeof(DDSURFACEDESC) !=lpDDSurfaceDesc2->dwSize)
     return(DDERR_INVALIDPARAMS);
 
   // We report back the DIVE caps. maybe we should set up a local DDSURFACEDESC
@@ -1531,8 +1678,8 @@ HRESULT WIN32API DrawGetDisplayMode4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc
 
   // Tell what we report
   lpDDSurfaceDesc2->dwFlags  = DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT;
-  lpDDSurfaceDesc2->dwHeight = me->dCaps.ulHorizontalResolution;
-  lpDDSurfaceDesc2->dwWidth  = me->dCaps.ulVerticalResolution;
+  lpDDSurfaceDesc2->dwHeight = me->dCaps.ulVerticalResolution;     // was swapped
+  lpDDSurfaceDesc2->dwWidth  = me->dCaps.ulHorizontalResolution;
   // Set the PixelFormat
   lpDDSurfaceDesc2->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
 
@@ -1560,7 +1707,7 @@ HRESULT WIN32API DrawGetDisplayMode4(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc
     case 16:
       lpDDSurfaceDesc2->ddpfPixelFormat.dwRGBBitCount = 16; // No sure about 15Bit modes
       lpDDSurfaceDesc2->ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_FOURCC;
-      if (FOURCC_R555 == me->dCaps.ulDepth)
+      if (FOURCC_R555 == me->dCaps.fccColorEncoding)
       {
         lpDDSurfaceDesc2->ddpfPixelFormat.dwRBitMask = 0x00007C00;
         lpDDSurfaceDesc2->ddpfPixelFormat.dwGBitMask = 0x000003E0;
@@ -1774,7 +1921,7 @@ HRESULT WIN32API DrawInitialize(THIS, GUID FAR *)
 //******************************************************************************
 HRESULT WIN32API DrawRestoreDisplayMode(THIS This)
 {
-  OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+  OS2IDirectDraw        *me = DDrawFromIface(This);
 
   dprintf(("DDRAW: RestoreDisplayMode"));
 
@@ -1792,15 +1939,114 @@ HRESULT WIN32API DrawRestoreDisplayMode(THIS This)
     me->dCaps.ulDepth                = me->oldbpp;
   }
 
+  // DiveBlit mode: the desktop mode was never changed, only the mouse
+  // scaling ends here.
+  if(me->fDiveBlit)
+    DDUpdateMouseScale(me, TRUE);
+  // A game that goes back to DDSCL_NORMAL and then restores the mode (FS95
+  // leaving "640 X 480") gets the desktop sized virtual screen again, so its
+  // window shows 1:1 at its place on the desktop.
+  if(me->fDiveBlit && me->fModeSet)
+  {
+    me->fModeSet = FALSE;
+    if(me->HasPrimarySurface())
+      ddModeGen++;
+    me->AllocVirtualScreen(me->dCapsReal.ulHorizontalResolution,
+                           me->dCapsReal.ulVerticalResolution,
+                           me->dCapsReal.ulDepth);
+    me->screenwidth  = me->dCapsReal.ulHorizontalResolution;
+    me->screenheight = me->dCapsReal.ulVerticalResolution;
+    me->screenbpp    = me->dCapsReal.ulDepth;
+    OSLibDDLog("DDRAW: RestoreDisplayMode: virtual screen back to the desktop %dx%dx%d",
+               me->screenwidth, me->screenheight, me->screenbpp);
+  }
+  // The virtual screen keeps the game mode, surfaces still alive stay valid.
+
   return(DD_OK);
+}
+//******************************************************************************
+//******************************************************************************
+// DiveBlit stretches an exclusive-mode game to its (desktop sized) window:
+// tell user32 so it maps mouse coordinates back to the game resolution.
+//******************************************************************************
+// DiveBlit window mode (ODIN.INI [DirectDraw] DiveBlitWindow=1 or SET
+// DDRAW_WINDOW=1): fullscreen games run in a normal window with title bar,
+// the client area has the size of the game mode (scaled down if it does not
+// fit on the desktop). DIVE stretches the picture into it, user32 maps the
+// mouse as in fullscreen.
+//******************************************************************************
+static BOOL DDWindowMode()
+{
+  static int on = -1;
+  if(on < 0)
+  {
+    const char *env = getenv("DDRAW_WINDOW");
+    if(env && *env)
+      on = (*env == '1' || *env == 'y' || *env == 'Y') ? 1 : 0;
+    else
+      on = PROFILE_GetOdinIniBool(ODINDDRAW_SECTION, "DiveBlitWindow", FALSE) ? 1 : 0;
+  }
+  return on;
+}
+static void DDMakeGameWindow(OS2IDirectDraw *me, int w, int h)
+{
+  HWND  hwnd = me->GetClientWindow();
+  DWORD style, exstyle;
+  RECT  rc;
+  int   cxDesk, cyDesk, ww, wh;
+
+  if(hwnd == 0 || !IsWindow(hwnd) || w <= 0 || h <= 0)
+    return;
+  cxDesk = GetSystemMetrics(SM_CXSCREEN);    // real desktop (not the game's size:
+  cyDesk = GetSystemMetrics(SM_CYSCREEN);    // user32 fakes that only for the EXE)
+  // leave room for the title bar and the WarpCenter/XCenter
+  while(cxDesk > 0 && (w > cxDesk - 16 || h > cyDesk - 80))
+  {
+    w = w * 3 / 4;
+    h = h * 3 / 4;
+  }
+  style   = GetWindowLongA(hwnd, GWL_STYLE);
+  exstyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
+  style   = (style & ~(WS_POPUP | WS_MAXIMIZE | WS_THICKFRAME)) |
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  exstyle &= ~WS_EX_TOPMOST;
+  SetWindowLongA(hwnd, GWL_STYLE, style);
+  SetWindowLongA(hwnd, GWL_EXSTYLE, exstyle);
+  rc.left = 0; rc.top = 0; rc.right = w; rc.bottom = h;
+  AdjustWindowRectEx(&rc, style, FALSE, exstyle);
+  ww = rc.right - rc.left;
+  wh = rc.bottom - rc.top;
+  SetWindowPos(hwnd, HWND_NOTOPMOST, (cxDesk - ww) / 2, (cyDesk - wh) / 2, ww, wh,
+               SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  OSLibDDLog("DDRAW: window mode: hwnd %x client %dx%d, window %dx%d", hwnd, w, h, ww, wh);
+}
+static void DDUpdateMouseScale(OS2IDirectDraw *me, BOOL fOff)
+{
+  static HWND hwndScaled = 0;
+
+  if(!fOff && me->IsStretched() &&
+     me->GetClientWindow() && me->GetScreenWidth() > 0)
+  {
+    OdinSetDDrawMouseScale(me->GetClientWindow(), me->GetScreenWidth(), me->GetScreenHeight());
+    hwndScaled = me->GetClientWindow();
+    OSLibDDLog("DDRAW: mouse scaling for hwnd %x to %dx%d", hwndScaled,
+               me->GetScreenWidth(), me->GetScreenHeight());
+  }
+  else if(hwndScaled && (fOff || hwndScaled == me->GetClientWindow()))
+  {
+    OdinSetDDrawMouseScale(0, 0, 0);
+    hwndScaled = 0;
+    OSLibDDLog("DDRAW: mouse scaling off");
+  }
 }
 //******************************************************************************
 //******************************************************************************
 HRESULT WIN32API DrawSetCooperativeLevel(THIS This, HWND hwndClient, DWORD dwFlags)
 {
-    OS2IDirectDraw *me = (OS2IDirectDraw *)This;
+    OS2IDirectDraw *me = DDrawFromIface(This);
 
     dprintf(("DDRAW: SetCooperativeLevel: hwnd %X, Flags %X\n", hwndClient, dwFlags));
+    OSLibDDLog("DDRAW: SetCooperativeLevel hwnd %x flags %x", hwndClient, dwFlags);
 
     if (!(dwFlags & (DDSCL_EXCLUSIVE|DDSCL_NORMAL)))
 	return DDERR_INVALIDPARAMS;
@@ -1817,7 +2063,7 @@ HRESULT WIN32API DrawSetCooperativeLevel(THIS This, HWND hwndClient, DWORD dwFla
 	if(!(dwFlags & DDSCL_FULLSCREEN)) return DDERR_INVALIDPARAMS;
     }
     me->hwndClient = hwndClient;
-    if(hwndClient && (dwFlags & DDSCL_FULLSCREEN)) {
+    if(hwndClient && (dwFlags & DDSCL_FULLSCREEN) && !(me->IsDiveBlit() && DDWindowMode())) {
         //Changing the size of the win32 window in SetCooperativeLevel can
         //fail if this happens during WM_ADJUSTWINDOWPOS
         //NOTE: This is not a good solution, but a proper fix is more difficult
@@ -1826,6 +2072,7 @@ HRESULT WIN32API DrawSetCooperativeLevel(THIS This, HWND hwndClient, DWORD dwFla
 //        SetWindowPos(me->hwndClient, HWND_TOP, 0, 0, me->screenwidth, me->screenheight,0);
 //        ShowWindow(hwndClient, SW_SHOW);
     }
+    DDUpdateMouseScale(me, FALSE);
     return(DD_OK);
 }
 //******************************************************************************
@@ -1835,7 +2082,7 @@ HRESULT WIN32API DrawSetDisplayMode2(THIS This, DWORD dwWidth, DWORD dwHeight,
                                      DWORD dwFlags)
 {
  ULONG rc;
- OS2IDirectDraw        *me = (OS2IDirectDraw *)This;
+ OS2IDirectDraw        *me = DDrawFromIface(This);
  SETUP_BLITTER sBlt;
 
   dprintf(("DDRAW: SetDisplayMode2 to %dx%d with %d bits colors\n", dwWidth, dwHeight, dwBPP));
@@ -1843,6 +2090,67 @@ HRESULT WIN32API DrawSetDisplayMode2(THIS This, DWORD dwWidth, DWORD dwHeight,
   me->screenwidth  = dwWidth;
   me->screenheight = dwHeight;
   me->screenbpp    = dwBPP;
+
+  if(me->fDiveBlit)
+  {
+    // No real mode switch: the game draws into a virtual screen of the
+    // requested size and depth, DIVE converts and scales it on output.
+    if(dwBPP != 8 && dwBPP != 16 && dwBPP != 24 && dwBPP != 32)
+      return DDERR_UNSUPPORTEDMODE;
+
+    if(me->HasPrimarySurface())
+      dprintf(("DDRAW: WARNING: SetDisplayMode with a primary surface alive"));
+
+    OSLibDDLog("DDRAW: SetDisplayMode %dx%dx%d (DiveBlit, virtual)", dwWidth, dwHeight, dwBPP);
+    // a real mode change: all existing surfaces are lost (Windows does the
+    // same); games then Restore and redraw them (AoE2's control panel)
+    BOOL fChanged = ((int)dwWidth != me->virtWidth || (int)dwHeight != me->virtHeight ||
+                     (int)dwBPP != me->virtBpp);
+    if(me->HasPrimarySurface() && fChanged)
+      ddModeGen++;
+    if(!me->AllocVirtualScreen(dwWidth, dwHeight, dwBPP))
+      return DDERR_OUTOFMEMORY;
+    me->fModeSet = ((int)dwWidth  != (int)me->dCapsReal.ulHorizontalResolution ||
+                    (int)dwHeight != (int)me->dCapsReal.ulVerticalResolution ||
+                    (int)dwBPP    != (int)me->dCapsReal.ulDepth);
+
+    // Windows broadcasts WM_DISPLAYCHANGE and repaints the (resized) game
+    // window after a mode switch. Games redraw static parts like AoE2's
+    // control panel and resource bar only then, so do the same here.
+    if(fChanged && me->hwndClient && IsWindow(me->hwndClient))
+    {
+      // On Windows DirectDraw also resizes the fullscreen window to the new
+      // mode, so the game gets WM_SIZE and lays out its screen again (AoE2's
+      // control panel). Our window keeps its real size, so only tell the game.
+      PostMessageA(me->hwndClient, WM_SIZE, SIZE_RESTORED, MAKELPARAM(dwWidth, dwHeight));
+      PostMessageA(me->hwndClient, WM_DISPLAYCHANGE, dwBPP, MAKELPARAM(dwWidth, dwHeight));
+      InvalidateRect(me->hwndClient, NULL, TRUE);
+      OSLibDDLog("DDRAW: WM_SIZE %dx%d, WM_DISPLAYCHANGE + repaint posted to hwnd %x",
+                 dwWidth, dwHeight, me->hwndClient);
+      ddRepaintStart = GetTickCount();
+      ddRepaintStep  = 0;
+    }
+
+    // Fullscreen: the game window must cover the whole desktop, DIVE stretches
+    // the dwWidth x dwHeight picture into it and user32 maps the mouse
+    // coordinates back to dwWidth x dwHeight. (SetCooperativeLevel posts the
+    // size of the previous mode, so the window was only as big as the game
+    // mode: 640x480 in a corner of the screen, no stretching at all.)
+    if(DDWindowMode() && (me->dwCoopMode & DDSCL_FULLSCREEN))
+      DDMakeGameWindow(me, dwWidth, dwHeight);
+    else if(me->IsStretched() && me->hwndClient && IsWindow(me->hwndClient))
+    {
+      int cxDesk = GetSystemMetrics(SM_CXSCREEN);   // real desktop size
+      int cyDesk = GetSystemMetrics(SM_CYSCREEN);
+      if(cxDesk > 0 && cyDesk > 0)
+      {
+        OSLibPostMessage(Win32ToOS2Handle(me->hwndClient), WIN32APP_DDRAWFULLSCREEN, cxDesk, cyDesk);
+        OSLibDDLog("DDRAW: fullscreen DIVE window %dx%d for game mode %dx%d", cxDesk, cyDesk, dwWidth, dwHeight);
+      }
+    }
+    DDUpdateMouseScale(me, FALSE);
+    return DD_OK;
+  }
 
   if(me->dwCoopMode & DDSCL_FULLSCREEN)
   {
@@ -2065,6 +2373,58 @@ HRESULT WIN32API DrawGetDeviceIdentifier( THIS, LPDDDEVICEIDENTIFIER lpdddi,
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// DirectX 7 methods
+//******************************************************************************
+HRESULT WIN32API DrawCreateSurface7(THIS This, LPDDSURFACEDESC2 lpDDSurfaceDesc2,
+                                    LPDIRECTDRAWSURFACE7 FAR *lplpDD,
+                                    IUnknown FAR *pUnkOuter)
+{
+  HRESULT rc;
+
+  dprintf(("DDRAW: CreateSurface7\n"));
+  if(lplpDD == NULL || lpDDSurfaceDesc2 == NULL)
+    return DDERR_INVALIDPARAMS;
+
+  rc = DrawCreateSurface4(This, lpDDSurfaceDesc2, (LPDIRECTDRAWSURFACE4 *)lplpDD, pUnkOuter);
+  if(rc == DD_OK && *lplpDD)
+  {
+    // the object pointer of the new surface now carries the V7 method table
+    ((OS2IDirectDrawSurface *)*lplpDD)->SetInterfaceVersion(7);
+  }
+  return rc;
+}
+//******************************************************************************
+//******************************************************************************
+HRESULT WIN32API DrawGetDeviceIdentifier7(THIS This, LPDDDEVICEIDENTIFIER2 lpdddi,
+                                          DWORD dwFlags)
+{
+  dprintf(("DDRAW: GetDeviceIdentifier7 Flags = %d\n",dwFlags));
+  if(NULL==lpdddi)
+    return DDERR_INVALIDPARAMS;
+
+  memset(lpdddi, 0, sizeof(DDDEVICEIDENTIFIER2));
+  strcpy(lpdddi->szDriver,      "OS/2 DIVE Driver");
+  strcpy(lpdddi->szDescription, "ODIN DD Emulation Driver");
+  return(DD_OK);
+}
+//******************************************************************************
+//******************************************************************************
+HRESULT WIN32API DrawStartModeTest(THIS This, LPSIZE lpModesToTest, DWORD dwNumEntries,
+                                   DWORD dwFlags)
+{
+  dprintf(("DDRAW: StartModeTest not supported"));
+  return DDERR_CURRENTLYNOTAVAIL;
+}
+//******************************************************************************
+//******************************************************************************
+HRESULT WIN32API DrawEvaluateMode(THIS This, DWORD dwFlags, DWORD *pTimeout)
+{
+  dprintf(("DDRAW: EvaluateMode not supported"));
+  return DDERR_INVALIDOBJECT;
+}
+//******************************************************************************
+//******************************************************************************
 VOID OS2IDirectDraw::SwitchDisplay(HWND hwnd)
 {
   DWORD dwVType, dwVSize;
@@ -2195,6 +2555,44 @@ IDirectDraw4Vtbl DDrawV4Table =
  DrawRestoreAllSurfaces,
  DrawTestCooperativeLevel,
  DrawGetDeviceIdentifier,
+};
+//******************************************************************************
+// V7 interface: binary the V4 table plus two methods. The V4 functions are
+// reused; only the pointer types of their arguments differ.
+//******************************************************************************
+#define DRAW7CAST(m)  (__typeof__(((IDirectDraw7Vtbl *)0)->m))
+IDirectDraw7Vtbl DDrawV7Table =
+{
+ DrawQueryInterface,
+ DrawAddRef,
+ DrawRelease,
+ DrawCompact,
+ DrawCreateClipper,
+ DrawCreatePalette,
+ DrawCreateSurface7,
+ DRAW7CAST(fnDuplicateSurface) DrawDuplicateSurface4,
+ DrawEnumDisplayModes4,
+ DRAW7CAST(fnEnumSurfaces) DrawEnumSurfaces4,
+ DrawFlipToGDISurface,
+ DrawGetCaps,
+ DrawGetDisplayMode4,
+ DrawGetFourCCCodes,
+ DRAW7CAST(fnGetGDISurface) DrawGetGDISurface4,
+ DrawGetMonitorFrequency,
+ DrawGetScanLine,
+ DrawGetVerticalBlankStatus,
+ DrawInitialize,
+ DrawRestoreDisplayMode,
+ DrawSetCooperativeLevel,
+ DrawSetDisplayMode2,
+ DrawWaitForVerticalBlank,
+ DrawGetAvailableVidMem4,
+ DRAW7CAST(fnGetSurfaceFromDC) DrawGetSurfaceFromDC,
+ DrawRestoreAllSurfaces,
+ DrawTestCooperativeLevel,
+ DrawGetDeviceIdentifier7,
+ DrawStartModeTest,
+ DrawEvaluateMode
 };
 //******************************************************************************
 //******************************************************************************

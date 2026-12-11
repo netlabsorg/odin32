@@ -52,6 +52,7 @@
 
 #define DBG_LOCALLOG    DBG_user32
 #include "dbglocal.h"
+#include "winmouse.h"
 
 //undocumented stuff
 // WIN32API ClientThreadConnect
@@ -406,7 +407,7 @@ VOID WIN32API SetLastErrorEx(DWORD dwErrCode, DWORD dwType)
 
 /* Accessibility Functions */
 
-int WIN32API GetSystemMetrics(int nIndex)
+static int WIN32API GetSystemMetrics_Impl(int nIndex)
 {
    int rc = 0;
 
@@ -2245,3 +2246,33 @@ DWORD WIN32API SetLogonNotifyWindow(HWINSTA hwinsta,HWND hwnd)
 #ifdef __cplusplus
 } // extern "C"
 #endif
+
+//******************************************************************************
+// A stretched DirectDraw game believes the screen has the game resolution
+// (as it would after a real mode switch on Windows).
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+int WIN32API __attribute__((noinline)) GetSystemMetrics(int nIndex)
+{
+    int  rc = GetSystemMetrics_Impl(nIndex);
+    LONG gw, gh;
+
+    if((nIndex == SM_CXSCREEN || nIndex == SM_CYSCREEN ||
+        nIndex == SM_CXFULLSCREEN || nIndex == SM_CYFULLSCREEN ||
+        nIndex == 78 /*SM_CXVIRTUALSCREEN*/ || nIndex == 79 /*SM_CYVIRTUALSCREEN*/) &&
+       DDGetGameSize(0, &gw, &gh) && DD_CALLER_IS_APP())
+    {
+        rc = (nIndex == SM_CXSCREEN || nIndex == SM_CXFULLSCREEN || nIndex == 78) ? gw : gh;
+    }
+    if(nIndex == SM_CXSCREEN || nIndex == SM_CYSCREEN) {
+        // only changes (every line is a file write; DirectInput asks per poll)
+        static int lastCx = -1, lastCy = -1;
+        int *pLast = (nIndex == SM_CXSCREEN) ? &lastCx : &lastCy;
+        if(*pLast != rc) {
+            *pLast = rc;
+            OdinTraceExt("GetSystemMetrics", nIndex, rc);
+        }
+    }
+    return rc;
+}

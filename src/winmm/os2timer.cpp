@@ -18,8 +18,12 @@
 #define INCL_DOSPROCESS
 #define INCL_DOSDATETIME
 #define INCL_DOSSEMAPHORES
+#define INCL_DOSPROFILE
+#define INCL_DOSMISC
+#define INCL_DOSERRORS
 #include <os2wrap.h>      //Odin32 OS/2 api wrappers
 #include <process.h>
+#include <stdlib.h>
 #include <win32type.h>
 #include <win32api.h>
 #include <wprocess.h>
@@ -312,6 +316,8 @@ OS2Timer::~OS2Timer()
 }
 /******************************************************************************/
 /******************************************************************************/
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 BOOL OS2Timer::StartTimer(int period,
                           int resolution,
                           LPTIMECALLBACK lptc,
@@ -332,6 +338,8 @@ BOOL OS2Timer::StartTimer(int period,
   if(hTimerThread == NULLHANDLE)
     return(FALSE);
 
+  OdinTraceExt("WINMM-timeSetEvent", (DWORD)period, (DWORD)fuEvent);
+  OdinTraceExt("WINMM-timeSetEvent-cb", (DWORD)lptc, (DWORD)timerID);
   if(TimerStatus == Stopped)
   {
     clientCallback = lptc;    // callback data (id / addr)
@@ -459,6 +467,17 @@ void OS2Timer::TimerHandler()
                    dwFlags,
                   clientCallback));
           
+          {
+            static ULONG cFire = 0;
+            if(++cFire <= 10 || (cFire % 200) == 0)
+              OdinTraceExt("WINMM-timer-fire", cFire, (DWORD)timerID);
+          }
+          // a one-shot (DosAsyncTimer) handle is gone once it fired and
+          // OS/2 hands the same value to the next timer: never stop it
+          // again (that killed the one-shot the callback just set up)
+          if(!(dwFlags & TIME_PERIODIC))
+            TimerStatus = Stopped;
+
           // process the event
           switch (dwFlags & 0x0030)
           {
@@ -470,6 +489,11 @@ void OS2Timer::TimerHandler()
                   DosSetPriority (PRTYS_THREAD, (prio >> 8) & 0xFF, 0, 0);
 
                   clientCallback((UINT)timerID, 0, userData, 0, 0);
+                  {
+                    static ULONG cDone = 0;
+                    if(++cDone <= 10 || (cDone % 200) == 0)
+                      OdinTraceExt("WINMM-timer-cb-done", cDone, (DWORD)timerID);
+                  }
 
                   DosSetPriority (PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0);
               }
@@ -487,6 +511,15 @@ void OS2Timer::TimerHandler()
               dprintf(("WINMM: OS2Timer %08xh: unknown type for mmtime callback(%08xh)\n",
                        this,
                        dwFlags));
+          }
+
+          // a one-shot timer ends after it fired (unless the callback
+          // killed it already): free its id, end this thread
+          if(!(dwFlags & TIME_PERIODIC) && !fFatal &&
+             timeOneShotDone((UINT)timerID, this))
+          {
+            KillTimer();
+            release();          // creation reference (timeKillEvent's)
           }
         }
     }
@@ -515,3 +548,206 @@ OS2TimerResolution *OS2TimerResolution::sTimerResolutions = NULL;
 OS2Timer           *OS2Timer::timers                      = NULL;
 int                 OS2Timer::timerPeriod                 = 0;
 
+
+
+/****************************************************************************
+ * One timer thread for all timeSetEvent timers                             *
+ ****************************************************************************
+ * The old code started one thread per timeSetEvent (about 25 ms each) and
+ * used DosAsyncTimer, which only fires on the next system tick (~31 ms).
+ * Need for Speed 3 keeps its game clock with a chain of 1 ms one-shot
+ * timers (the callback sets the next one) and advances the clock by a fixed
+ * step per callback: with ~16-30 callbacks a second instead of ~1000 the
+ * game ran in slow motion.
+ *
+ * Now one thread serves all timers. A timer that a callback sets up starts
+ * at the time the callback was due, not at the (late) time it really ran,
+ * so after each system tick the thread catches up and calls the due
+ * callbacks back to back: on average as many callbacks per second as on
+ * Windows. Catching up is limited to 250 ms (after a stall it resyncs).
+ */
+typedef struct _MMTIMER {
+    UINT              id;
+    unsigned long long due;          /* microseconds (DosTmrQueryTime) */
+    UINT              delay;         /* ms */
+    UINT              flags;
+    LPTIMECALLBACK    cb;
+    DWORD             user;
+    struct _MMTIMER  *next;
+} MMTIMER;
+
+#define MMT_CATCHUP_US   250000ULL
+
+static MMTIMER           *mmTimers   = NULL;
+static HMTX               hmtxMM     = 0;
+static HEV                hevMM      = 0;
+static HANDLE             hMMThread  = 0;
+static volatile ULONG     mmTid      = 0;    /* OS/2 tid of the timer thread */
+static volatile BOOL      fMMInCb    = FALSE;
+static unsigned long long mmVirtNow  = 0;    /* due time of the running callback */
+static UINT               mmNextId   = 1;
+static ULONG              mmFreq     = 0;
+static VMutex             mmInitMutex;
+
+static unsigned long long mmNowUs(void)
+{
+    QWORD q;
+    unsigned long long t;
+    if(mmFreq == 0 && DosTmrQueryFreq(&mmFreq) != NO_ERROR) mmFreq = 0;
+    if(mmFreq == 0 || DosTmrQueryTime(&q) != NO_ERROR) {
+        ULONG ms = 0;
+        DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &ms, sizeof(ms));
+        return (unsigned long long)ms * 1000ULL;
+    }
+    t = ((unsigned long long)q.ulHi << 32) | q.ulLo;
+    return (t / mmFreq) * 1000000ULL + ((t % mmFreq) * 1000000ULL) / mmFreq;
+}
+
+static ULONG mmCurTid(void)
+{
+    PTIB ptib = NULL; PPIB ppib = NULL;
+    DosGetInfoBlocks(&ptib, &ppib);
+    return (ptib && ptib->tib_ptib2) ? ptib->tib_ptib2->tib2_ultid : 0;
+}
+
+static DWORD WIN32API MMTimerThread(LPVOID)
+{
+    ULONG cBurst = 0;
+
+    mmTid = mmCurTid();
+    DosSetPriority(PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0);
+    for(;;) {
+        unsigned long long now = mmNowUs();
+        MMTIMER *t, *first = NULL;
+        ULONG    cPosts, ulWait = SEM_INDEFINITE_WAIT;
+
+        DosRequestMutexSem(hmtxMM, SEM_INDEFINITE_WAIT);
+        for(t = mmTimers; t; t = t->next)
+            if(!first || t->due < first->due) first = t;
+
+        if(first && first->due <= now && cBurst < 2000) {
+            MMTIMER fire = *first;
+            if(first->flags & TIME_PERIODIC) {
+                first->due += (unsigned long long)first->delay * 1000ULL;
+                if(first->due + MMT_CATCHUP_US < now)       /* stalled: resync */
+                    first->due = now + (unsigned long long)first->delay * 1000ULL;
+            }
+            else {                                          /* one-shot: gone once it fired */
+                MMTIMER **pp = &mmTimers;
+                while(*pp != first) pp = &(*pp)->next;
+                *pp = first->next;
+                free(first);
+            }
+            mmVirtNow = fire.due;
+            fMMInCb   = TRUE;
+            DosReleaseMutexSem(hmtxMM);
+
+            {
+                static ULONG cFire = 0;
+                if(++cFire <= 10 || (cFire % 1000) == 0)
+                    OdinTraceExt("WINMM-mmt-fire", cFire, (DWORD)((now - fire.due) / 1000ULL));
+            }
+            switch(fire.flags & 0x0030) {
+            case TIME_CALLBACK_FUNCTION:
+                if(fire.cb) {
+                    DosSetPriority(PRTYS_THREAD, PRTYC_REGULAR, 31, 0);
+                    fire.cb(fire.id, 0, fire.user, 0, 0);
+                    DosSetPriority(PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0);
+                }
+                break;
+            case TIME_CALLBACK_EVENT_SET:
+                SetEvent((HANDLE)fire.cb);
+                break;
+            case TIME_CALLBACK_EVENT_PULSE:
+                PulseEvent((HANDLE)fire.cb);
+                break;
+            }
+            fMMInCb = FALSE;
+            cBurst++;
+            continue;
+        }
+        if(first) {
+            unsigned long long d = (first->due > now) ? first->due - now : 0;
+            ulWait = (ULONG)((d + 999ULL) / 1000ULL);
+            if(ulWait == 0) ulWait = 1;                 /* burst limit hit: let others run */
+        }
+        DosReleaseMutexSem(hmtxMM);
+        cBurst = 0;
+        DosWaitEventSem(hevMM, ulWait);
+        DosResetEventSem(hevMM, &cPosts);
+    }
+    return 0;
+}
+
+static BOOL MMTimerInit(void)
+{
+    if(hMMThread) return TRUE;
+    mmInitMutex.enter();
+    if(!hMMThread) {
+        DWORD tid;
+        if(!hmtxMM) DosCreateMutexSem(NULL, &hmtxMM, 0, FALSE);
+        if(!hevMM)  DosCreateEventSem(NULL, &hevMM, 0, FALSE);
+        hMMThread = CreateThread(NULL, 0x10000, MMTimerThread, NULL, 0, &tid);
+    }
+    mmInitMutex.leave();
+    return hMMThread != 0;
+}
+
+UINT MMTimerSet(UINT wDelay, LPTIMECALLBACK lptc, DWORD dwUser, UINT fuEvent)
+{
+    MMTIMER *t, *o;
+    unsigned long long now, base;
+
+    if(!MMTimerInit()) return 0;
+    t = (MMTIMER *)malloc(sizeof(MMTIMER));
+    if(!t) return 0;
+    if(wDelay == 0) wDelay = 1;
+
+    DosRequestMutexSem(hmtxMM, SEM_INDEFINITE_WAIT);
+    now  = mmNowUs();
+    /* set up from a timer callback: count from the time that callback was due */
+    base = (fMMInCb && mmCurTid() == mmTid) ? mmVirtNow : now;
+    t->due = base + (unsigned long long)wDelay * 1000ULL;
+    if(t->due + MMT_CATCHUP_US < now)
+        t->due = now + (unsigned long long)wDelay * 1000ULL;
+    t->delay = wDelay;
+    t->flags = fuEvent;
+    t->cb    = lptc;
+    t->user  = dwUser;
+    for(;;) {                                    /* small, unused, never 0 */
+        if(mmNextId == 0 || mmNextId > 0xFFFF) mmNextId = 1;
+        for(o = mmTimers; o && o->id != mmNextId; o = o->next) ;
+        if(!o) break;
+        mmNextId++;
+    }
+    t->id   = mmNextId++;
+    t->next = mmTimers;
+    mmTimers = t;
+    DosReleaseMutexSem(hmtxMM);
+    DosPostEventSem(hevMM);
+
+    {
+        static ULONG cSet = 0;
+        if(++cSet <= 10 || (cSet % 1000) == 0)
+            OdinTraceExt("WINMM-mmt-set", wDelay, (DWORD)t->id);
+    }
+    return t->id;
+}
+
+BOOL MMTimerKill(UINT id)
+{
+    MMTIMER **pp, *t = NULL;
+
+    if(!hmtxMM) return FALSE;
+    DosRequestMutexSem(hmtxMM, SEM_INDEFINITE_WAIT);
+    for(pp = &mmTimers; *pp; pp = &(*pp)->next) {
+        if((*pp)->id == id) {
+            t = *pp;
+            *pp = t->next;
+            break;
+        }
+    }
+    DosReleaseMutexSem(hmtxMM);
+    if(t) free(t);
+    return t != NULL;
+}

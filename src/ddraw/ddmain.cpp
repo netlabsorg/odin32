@@ -57,7 +57,17 @@ HRESULT WIN32API OS2DirectDrawCreate( GUID FAR *lpGUID,
       delete newdraw;
     }
     else
-      *lplpDD = (LPDIRECTDRAW)newdraw;
+    {
+      // lpGUID is a device GUID for DirectDrawCreate (NULL = primary display);
+      // only the class factory passes interface IDs. A plain DirectDrawCreate
+      // must always return IDirectDraw (V1): with the "3Dfx" device GUID
+      // from DirectDrawEnumerate the old code returned the V4 table to a V1
+      // caller (SetDisplayMode with 3 instead of 5 arguments -> stack damage).
+      int version = 1;
+      if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirectDraw2)) version = 2;
+      if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirectDraw4)) version = 4;
+      *lplpDD = (LPDIRECTDRAW)newdraw->GetInterface(version);
+    }
   }
   return(rc);
 }
@@ -65,11 +75,42 @@ HRESULT WIN32API OS2DirectDrawCreate( GUID FAR *lpGUID,
 //******************************************************************************
 HRESULT WIN32API DirectDrawCreateEx(LPGUID lpGUID, LPVOID* lplpDD, REFIID iid, LPUNKNOWN pUnkOuter)
 {
-  dprintf(("DirectDrawCreateEx: %x %x %x %x", lpGUID, lplpDD, iid, pUnkOuter));
-  /* I don't know about what functionality is unique to Ex */
-  return OS2DirectDrawCreate(lpGUID,(LPDIRECTDRAW*)lplpDD,pUnkOuter);
-}
+  OS2IDirectDraw *newdraw;
+  HRESULT         rc;
 
+  dprintf(("DirectDrawCreateEx: %x %x %x %x", lpGUID, lplpDD, iid, pUnkOuter));
+
+  if(lplpDD == NULL)
+    return DDERR_INVALIDPARAMS;
+  *lplpDD = NULL;
+
+  // Like Windows: DirectDrawCreateEx only hands out IDirectDraw7.
+  // The old code returned an IDirectDraw (V1) object here, so every DX7
+  // game called through the wrong method table.
+  if(iid == NULL || !IsEqualGUID(iid, &IID_IDirectDraw7))
+  {
+    dprintf(("DirectDrawCreateEx: only IID_IDirectDraw7 is allowed"));
+    return DDERR_INVALIDPARAMS;
+  }
+  if(pUnkOuter != NULL)
+    return CLASS_E_NOAGGREGATION;
+
+  // lpGUID selects a display device; we only have one (DIVE).
+  newdraw = new OS2IDirectDraw((GUID *)&IID_IDirectDraw7);
+  if(newdraw == NULL)
+    return DDERR_OUTOFMEMORY;
+
+  rc = newdraw->GetLastError();
+  if(rc != DD_OK)
+  {
+    delete newdraw;
+    return rc;
+  }
+
+  *lplpDD = newdraw->GetInterface(7);
+  DrawAddRef(*lplpDD);
+  return DD_OK;
+}
 //******************************************************************************
 //typedef BOOL (FAR PASCAL * LPDDENUMCALLBACKA)(GUID FAR *, LPSTR, LPSTR, LPVOID);
 //******************************************************************************
@@ -221,6 +262,10 @@ static HRESULT WINAPI DDCF_CreateInstance( LPCLASSFACTORY iface,
   {
     /* FIXME: reuse already created DirectDraw if present? */
     return OS2DirectDrawCreate(lpGUID,(LPDIRECTDRAW*)ppobj,pOuter);
+  }
+  if(lpGUID && IsEqualGUID(lpGUID, &IID_IDirectDraw7))
+  {
+    return DirectDrawCreateEx(NULL, ppobj, lpGUID, pOuter);
   }
   return E_NOINTERFACE;
 }

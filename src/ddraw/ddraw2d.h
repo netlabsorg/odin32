@@ -56,6 +56,17 @@ class OS2IDirectDraw
     IDirect3DVtbl    *lpVtbl3D2;
     DWORD            *pdwUnknownData3D;
 
+    // One interface pointer per DirectDraw version. QueryInterface hands out
+    // the address of one of these slots, so an application can hold an
+    // IDirectDraw and an IDirectDraw2/4/7 pointer at the same time and each
+    // keeps its own method table (the old code switched lpVtbl in place,
+    // which broke SetDisplayMode/GetCaps calls through the older pointer).
+    // DDrawFromIface() maps any of these pointers back to the object.
+    IDirectDrawVtbl  *lpIfaceV1;
+    IDirectDraw2Vtbl *lpIfaceV2;
+    IDirectDraw4Vtbl *lpIfaceV4;
+    IDirectDraw7Vtbl *lpIfaceV7;
+
     IDirectDrawVtbl  Vtbl;
     IDirectDraw2Vtbl  Vtbl2;
     // MS did it again with direct/X 6 they changed the behavior of the directdraw component
@@ -63,6 +74,7 @@ class OS2IDirectDraw
     // right interface if one creates a DX6 directdraw object but wants a DX2,3,5 interface
     IDirectDraw4Vtbl  Vtbl4;
     IDirect3DVtbl     Vtbl3D;
+    IDirectDraw7Vtbl  Vtbl7;   // DirectX 7: V4 table + StartModeTest/EvaluateMode
 
     OS2IDirectDraw(GUID *lpGUID);
     ~OS2IDirectDraw();
@@ -70,6 +82,12 @@ class OS2IDirectDraw
     inline  BOOL          HasPrimarySurface() { return PrimaryExists;}
             void          SetPrimarySurface(BOOL NewStatus){PrimaryExists = NewStatus;}
             int           Referenced;
+            // references held by our own surfaces, palettes and clippers:
+            // on Windows these do not count for the program, so Release
+            // reports them as 0 (C&C Red Alert checks Release's result)
+            int           ChildRefs;
+            void          ChildAddRef()  { ChildRefs++; Vtbl.fnAddRef(this); }
+            void          ChildRelease() { if(ChildRefs > 0) ChildRefs--; Vtbl.fnRelease(this); }
     inline  HRESULT       GetLastError()    { return lastError;    }
     inline  HDIVE         GetDiveInstance() { return hDive;        }
     inline  HDIVE         GetCCDiveInstance() { return hDiveColorConv;}
@@ -79,6 +97,23 @@ class OS2IDirectDraw
     inline  int           GetScreenBpp()    { return screenbpp;}
     inline  DWORD         GetCooperativeLevel() { return dwCoopMode; };
     inline  HWND          GetClientWindow() { return hwndClient; };
+
+    // Interface pointer for a given DirectDraw version (1, 2, 4 or 7)
+            LPVOID        GetInterface(int version);
+
+    // DIVE blit presentation mode (ODIN.INI [DirectDraw] DiveBlit=1), see divepresent.cpp
+    inline  BOOL          IsDiveBlit()      { return fDiveBlit; }
+    // DiveBlit: SetDisplayMode set a mode other than the desktop. Like on
+    // Windows the mode stays until RestoreDisplayMode, also when the game goes
+    // back to DDSCL_NORMAL (FS95 does), so the picture stays stretched.
+    inline  BOOL          IsModeSet()       { return fModeSet; }
+    inline  BOOL          IsStretched()     { return fDiveBlit && ((dwCoopMode & DDSCL_FULLSCREEN) || fModeSet); }
+            BOOL          AllocVirtualScreen(int width, int height, int bpp);
+            void          FreeVirtualScreen();
+            // Largest mode reported by EnumDisplayModes. With DiveBlit the
+            // image is scaled by DIVE, so every mode in the table is offered.
+    inline  ULONG         EnumMaxXRes()     { return fDiveBlit ? 0x7FFFFFFF : dCaps.ulHorizontalResolution; }
+    inline  ULONG         EnumMaxBpp()      { return fDiveBlit ? 32 : dCaps.ulDepth; }
 
     FOURCC        GetScreenFourCC();
     BOOL          IsFourCCSupported(FOURCC fourcc);
@@ -106,6 +141,23 @@ class OS2IDirectDraw
     BOOL    bScale;
     int     oldwidth, oldheight, oldbpp, oldscanlines;
     BOOL    bInFullScreen;
+
+    // DIVE blit presentation mode
+    BOOL    fDiveBlit;
+    BOOL    fModeSet;         // SetDisplayMode changed the (virtual) mode
+    char   *pVirtScreenReal;  // allocated memory (free this one)
+    int     virtWidth, virtHeight, virtBpp;
+    DIVE_CAPS dCapsReal;      // caps of the real screen, before virtualisation
+    void   *pPresentCtx;      // oslibdive.cpp context (own DIVE instance)
+    char   *apOldVirtScreens[8]; // replaced while a primary surface still used them
+    int     nOldVirtScreens;
+
+  public:
+    // Show the primary surface (DiveBlit mode); called by the surface code
+    void    PresentPrimary(char *pBits, DWORD pitch, DWORD width, DWORD height,
+                           DWORD bpp, LPPALETTEENTRY pPal, HWND hwndClipper,
+                           BOOL fForce);
+  protected:
 
 
    // Linked list management
@@ -149,6 +201,11 @@ class OS2IDirectDraw
     friend    HRESULT WIN32API RestoreAllSurfaces(THIS) ;
     friend    HRESULT WIN32API TestCooperativeLevel(THIS) ;
     friend    HRESULT WIN32API GetDeviceIdentifier(THIS, LPDDDEVICEIDENTIFIER, DWORD );
+    // V7 Interface
+    friend    HRESULT WIN32API DrawCreateSurface7(THIS, LPDDSURFACEDESC2, LPDIRECTDRAWSURFACE7 *, IUnknown *);
+    friend    HRESULT WIN32API DrawGetDeviceIdentifier7(THIS, LPDDDEVICEIDENTIFIER2, DWORD);
+    friend    HRESULT WIN32API DrawStartModeTest(THIS, LPSIZE, DWORD, DWORD);
+    friend    HRESULT WIN32API DrawEvaluateMode(THIS, DWORD, DWORD *);
     /*** IDirect3D methods ***/
     friend    HRESULT WIN32API D3DQueryInterface(THIS, REFIID riid, LPVOID  * ppvObj);
     friend    ULONG   WIN32API D3DAddRef(THIS);
@@ -170,6 +227,35 @@ class OS2IDirectDraw
 #define OFFSET_D3DVTABLE        (LONG)(&((OS2IDirectDraw *)NULL)->lpVtbl3D)
 #endif
 #define DDraw3D_GetThisPtr(a)   (OS2IDirectDraw *)((ULONG)a-OFFSET_D3DVTABLE)
+
+//******************************************************************************
+// Map any DirectDraw interface pointer (V1/V2/V4/V7 slot or the object itself)
+// back to the OS2IDirectDraw object. Every slot points to one of the object's
+// own method tables, so the check is self-relative and unambiguous: the slots
+// are a few bytes apart, the tables are each more than 90 bytes long.
+//******************************************************************************
+#define DDRAW_OFS(m)  ((ULONG)&(((OS2IDirectDraw *)0x1000)->m) - 0x1000)
+
+inline OS2IDirectDraw * DDrawFromIface(LPVOID This)
+{
+  const ULONG slots[] = { DDRAW_OFS(lpVtbl),    DDRAW_OFS(lpVtbl2),
+                                 DDRAW_OFS(lpIfaceV1), DDRAW_OFS(lpIfaceV2),
+                                 DDRAW_OFS(lpIfaceV4), DDRAW_OFS(lpIfaceV7) };
+  const ULONG tables[] = { DDRAW_OFS(Vtbl), DDRAW_OFS(Vtbl2),
+                                  DDRAW_OFS(Vtbl4), DDRAW_OFS(Vtbl7) };
+  if(This == NULL) return NULL;
+
+  ULONG vt = *(ULONG *)This;
+  for(int i = 0; i < (int)(sizeof(slots)/sizeof(slots[0])); i++)
+  {
+    ULONG obj = (ULONG)This - slots[i];
+    for(int j = 0; j < (int)(sizeof(tables)/sizeof(tables[0])); j++)
+      if(vt == obj + tables[j])
+        return (OS2IDirectDraw *)obj;
+  }
+  // Unknown pointer: behave like the old code did
+  return (OS2IDirectDraw *)This;
+}
 
 //******************************************************************************
 HRESULT WIN32API DrawQueryInterface(THIS, REFIID riid, LPVOID  * ppvObj);
@@ -212,6 +298,11 @@ HRESULT WIN32API DrawEnumSurfaces4(THIS, DWORD, LPDDSURFACEDESC2, LPVOID,LPDDENU
 HRESULT WIN32API DrawGetDisplayMode4(THIS, LPDDSURFACEDESC2);
 HRESULT WIN32API DrawGetGDISurface4(THIS, LPDIRECTDRAWSURFACE4  *);
 HRESULT WIN32API DrawGetAvailableVidMem4(THIS, LPDDSCAPS2, LPDWORD, LPDWORD);
+// V7
+HRESULT WIN32API DrawCreateSurface7(THIS, LPDDSURFACEDESC2, LPDIRECTDRAWSURFACE7 *, IUnknown *);
+HRESULT WIN32API DrawGetDeviceIdentifier7(THIS, LPDDDEVICEIDENTIFIER2, DWORD);
+HRESULT WIN32API DrawStartModeTest(THIS, LPSIZE, DWORD, DWORD);
+HRESULT WIN32API DrawEvaluateMode(THIS, DWORD, DWORD *);
 
 /*** IDirect3D methods ***/
 HRESULT WIN32API D3DQueryInterface(THIS, REFIID riid, LPVOID  * ppvObj);

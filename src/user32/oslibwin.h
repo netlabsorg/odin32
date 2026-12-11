@@ -346,6 +346,7 @@ BOOL   OSLibWinLockWindowUpdate(HWND hwnd);
 BOOL   OSLibWinGetMaxPosition(HWND hwndOS2, RECT *rect);
 
 BOOL   OSLibWinShowPointer(BOOL fShow);
+void   OSLibWinRestorePointer(int cHidden);
 HWND   OSLibWinCreateInvisibleScroller(HWND parentHWND, int direction);
 
 ULONG  OSLibWinQuerySysColor(int index);

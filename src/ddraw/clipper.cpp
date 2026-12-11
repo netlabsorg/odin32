@@ -75,7 +75,7 @@ OS2IDirectDrawClipper::OS2IDirectDrawClipper(OS2IDirectDraw *lpDirectDraw) :
   Vtbl.fnSetHWnd            = ClipSetHWnd;
 
   lpDraw                    = lpDirectDraw;
-  lpDraw->Vtbl.fnAddRef(lpDraw);
+  lpDraw->ChildAddRef();
   hDive                     = lpDirectDraw->GetDiveInstance();
 }
 //******************************************************************************
@@ -86,7 +86,7 @@ OS2IDirectDrawClipper::~OS2IDirectDrawClipper()
   if(clipWindow) {
       WinSetVisibleRgnNotifyProc(clipWindow, NULL, 0);
   }
-  lpDraw->Vtbl.fnRelease(lpDraw);
+  if(lpDraw) lpDraw->ChildRelease();
 }
 //******************************************************************************
 //******************************************************************************
@@ -214,9 +214,9 @@ HRESULT WIN32API ClipInitialize(THIS This, LPDIRECTDRAW lpDD, DWORD dwFlags)
 
   if (lpDD != NULL)
   {
-      OS2IDirectDraw *os2DD = (OS2IDirectDraw *)lpDD;
+      OS2IDirectDraw *os2DD = DDrawFromIface(lpDD);
       me->lpDraw = os2DD;
-      me->lpDraw->Vtbl.fnAddRef(me->lpDraw);
+      me->lpDraw->ChildAddRef();
       me->hDive = me->lpDraw->GetDiveInstance();
   }
   else

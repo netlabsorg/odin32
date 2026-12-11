@@ -36,6 +36,8 @@
 #define DBG_LOCALLOG    DBG_waveout
 #include "dbglocal.h"
 
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 /******************************************************************************/
 /******************************************************************************/
 MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATEX pwfx,
@@ -44,6 +46,10 @@ MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATE
     MMRESULT rc;
 
     BOOL fNull = (fMMPMAvailable == FALSE);   // no MMPM/2: silent null device
+
+    if (pwfx)
+        wmlog("WINMM: waveOutOpen device %x flags %lx: %d bit %lu Hz %d ch", uDeviceID, fdwOpen,
+              pwfx->wBitsPerSample, pwfx->nSamplesPerSec, pwfx->nChannels);
 
     if (pwfx == NULL)
         return(WAVERR_BADFORMAT);
@@ -134,6 +140,8 @@ MMRESULT WINAPI waveOutBreakLoop(HWAVEOUT hwaveout)
 MMRESULT WINAPI waveOutClose(HWAVEOUT hwaveout)
 {
     WaveOut *dwave = (WaveOut *)hwaveout;
+
+    wmlog("WINMM: waveOutClose %p", hwaveout);
 
     if(WaveOut::find(dwave) == TRUE)
     {
@@ -256,6 +264,7 @@ MMRESULT WINAPI waveOutGetPosition(HWAVEOUT hwo, LPMMTIME pmmt, UINT cbmmt)
 /******************************************************************************/
 MMRESULT WINAPI waveOutGetDevCapsA(UINT uDeviceID, LPWAVEOUTCAPSA pwoc, UINT cbwoc)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutGetDevCapsA", c); }
     BOOL fNull = (fMMPMAvailable == FALSE);
 
     if(!fNull && WaveOut::getNumDevices() == 0) {
@@ -313,6 +322,7 @@ MMRESULT WINAPI waveOutGetDevCapsW(UINT uDeviceID, LPWAVEOUTCAPSW pwoc, UINT cbw
 /******************************************************************************/
 UINT WINAPI waveOutGetNumDevs()
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutGetNumDevs", c); }
   if(fMMPMAvailable == FALSE) return 1;    // silent null device
 
   return WaveOut::getNumDevices();
@@ -383,6 +393,7 @@ MMRESULT WINAPI waveOutSetPitch(HWAVEOUT hwo, DWORD dwPitch)
 /******************************************************************************/
 MMRESULT WINAPI waveOutGetVolume(HWAVEOUT hwo, LPDWORD pdwVolume)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutGetVolume", c); }
     WaveOut *dwave = (WaveOut *)hwo;
     if(WaveOut::find(dwave) == TRUE)
     {
@@ -397,6 +408,7 @@ MMRESULT WINAPI waveOutGetVolume(HWAVEOUT hwo, LPDWORD pdwVolume)
 /******************************************************************************/
 MMRESULT WINAPI waveOutSetVolume(HWAVEOUT hwo, DWORD dwVolume)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutSetVolume", c); }
     WaveOut *dwave = (WaveOut *)hwo;
     if(WaveOut::find(dwave) == TRUE)
     {

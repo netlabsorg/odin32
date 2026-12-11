@@ -38,6 +38,30 @@
 
 DEFAULT_DEBUG_CHANNEL(commdlg);
 
+#ifdef __WIN32OS2__
+/* Word 95 common-dialog trace V25: diagnostic only. */
+static void w95c_trace(const char *tag, const OPENFILENAMEA *ofn, long ret)
+{
+    FILE *fp;
+    fp = fopen("Z:\\WORD95_COMDLG_V26.LOG", "a");
+    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_COMDLG_V26.LOG", "a");
+    if (!fp) return;
+    fprintf(fp, "V26 %s ofn=%p result=%ld extended=%lu\n", tag, (const void *)ofn, ret,
+            (unsigned long)CommDlgExtendedError());
+    if (ofn) {
+        fprintf(fp, "  size=%lu owner=%08lx flags=%08lx hook=%08lx hInst=%08lx file=%p maxFile=%lu title=%p maxTitle=%lu custom=%p\n",
+                (unsigned long)ofn->lStructSize, (unsigned long)ofn->hwndOwner,
+                (unsigned long)ofn->Flags, (unsigned long)(void *)ofn->lpfnHook,
+                (unsigned long)ofn->hInstance, (void *)ofn->lpstrFile,
+                (unsigned long)ofn->nMaxFile, (void *)ofn->lpstrFileTitle,
+                (unsigned long)ofn->nMaxFileTitle, (void *)ofn->lpstrCustomFilter);
+    }
+    fflush(fp);
+    fclose(fp);
+}
+#endif
+
+
 #include "cdlg.h"
 
 #define BUFFILE 512
@@ -1686,8 +1710,12 @@ BOOL16 WINAPI GetSaveFileName16(
 BOOL WINAPI GetOpenFileNameA(
 	LPOPENFILENAMEA ofn) /* [in/out] address of init structure */
 {
+    BOOL w95_result;
     BOOL  newlook = TRUE; /* FIXME: TWEAK_WineLook */
     COMDLG32_SetCommDlgExtendedError(0);
+#ifdef __WIN32OS2__
+    w95c_trace("OPEN-entry", ofn, -1);
+#endif
 
 #ifdef __WIN32OS2__
     dprintf(("GetOpenFileNameA %x", ofn));
@@ -1701,11 +1729,19 @@ BOOL WINAPI GetOpenFileNameA(
 
     if (newlook)
     {
-        return GetFileDialog95A(ofn, OPEN_DIALOG);
+        w95_result = GetFileDialog95A(ofn, OPEN_DIALOG);
+#ifdef __WIN32OS2__
+        w95c_trace("OPEN-95-return", ofn, w95_result);
+#endif
+        return w95_result;
     }
     else
     {
-        return GetFileName31A(ofn, OPEN_DIALOG);
+        w95_result = GetFileName31A(ofn, OPEN_DIALOG);
+#ifdef __WIN32OS2__
+        w95c_trace("OPEN-31-return", ofn, w95_result);
+#endif
+        return w95_result;
     }
 }
 
@@ -1758,8 +1794,12 @@ BOOL WINAPI GetOpenFileNameW(
 BOOL WINAPI GetSaveFileNameA(
 	LPOPENFILENAMEA ofn) /* [in/out] address of init structure */
 {
+    BOOL w95_result;
     BOOL  newlook = TRUE; /* FIXME: TWEAK_WineLook */
     COMDLG32_SetCommDlgExtendedError(0);
+#ifdef __WIN32OS2__
+    w95c_trace("SAVE-entry", ofn, -1);
+#endif
 
 #ifdef __WIN32OS2__
     dprintf(("GetSaveFileNameA %x", ofn));
@@ -1773,11 +1813,19 @@ BOOL WINAPI GetSaveFileNameA(
 
     if (newlook)
     {
-        return GetFileDialog95A(ofn, SAVE_DIALOG);
+        w95_result = GetFileDialog95A(ofn, SAVE_DIALOG);
+#ifdef __WIN32OS2__
+        w95c_trace("SAVE-95-return", ofn, w95_result);
+#endif
+        return w95_result;
     }
     else
     {
-        return GetFileName31A(ofn, SAVE_DIALOG);
+        w95_result = GetFileName31A(ofn, SAVE_DIALOG);
+#ifdef __WIN32OS2__
+        w95c_trace("SAVE-31-return", ofn, w95_result);
+#endif
+        return w95_result;
     }
 }
 

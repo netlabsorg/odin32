@@ -36,6 +36,7 @@
 
 #define DBG_LOCALLOG    DBG_registry
 #include "dbglocal.h"
+#include "odintrace.h"
 
 
 ODINDEBUGCHANNEL(ADVAPI32-REGISTRY)
@@ -66,6 +67,107 @@ static HKEY hKeyUsers        = HKEY_USERS_O32;
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
+//
+// HKEY_CURRENT_CONFIG and HKEY_DYN_DATA (Windows 95 Plug&Play data) are
+// unknown to the OS/2 registry. Map them to keys below HKEY_LOCAL_MACHINE,
+// like Windows 95 does for HKEY_CURRENT_CONFIG (HKLM\Config\0001).
+// HKEY_DYN_DATA gets "Config Manager\Enum" with one display adapter,
+// game setups enumerate it for 3D cards (Need for Speed 3 3DSETUP:
+// "Could not open HKEY_DYN_DATA\Config Manager\Enum").
+//
+static HKEY hKeyCurrentConfig = 0;
+static HKEY hKeyDynData       = 0;
+
+//
+// Windows 95 lists every device below HKEY_DYN_DATA\Config Manager\Enum\<id>
+// with the value HardWareKey, which names the device key below HKLM\Enum.
+// Setups enumerate this list for the display adapter and do not expect it to
+// be empty (Need for Speed 3 3DSETUP: "Could not get 'HardWareKey' value").
+// Odin registers one standard VGA compatible display adapter (*PNP0900),
+// linked to its driver key below Services\Class\Display, as Windows 95 does.
+// Existing keys are left alone.
+//
+static void RegSetStr(HKEY hKey, const char *pszName, const char *pszValue)
+{
+  O32_RegSetValueEx(hKey, (LPSTR)pszName, 0, REG_SZ, (const BYTE *)pszValue, strlen(pszValue) + 1);
+}
+static void RegSetDword(HKEY hKey, const char *pszName, DWORD dwValue)
+{
+  O32_RegSetValueEx(hKey, (LPSTR)pszName, 0, REG_DWORD, (const BYTE *)&dwValue, sizeof(dwValue));
+}
+
+#define ODIN_DISPLAY_HWKEY  "ROOT\\*PNP0900\\0000"
+#define ODIN_DISPLAY_DRIVER "Display\\0000"
+#define ODIN_DISPLAY_DESC   "Odin DirectDraw Display Adapter"
+
+static void CreateDisplayDevice(HKEY hKeyDyn)
+{
+  HKEY hKey = 0, hSub = 0;
+
+  // HKEY_DYN_DATA\Config Manager\Enum\C29A1F40
+  if(O32_RegOpenKey(hKeyDyn, (LPSTR)"Config Manager\\Enum\\C29A1F40", &hKey) == ERROR_SUCCESS)
+  {
+    O32_RegCloseKey(hKey);
+    return;                            // already there
+  }
+  if(O32_RegCreateKey(hKeyDyn, (LPSTR)"Config Manager\\Enum\\C29A1F40", &hKey) == ERROR_SUCCESS)
+  {
+    RegSetStr(hKey, "HardWareKey", ODIN_DISPLAY_HWKEY);
+    RegSetDword(hKey, "Problem", 0);
+    RegSetDword(hKey, "Status", 0x0180200A);   // DN_STARTED | DN_DRIVER_LOADED ...
+    O32_RegCloseKey(hKey);
+  }
+
+  // HKLM\Enum\ROOT\*PNP0900\0000
+  if(O32_RegCreateKey(hKeyLocalMachine, (LPSTR)"Enum\\" ODIN_DISPLAY_HWKEY, &hKey) == ERROR_SUCCESS)
+  {
+    RegSetStr(hKey, "Class",      "Display");
+    RegSetStr(hKey, "ClassGUID",  "{4D36E968-E325-11CE-BFC1-08002BE10318}");
+    RegSetStr(hKey, "DeviceDesc", ODIN_DISPLAY_DESC);
+    RegSetStr(hKey, "Driver",     ODIN_DISPLAY_DRIVER);
+    RegSetStr(hKey, "Mfg",        "Odin");
+    RegSetStr(hKey, "HardwareID", "*PNP0900");
+    O32_RegCloseKey(hKey);
+  }
+
+  // HKLM\System\CurrentControlSet\Services\Class\Display\0000
+  if(O32_RegCreateKey(hKeyLocalMachine, (LPSTR)"System\\CurrentControlSet\\Services\\Class\\" ODIN_DISPLAY_DRIVER, &hKey) == ERROR_SUCCESS)
+  {
+    RegSetStr(hKey, "DriverDesc",   ODIN_DISPLAY_DESC);
+    RegSetStr(hKey, "ProviderName", "Odin");
+    RegSetStr(hKey, "Ver",          "4.0");
+    RegSetStr(hKey, "DevLoader",    "*vdd");
+    if(O32_RegCreateKey(hKey, (LPSTR)"DEFAULT", &hSub) == ERROR_SUCCESS)
+    {
+      RegSetStr(hSub, "drv",       "display.drv");
+      RegSetStr(hSub, "minivdd",   "");
+      RegSetStr(hSub, "RefreshRate", "0");
+      O32_RegCloseKey(hSub);
+    }
+    O32_RegCloseKey(hKey);
+  }
+}
+
+static HKEY OpenMappedRoot(HKEY *phKey, const char *pszPath, const char *pszSubKey)
+{
+  HKEY hKey = 0;
+
+  if(*phKey)
+    return *phKey;
+  if(O32_RegCreateKey(hKeyLocalMachine, (LPSTR)pszPath, &hKey) != ERROR_SUCCESS)
+    return (HKEY)0;
+  if(pszSubKey)
+  {
+    HKEY hSub = 0;
+    if(O32_RegCreateKey(hKey, (LPSTR)pszSubKey, &hSub) == ERROR_SUCCESS)
+      O32_RegCloseKey(hSub);
+    if(phKey == &hKeyDynData)
+      CreateDisplayDevice(hKey);
+  }
+  *phKey = hKey;
+  return hKey;
+}
+
 static HKEY ConvertKey(HKEY winkey)
 {
   switch((DWORD)winkey)
@@ -74,6 +176,8 @@ static HKEY ConvertKey(HKEY winkey)
     case HKEY_CURRENT_USER:   return hKeyCurrentUser;
     case HKEY_LOCAL_MACHINE:  return hKeyLocalMachine;
     case HKEY_USERS:          return hKeyUsers;
+    case HKEY_CURRENT_CONFIG: return OpenMappedRoot(&hKeyCurrentConfig, "Config\\0001", NULL);
+    case HKEY_DYN_DATA:       return OpenMappedRoot(&hKeyDynData, "Odin\\DynData", "Config Manager\\Enum");
   }
   return(winkey);
 }
@@ -119,6 +223,8 @@ LONG WIN32API RegCloseKey(HKEY hKey)
     case HKEY_CURRENT_USER:
     case HKEY_LOCAL_MACHINE:
     case HKEY_USERS:
+    case HKEY_CURRENT_CONFIG:
+    case HKEY_DYN_DATA:
         return 0;
     }
     return O32_RegCloseKey(ConvertKey(hKey));
@@ -657,7 +763,7 @@ LONG WIN32API RegOpenKeyW(HKEY hKey, LPCWSTR arg2, PHKEY arg3)
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-LONG WIN32API RegOpenKeyExA(HKEY hKey, LPCSTR arg2, DWORD arg3,
+static LONG WIN32API RegOpenKeyExA_Impl(HKEY hKey, LPCSTR arg2, DWORD arg3,
                             REGSAM arg4, PHKEY arg5)
 {
   LONG rc;
@@ -876,8 +982,8 @@ LONG WIN32API RegQueryValueW(HKEY    hkey,
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-LONG WIN32API RegQueryValueExA(HKEY   hkey,
-                               LPCSTR   lpszValueName,
+static LONG WIN32API RegQueryValueExA_Impl(HKEY   hkey,
+                               LPCSTR lpszValueName,
                                LPDWORD lpdwReserved,
                                LPDWORD lpdwType,
                                LPBYTE  lpbData,
@@ -886,49 +992,67 @@ LONG WIN32API RegQueryValueExA(HKEY   hkey,
   LONG ret;
   DWORD dwType = 0;
 
-  dprintf(("ADVAPI32:Registry key=%s", lpszValueName));
+  dprintf(("ADVAPI32:Registry key=%s", lpszValueName ? lpszValueName : "(Default)"));
 
-  if(lpdwType == NULL) {
+  if(lpdwType == NULL)
       lpdwType = &dwType;
-  }
-  ret = O32_RegQueryValueEx(ConvertKey(hkey),
-                             lpszValueName,
-                             lpdwReserved,
-                             lpdwType,
-                             lpbData,
-                             lpcbData);
 
-  if(ret == 0) {
-      if(lpdwType)  dprintf(("key type:   %x", *lpdwType));
-      if(lpcbData)  dprintf(("key length: %d", *lpcbData));
+  ret = O32_RegQueryValueEx(ConvertKey(hkey),
+                            lpszValueName, lpdwReserved, lpdwType,
+                            lpbData, lpcbData);
+
+  if(ret == ERROR_SUCCESS) {
+      dprintf(("key type: %x", *lpdwType));
+      if(lpcbData) dprintf(("key length: %lu", (unsigned long)*lpcbData));
   }
-  if(ret == 0 || ret == ERROR_MORE_DATA) {
-      //TODO:!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-      // Probably the same bug for some other key types (binary, multi_sz, REG_EXPAND_SZ)
-      if(*lpdwType == REG_SZ && (lpbData == NULL || ret == ERROR_MORE_DATA) && lpcbData) {
-          dprintf(("Get the real size of the string key data"));
-          //Get the real size of the string key data
-          //not a nice fix; hope this is enough (there is no clear connection
-          //between returned length and real string length (not linear for different
-          //string sizes))
-          *lpcbData = 4096;
-          lpbData   = (LPBYTE)malloc(*lpcbData);
-          if(lpcbData) {
-              //don't overwrite return value (in case it was ERROR_MODE_DATA)
-              O32_RegQueryValueEx(ConvertKey(hkey),
-                                  lpszValueName,
-                                  lpdwReserved,
-                                  lpdwType,
-                                  lpbData,
-                                  lpcbData);
-              if(lpcbData)  dprintf(("real key length: %d", *lpcbData));
-              free(lpbData);
+
+  /* WORD95 REGAPI FIX V16:
+   * O32_RegQueryValueEx may report an incorrect required byte count for a
+   * REG_SZ size probe. The old workaround replaced the CALLER'S *lpcbData
+   * with 4096, then used that very same pointer as a scratch-buffer size.
+   * In failure cases it could return the scratch capacity instead of the
+   * actual required string length, breaking Win32 registry size semantics.
+   * Keep the caller's data pointer intact. Query into private storage and
+   * publish only a successfully determined required size.
+   */
+  if(lpcbData != NULL && *lpdwType == REG_SZ &&
+     (ret == ERROR_SUCCESS || ret == ERROR_MORE_DATA) &&
+     (lpbData == NULL || ret == ERROR_MORE_DATA)) {
+      DWORD scratchLen = 4096;
+      LPBYTE scratch = (LPBYTE)malloc(scratchLen);
+      if(scratch != NULL) {
+          DWORD actualLen = scratchLen;
+          DWORD scratchType = 0;
+          LONG scratchRc = O32_RegQueryValueEx(ConvertKey(hkey),
+                                 lpszValueName, lpdwReserved, &scratchType,
+                                 scratch, &actualLen);
+          if(scratchRc == ERROR_MORE_DATA &&
+             actualLen > scratchLen && actualLen <= 65536) {
+              LPBYTE grown = (LPBYTE)realloc(scratch, actualLen);
+              if(grown != NULL) {
+                  scratch = grown;
+                  scratchLen = actualLen;
+                  scratchRc = O32_RegQueryValueEx(ConvertKey(hkey),
+                                 lpszValueName, lpdwReserved, &scratchType,
+                                 scratch, &scratchLen);
+                  actualLen = scratchLen;
+              }
           }
+          if(scratchRc == ERROR_SUCCESS && scratchType == REG_SZ) {
+              /* Length includes the NUL terminator for REG_SZ. */
+              /* O32 reports bytes including NUL for a normal REG_SZ. */
+              *lpcbData = actualLen;
+              dprintf(("WORD95-REGAPI-V16 REG_SZ required=%lu rc=%ld",
+                       (unsigned long)actualLen, (long)ret));
+          } else {
+              dprintf(("WORD95-REGAPI-V16 size-probe fallback failed rc=%ld",
+                       (long)scratchRc));
+          }
+          free(scratch);
       }
   }
   return ret;
 }
-
 
 /*****************************************************************************
  * Name      :
@@ -1716,3 +1840,27 @@ LONG WIN32API RegNotifyChangeKeyValue(HKEY   hKey,
 
 } // extern "C"
 
+//******************************************************************************
+// ODIN_TRACE: registry keys and values a program asks for
+//******************************************************************************
+LONG WIN32API RegOpenKeyExA(HKEY hKey, LPCSTR arg2, DWORD arg3,
+                            REGSAM arg4, PHKEY arg5)
+{
+    LONG rc = RegOpenKeyExA_Impl(hKey, arg2, arg3, arg4, arg5);
+    OdinTrace("RegOpenKeyEx", arg2 ? arg2 : "(null)", (DWORD)hKey, rc);
+    return rc;
+}
+
+//******************************************************************************
+//******************************************************************************
+LONG WIN32API RegQueryValueExA(HKEY   hkey,
+                               LPCSTR   lpszValueName,
+                               LPDWORD lpdwReserved,
+                               LPDWORD lpdwType,
+                               LPBYTE  lpbData,
+                               LPDWORD lpcbData)
+{
+    LONG rc = RegQueryValueExA_Impl(hkey, lpszValueName, lpdwReserved, lpdwType, lpbData, lpcbData);
+    OdinTrace("RegQueryValueEx", lpszValueName ? lpszValueName : "(default)", (DWORD)hkey, rc);
+    return rc;
+}

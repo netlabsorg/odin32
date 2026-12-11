@@ -70,6 +70,38 @@
 #include "dbglocal.h"
 
 
+/* V71: the dialog owner/snapshot lives in window.cpp. */
+extern int word95_v71_preserve_max(HWND hwnd);
+
+/* Word 95 / PM regression isolation V65.
+ * Keep the normal PM frame behavior for all other applications. */
+static int word95_v65_opus(Win32BaseWindow *wnd)
+{
+    char exe[260], klass[96];
+    const char *name;
+    if (!wnd || !GetModuleFileNameA(NULL, exe, sizeof(exe))) return 0;
+    name = strrchr(exe, '\\');
+    if (!name) name = strrchr(exe, '/');
+    if (lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE")) return 0;
+    klass[0] = 0;
+    if (!(wnd->getWindowClass() && wnd->getWindowClass()->getClassName(klass, sizeof(klass)))) return 0;
+    return lstrcmpiA(klass, "OpusApp") == 0;
+}
+static void word95_v65_pmtrace(const char *event, Win32BaseWindow *wnd,
+                               ULONG pmFlags, int bypass)
+{
+    FILE *f;
+    if (!word95_v65_opus(wnd)) return;
+    f = fopen("Z:\\WORD95_TEST.LOG", "a");
+    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    if (!f) return;
+    fprintf(f, "V66 PM %s hwnd=%08lX flags=%08lX style=%08lX old=%08lX bypass=%d\n",
+            event, (unsigned long)wnd->getWindowHandle(),
+            (unsigned long)pmFlags, (unsigned long)wnd->getStyle(),
+            (unsigned long)wnd->getOldStyle(), bypass);
+    fclose(f);
+}
+
 // Notification that focus change has completed (UNDOCUMENTED)
 #define WM_FOCUSCHANGED            0x000e
 
@@ -1390,6 +1422,7 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
  MRESULT          rc = 0;
  MSG              winMsg, *pWinMsg;
  EXCEPTIONREGISTRATIONRECORD exceptRegRec = {0,0};
+ int w95_v66_focuschain = 0;
 
 #ifdef DEBUG
     dbg_ThreadPushCall("Win32FrameWindowProc");
@@ -1449,6 +1482,29 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
         teb->o.odin.msgstate++;
     }
     // END NOTE-------------->>>>>> If this is changed, also change Win32WindowProc!! <<<<<<<<<<<-------------------- END
+
+    /* V65: read-only PM frame-entry trace for the Word 95 Customize window.
+     * Observe native close/system/menu/move callbacks without changing them. */
+    if (win32wnd) {
+        char v65klass[128];
+        v65klass[0] = 0;
+        if (win32wnd->getWindowClass())
+            win32wnd->getWindowClass()->getClassName(v65klass, sizeof(v65klass));
+        if (!strncmp(v65klass, "bosa_sdm_", 9)) {
+            if (msg == WM_QUERYFOCUSCHAIN) w95_v66_focuschain = 1;
+            FILE *v65f = fopen("Z:\\WORD95_TEST.LOG", "a");
+            if (!v65f) v65f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            if (v65f) {
+                fprintf(v65f, "V66 PMFRAME ENTER pmhwnd=%08lX winhwnd=%08lX pmmsg=%04lX mp1=%08lX mp2=%08lX winmsg=%04lX winwp=%08lX winlp=%08lX\n",
+                    (unsigned long)hwnd, (unsigned long)win32wnd->getWindowHandle(),
+                    (unsigned long)msg, (unsigned long)mp1, (unsigned long)mp2,
+                    (unsigned long)(pWinMsg ? pWinMsg->message : 0),
+                    (unsigned long)(pWinMsg ? pWinMsg->wParam : 0),
+                    (unsigned long)(pWinMsg ? pWinMsg->lParam : 0));
+                fclose(v65f);
+            }
+        }
+    }
 
     switch( msg )
     {
@@ -1586,6 +1642,24 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
         dprintf(("PMFRAME:WM_ADJUSTWINDOWPOS %x %x %x (%s) (%d,%d) (%d,%d)", win32wnd->getWindowHandle(), pswp->hwnd, pswp->fl, DbgGetStringSWPFlags(pswp->fl), pswp->x, pswp->y, pswp->cx, pswp->cy));
 
         ulFlags = pswp->fl;
+        /* V71: Word's Office file dialogs can send a native PM MOVE|SIZE
+         * while the owner is disabled; its WS_MAXIMIZE has already been
+         * cleared before this callback. Block that unintended normal-size
+         * transition at the PM boundary, instead of maximizing after close.
+         * Real minimize/maximize/restore commands remain untouched. */
+        if (word95_v65_opus(win32wnd) &&
+            word95_v71_preserve_max(win32wnd->getWindowHandle()) &&
+            (pswp->fl & (SWP_MOVE | SWP_SIZE)) &&
+            !(pswp->fl & (SWP_MAXIMIZE | SWP_MINIMIZE | SWP_RESTORE))) {
+            if (!(win32wnd->getStyle() & WS_MAXIMIZE_W))
+                win32wnd->setStyle(win32wnd->getStyle() | WS_MAXIMIZE_W);
+            word95_v65_pmtrace("V71_BLOCK_MODAL_RESTORE_GEOMETRY", win32wnd, pswp->fl, 1);
+            pswp->fl &= ~(SWP_MOVE | SWP_SIZE);
+            rc = (MRESULT)0;
+            break;
+        }
+        if(pswp->fl & (SWP_MAXIMIZE | SWP_RESTORE | SWP_MINIMIZE | SWP_SIZE))
+            word95_v65_pmtrace("ADJUSTPOS", win32wnd, pswp->fl, 0);
 
         if(win32wnd->IsParentChanging()) {
             rc = 0;
@@ -1810,6 +1884,8 @@ adjustend:
       RECTL     rect;
 
         dprintf(("PMFRAME:WM_WINDOWPOSCHANGED (%x) %x %x (%s) (%d,%d) (%d,%d) z %x", mp2, win32wnd->getWindowHandle(), pswp->fl, DbgGetStringSWPFlags(pswp->fl), pswp->x, pswp->y, pswp->cx, pswp->cy, Win32BaseWindow::GetWindowFromOS2Handle(pswp->hwndInsertBehind)));
+        if(pswp->fl & (SWP_MAXIMIZE | SWP_RESTORE | SWP_MINIMIZE | SWP_SIZE))
+            word95_v65_pmtrace("POSCHANGED", win32wnd, pswp->fl, 0);
         if(win32wnd->IsParentChanging()) {
             goto PosChangedEnd;
         }
@@ -2315,6 +2391,7 @@ PosChangedEnd:
         if (!win32wnd->IsWindowCreated()) goto RunDefWndProc;
 
         dprintf(("PMFRAME:WM_MINMAXFRAME %x",hwnd));
+        word95_v65_pmtrace("MINMAXFRAME", win32wnd, swp->fl, 0);
         if ((swp->fl & SWP_MAXIMIZE) == SWP_MAXIMIZE)
         {
             // MDI frame windows are not common PM windows so we need to
@@ -2335,7 +2412,20 @@ PosChangedEnd:
             swp->y -= rect.bottom;
             swp->cy += rect.bottom-rect.top;
 
-            win32wnd->ShowWindow(SW_RESTORE_W);
+            /* This old Odin PM path calls SW_RESTORE during SWP_MAXIMIZE.
+             * If the Word owner is ALREADY maximized, that can undo its
+             * logical maximized state when a modal Office frame activates.
+             * Do not alter any other application's or nonmaximized path. */
+            if (word95_v65_opus(win32wnd) &&
+                (win32wnd->getStyle() & WS_MAXIMIZE_W)) {
+                word95_v65_pmtrace("KEEP_MAX_ON_PURE_MAXIMIZE", win32wnd,
+                                  swp->fl, 1);
+            }
+            else {
+                word95_v65_pmtrace("LEGACY_MAX_RESTORE", win32wnd,
+                                  swp->fl, 0);
+                win32wnd->ShowWindow(SW_RESTORE_W);
+            }
         }
         else
         if ((swp->fl & SWP_MINIMIZE) == SWP_MINIMIZE)
@@ -2345,6 +2435,7 @@ PosChangedEnd:
         else
         if ((swp->fl & SWP_RESTORE) == SWP_RESTORE)
         {
+            word95_v65_pmtrace("NATIVE_RESTORE", win32wnd, swp->fl, 0);
             win32wnd->setStyle(win32wnd->getStyle() & ~(WS_MINIMIZE_W | WS_MAXIMIZE_W));
         }
         goto RunDefWndProc;
@@ -2437,6 +2528,20 @@ RunDefFrameWndProc:
 #ifdef DEBUG
     dbg_ThreadPopCall();
 #endif
+    /* V66: preserve original native PM focus-chain behavior while capturing
+     * the candidate returned by the frame's original procedure. */
+    if (w95_v66_focuschain) {
+        MRESULT w95_result = pfnFrameWndProc(hwnd, msg, mp1, mp2);
+        FILE *w95f = fopen("Z:\\WORD95_TEST.LOG", "a");
+        if (!w95f) w95f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        if (w95f) {
+            fprintf(w95f, "V66 FOCUSCHAIN RETURN frame=%08lX command=%04lX queryParent=%08lX resultPM=%08lX\n",
+                    (unsigned long)hwnd, (unsigned long)SHORT1FROMMP(mp1),
+                    (unsigned long)mp2, (unsigned long)w95_result);
+            fclose(w95f);
+        }
+        return w95_result;
+    }
     return pfnFrameWndProc(hwnd, msg, mp1, mp2);
 
 RunDefWndProc:

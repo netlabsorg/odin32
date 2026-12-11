@@ -1,0 +1,23 @@
+## Odin32 Word 95 registry diagnostic tool
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+PROGRAMS += word95reg
+word95reg_TEMPLATE = OdinApp
+word95reg_SOURCES = word95reg.c
+word95reg_LIBS = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
+    $(PATH_STAGE_LIB)/minivcrt.lib
+
+# Word 95 uses WinExec("regedit /s ...") during first-run registry repair.
+# Provide a native Odin executable with that exact basename on staged PATH.
+PROGRAMS += regedit
+regedit_TEMPLATE = OdinApp
+regedit_SOURCES = regedit95.c
+regedit_LIBS = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
+    $(PATH_STAGE_LIB)/minivcrt.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

@@ -603,6 +603,32 @@ BOOL InternalGetTextExtentExPointAW(HDC hdc,
 
     size->cx = size->cy = nFit = i = 0;
 
+    if( lpnFit && !alpDx && count > 0 )
+    {
+        // Only the number of fitting characters is wanted (DrawText with
+        // word wrap asks this for every line): binary search instead of
+        // measuring every prefix one by one, which made dialog texts appear
+        // line by line. Extents grow with the length.
+        int lo = 0, hi = count;
+        if( !pfnGetTextExtentPoint32( hdc, str, count, size )) goto done;
+        if( size->cx <= maxExt )
+            nFit = count;
+        else
+        {
+            while( lo < hi )            // largest n with extent(n) <= maxExt
+            {
+                int mid = ( lo + hi + 1 ) / 2;
+                if( !pfnGetTextExtentPoint32( hdc, str, mid, &tSize )) goto done;
+                if( tSize.cx <= maxExt ) lo = mid;
+                else                     hi = mid - 1;
+            }
+            nFit = lo;
+        }
+        *lpnFit = nFit;
+        ret = TRUE;
+        goto done;
+    }
+
     if( lpnFit || alpDx )
     {
         for( i = 1; i <= count; i++ )

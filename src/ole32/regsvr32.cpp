@@ -17,11 +17,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <heapstring.h>
 
 // ======================================================================
 // Local Data
 // ======================================================================
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 static	int	fRegister = 1;
 static	int	fSilent = 0;
 static  char	szFile[1024];
@@ -214,6 +216,8 @@ static	HRESULT	register_object(void)
 	return report_err(S_FALSE, "Unable to locate registration entry point in '%s'", szFile);
 
     hr = pfnRegister();
+    if (getenv("ODIN_COMPAT_WINDIR"))
+        OdinTraceExt("O95-Regsvr32-Result", (DWORD)hdlObject, (DWORD)hr);
     if (hr != S_OK)
 	return report_err(hr, "Registration for '%s' returned error 0x%08lx", szFile, hr);
 

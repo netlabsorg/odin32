@@ -25,6 +25,7 @@ typedef ULONG (* APIENTRY PFNDIVEFREEIMAGEBUFFER)(HDIVE a, ULONG b );
 typedef ULONG (* APIENTRY PFNDIVEOPEN)(HDIVE *a, BOOL   b, PVOID  c );
 typedef ULONG (* APIENTRY PFNDIVEQUERYCAPS)(PDIVE_CAPS a, ULONG      b );
 typedef ULONG (* APIENTRY PFNDIVESETUPBLITTER)(HDIVE a, PSETUP_BLITTER b );
+typedef ULONG (* APIENTRY PFNDIVESETSOURCEPALETTE)(HDIVE a, ULONG b, ULONG c, PBYTE d );
 
 
 static PFNDIVEALLOCIMAGEBUFFER pfnDiveAllocImageBuffer = NULL;
@@ -36,6 +37,7 @@ static PFNDIVEFREEIMAGEBUFFER pfnDiveFreeImageBuffer = NULL;
 static PFNDIVEOPEN pfnDiveOpen = NULL;
 static PFNDIVEQUERYCAPS pfnDiveQueryCaps = NULL;
 static PFNDIVESETUPBLITTER pfnDiveSetupBlitter = NULL;
+static PFNDIVESETSOURCEPALETTE pfnDiveSetSourcePalette = NULL;
 
 static HMODULE hLibDive = 0;
 //******************************************************************************
@@ -89,6 +91,12 @@ BOOL DiveLoad()
                        (PFN*)&pfnDiveSetupBlitter) != NO_ERROR)
         return FALSE;
 
+    // DiveSetSourcePalette: needed for 8 bit surfaces in DiveBlit mode.
+    // Looked up by name and optional, so DiveLoad never fails because of it.
+    if(DosQueryProcAddr(hLibDive, 0, (PSZ)"DiveSetSourcePalette",
+                       (PFN*)&pfnDiveSetSourcePalette) != NO_ERROR)
+        pfnDiveSetSourcePalette = NULL;
+
     //success!
     return TRUE;
 }
@@ -107,6 +115,7 @@ void DiveUnload()
     pfnDiveOpen = NULL;
     pfnDiveQueryCaps = NULL;
     pfnDiveSetupBlitter = NULL;
+    pfnDiveSetSourcePalette = NULL;
     return;
 }
 //******************************************************************************
@@ -305,19 +314,6 @@ ULONG APIENTRY _DiveSetDestinationPalette ( HDIVE a, ULONG b,
 }
 //******************************************************************************
 //******************************************************************************
-ULONG APIENTRY _DiveSetSourcePalette ( HDIVE a, ULONG b,
-                                       ULONG c, PBYTE d )
-{
-    ULONG yyrc;
-    USHORT sel = RestoreOS2FS();
-
-    yyrc = (pfnDiveSetSourcePalette) ? pfnDiveSetSourcePalette(a, b, c, d) : DIVE_ERR_INVALID_INSTANCE;
-    SetFS(sel);
-
-    return yyrc;
-}
-//******************************************************************************
-//******************************************************************************
 ULONG APIENTRY _DiveSetTransparentBlitMode ( HDIVE a, ULONG b,
                                              ULONG c, ULONG d )
 {
@@ -332,3 +328,16 @@ ULONG APIENTRY _DiveSetTransparentBlitMode ( HDIVE a, ULONG b,
 //******************************************************************************
 //******************************************************************************
 #endif
+//******************************************************************************
+//******************************************************************************
+ULONG APIENTRY _DiveSetSourcePalette ( HDIVE a, ULONG b,
+                                       ULONG c, PBYTE d )
+{
+    ULONG yyrc;
+    USHORT sel = RestoreOS2FS();
+
+    yyrc = (pfnDiveSetSourcePalette) ? pfnDiveSetSourcePalette(a, b, c, d) : DIVE_ERR_INVALID_INSTANCE;
+    SetFS(sel);
+
+    return yyrc;
+}

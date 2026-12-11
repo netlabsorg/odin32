@@ -330,11 +330,19 @@ BOOL APIENTRY OSLibDispatchExceptionWin32(PEXCEPTIONREPORTRECORD pReportRec,
         rc = RtlDispatchException(&winReportRec, &winContextRec);
         break;
 
+    // trap flag set by the program itself (pushf/or 100h/popf): games and
+    // their protection/packer code expect EXCEPTION_SINGLE_STEP in their
+    // SEH handler (NFS3 Hot Pursuit). As on Windows the handler sees the
+    // trap flag already cleared, so continuing does not trap again.
+    case XCPT_SINGLE_STEP:
+        winContextRec.EFlags &= ~0x100;
+        rc = RtlDispatchException(&winReportRec, &winContextRec);
+        break;
+
 #ifdef DEBUG
     case XCPT_BREAKPOINT:
 #endif
     case XCPT_INTEGER_OVERFLOW:
-    case XCPT_SINGLE_STEP:
     case XCPT_ARRAY_BOUNDS_EXCEEDED:
     case XCPT_DATATYPE_MISALIGNMENT:
     case XCPT_INVALID_LOCK_SEQUENCE:

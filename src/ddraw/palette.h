@@ -48,6 +48,9 @@ class OS2IDirectDrawPalette
   void          SetIsPrimary(BOOL newValue);
   int           Referenced;
   inline  HRESULT       GetLastError() { return lastError; };
+  inline  LPPALETTEENTRY GetEntries()   { return os2pal; }
+  inline  DWORD          GetSize()      { return dwSize; }
+  inline  BOOL           IsAttachedToPrimary() { return fAttachedToPrimary; }
   WORD           aPal16[256];
   DWORD          aPal24[256];
  private:

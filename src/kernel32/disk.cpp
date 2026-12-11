@@ -29,6 +29,7 @@
 
 #define DBG_LOCALLOG  DBG_disk
 #include "dbglocal.h"
+#include "odintrace.h"
 
 
 ODINDEBUGCHANNEL(KERNEL32-DISK)
@@ -57,6 +58,32 @@ BOOL WIN32API SetVolumeLabelW(LPCWSTR lpRootPathName, LPCWSTR lpVolumeName)
     return(rc);
 }
 
+//******************************************************************************
+//******************************************************************************
+//******************************************************************************
+// Program written for Windows 95 / NT 4 or older (subsystem version < 5)?
+// Those get the Windows 95 view of big drives in GetDiskFreeSpace.
+//******************************************************************************
+static BOOL DiskOldProgram()
+{
+    static int old = -1;
+    if (old < 0)
+    {
+        old = 0;
+        ULONG base = (ULONG)GetModuleHandleA(NULL);
+        if (base && !IsBadReadPtr((void *)base, sizeof(IMAGE_DOS_HEADER)))
+        {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+            {
+                IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+                if (!IsBadReadPtr(nt, sizeof(*nt)) && nt->Signature == IMAGE_NT_SIGNATURE)
+                    old = nt->OptionalHeader.MajorSubsystemVersion < 5;
+            }
+        }
+    }
+    return old;
+}
 //******************************************************************************
 //******************************************************************************
 BOOL WIN32API GetDiskFreeSpaceA(LPCSTR lpszRootPathName, PDWORD lpSectorsPerCluster,
@@ -100,6 +127,29 @@ BOOL WIN32API GetDiskFreeSpaceA(LPCSTR lpszRootPathName, PDWORD lpSectorsPerClus
                 if (lpClusters!=NULL)
                     *lpClusters = dwTotalNumberOfClusters<<0x5;
             }
+        }
+
+        /* Report what Windows 95 reports for big drives: clusters of at most
+           32 KB and at most 2 GB in total and free. Old programs compute the
+           cluster size in 16 bit (64 KB clusters of JFS became 0: the FS95
+           setup divided by zero) or the bytes in 32 bit (overflow, "not
+           enough disk space"). Programs that need the real size use
+           GetDiskFreeSpaceEx. */
+        if(lpSectorsPerCluster && lpBytesPerSector && *lpBytesPerSector && DiskOldProgram())
+        {
+            DWORD spc = *lpSectorsPerCluster, bps = *lpBytesPerSector;
+            DWORD freeCl = dwNumberOfFreeClusters, totCl = dwTotalNumberOfClusters;
+            unsigned long long freeBytes = (unsigned long long)freeCl * spc * bps;
+            unsigned long long totBytes  = (unsigned long long)totCl  * spc * bps;
+
+            if (spc == 0) spc = 1;
+            while ((unsigned long long)spc * bps > 32768 && spc > 1)
+                spc /= 2;
+            if (freeBytes > 0x7FFF8000ULL) freeBytes = 0x7FFF8000ULL;
+            if (totBytes  > 0x7FFF8000ULL) totBytes  = 0x7FFF8000ULL;
+            *lpSectorsPerCluster = spc;
+            if (lpFreeClusters) *lpFreeClusters = (DWORD)(freeBytes / ((unsigned long long)spc * bps));
+            if (lpClusters)     *lpClusters     = (DWORD)(totBytes  / ((unsigned long long)spc * bps));
         }
     }
     return rc;
@@ -175,8 +225,9 @@ BOOL WIN32API GetDiskFreeSpaceExA(LPCSTR lpDirectoryName,
     DWORD dwNumberOfFreeClusters;   // address of number of free clusters
     DWORD dwTotalNumberOfClusters;  // address of total number of clusters
 
-    rc = GetDiskFreeSpaceA(lpDirectoryName, &dwSectorsPerCluster, &dwBytesPerSector,
-                           &dwNumberOfFreeClusters, &dwTotalNumberOfClusters);
+    // the real values (GetDiskFreeSpaceA may report the Windows 95 view)
+    rc = OSLibGetDiskFreeSpace((LPSTR)lpDirectoryName, &dwSectorsPerCluster, &dwBytesPerSector,
+                               &dwNumberOfFreeClusters, &dwTotalNumberOfClusters);
     if(rc)
     {
         if(lpFreeBytesAvailableToCaller!=NULL) {
@@ -188,7 +239,7 @@ BOOL WIN32API GetDiskFreeSpaceExA(LPCSTR lpDirectoryName,
             dprintf(("lpTotalNumberOfBytes %x%x", lpTotalNumberOfBytes->HighPart, lpTotalNumberOfBytes->LowPart));
         }
         if(lpTotalNumberOfFreeBytes!=NULL) {
-            memcpy(lpTotalNumberOfFreeBytes, lpFreeBytesAvailableToCaller, sizeof(*lpFreeBytesAvailableToCaller));
+            Mul32x32to64(lpTotalNumberOfFreeBytes, dwNumberOfFreeClusters, (dwSectorsPerCluster*dwBytesPerSector));
             dprintf(("lpTotalNumberOfFreeBytes %x%x", lpTotalNumberOfFreeBytes->HighPart, lpTotalNumberOfFreeBytes->LowPart));
         }
     }
@@ -213,7 +264,7 @@ BOOL WIN32API GetDiskFreeSpaceExW(LPCWSTR         lpDirectoryName,
 //******************************************************************************
 //Note: NT4, SP6 does not change the last error, regardless of the junk it receives!
 //******************************************************************************
-UINT WIN32API GetDriveTypeA(LPCSTR lpszDrive)
+static UINT WIN32API GetDriveTypeA_Impl(LPCSTR lpszDrive)
 {
     UINT rc;
     ULONG driveIndex;
@@ -279,7 +330,7 @@ void WIN32API CustForce2GBFileSize()
 }
 //******************************************************************************
 //******************************************************************************
-BOOL WIN32API GetVolumeInformationA(LPCSTR  lpRootPathName,
+static BOOL WIN32API GetVolumeInformationA_Impl(LPCSTR  lpRootPathName,
                                     LPSTR   lpVolumeNameBuffer,
                                     DWORD   nVolumeNameSize,
                                     PDWORD  lpVolumeSerialNumber,
@@ -900,3 +951,36 @@ BOOL WIN32API GetVolumePathNameW(LPCWSTR lpszFileName,
 }
 //******************************************************************************
 //******************************************************************************
+
+//******************************************************************************
+// ODIN_TRACE: which drives a program looks at (CD checks of games)
+//******************************************************************************
+UINT WIN32API GetDriveTypeA(LPCSTR lpszDrive)
+{
+    UINT rc = GetDriveTypeA_Impl(lpszDrive);
+    OdinTrace("GetDriveType", lpszDrive ? lpszDrive : "(null)", rc, 0);
+    return rc;
+}
+
+//******************************************************************************
+//******************************************************************************
+BOOL WIN32API GetVolumeInformationA(LPCSTR  lpRootPathName,
+                                    LPSTR   lpVolumeNameBuffer,
+                                    DWORD   nVolumeNameSize,
+                                    PDWORD  lpVolumeSerialNumber,
+                                    PDWORD  lpMaximumComponentLength,
+                                    PDWORD  lpFileSystemFlags,
+                                    LPSTR   lpFileSystemNameBuffer,
+                                    DWORD   nFileSystemNameSize)
+{
+    char  tmp[300];
+    BOOL  rc = GetVolumeInformationA_Impl(lpRootPathName, lpVolumeNameBuffer, nVolumeNameSize,
+                                          lpVolumeSerialNumber, lpMaximumComponentLength,
+                                          lpFileSystemFlags, lpFileSystemNameBuffer,
+                                          nFileSystemNameSize);
+    sprintf(tmp, "%s label=%s fs=%s", lpRootPathName ? lpRootPathName : "(null)",
+            (rc && lpVolumeNameBuffer) ? lpVolumeNameBuffer : "-",
+            (rc && lpFileSystemNameBuffer) ? lpFileSystemNameBuffer : "-");
+    OdinTrace("GetVolumeInfo", tmp, rc, rc ? 0 : GetLastError());
+    return rc;
+}

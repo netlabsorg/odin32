@@ -715,6 +715,18 @@ void Win32DllBase::setDefaultRenaming()
         PROFILE_SetOdinIniString(DLLRENAMEWIN_SECTION, "WINDOWSCODECS", "WINCODEC");
         PROFILE_SetOdinIniString(DLLRENAMEOS2_SECTION, "WINCODEC", "WINDOWSCODECS");
     }
+    // old Visual C++ runtimes (VC 2.x/4.x): Odin's MSVCRT implements them
+    // (Windows NT forwards MSVCRT40 to MSVCRT as well). FS95 needs MSVCRT40.
+    if(PROFILE_GetOdinIniString(DLLRENAMEWIN_SECTION, "MSVCRT40", "", renameddll,
+                                sizeof(renameddll)-1) <= 1)
+    {
+        PROFILE_SetOdinIniString(DLLRENAMEWIN_SECTION, "MSVCRT40", "MSVCRT");
+    }
+    if(PROFILE_GetOdinIniString(DLLRENAMEWIN_SECTION, "MSVCRT20", "", renameddll,
+                                sizeof(renameddll)-1) <= 1)
+    {
+        PROFILE_SetOdinIniString(DLLRENAMEWIN_SECTION, "MSVCRT20", "MSVCRT");
+    }
     if(PROFILE_GetOdinIniString(DLLRENAMEWIN_SECTION, "IMM32", "", renameddll,
                                 sizeof(renameddll)-1) <= 1)
     {

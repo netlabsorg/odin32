@@ -846,10 +846,7 @@ MSVCRT_ldiv_t MSVCRT_ldiv(long num, long denom)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdiv_m16i(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdiv_m32 (MSVCRT.@)
@@ -860,10 +857,7 @@ void _adj_fdiv_m16i(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdiv_m32(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdiv_m32i (MSVCRT.@)
@@ -874,10 +868,7 @@ void _adj_fdiv_m32(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdiv_m32i(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdiv_m64 (MSVCRT.@)
@@ -888,10 +879,7 @@ void _adj_fdiv_m32i(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdiv_m64(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdiv_r (MSVCRT.@)
@@ -916,10 +904,7 @@ void _adj_fdiv_r(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdivr_m16i(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdivr_m32 (MSVCRT.@)
@@ -930,10 +915,7 @@ void _adj_fdivr_m16i(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdivr_m32(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdivr_m32i (MSVCRT.@)
@@ -944,10 +926,7 @@ void _adj_fdivr_m32(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdivr_m32i(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fdivr_m64 (MSVCRT.@)
@@ -958,10 +937,7 @@ void _adj_fdivr_m32i(void)
  *    I _think_ this function is intended to work around the Pentium
  *    fdiv bug.
  */
-void _adj_fdivr_m64(void)
-{
-  TRACE("(): stub\n");
-}
+/* implemented in assembler below (FDIV-bug helpers) */
 
 /***********************************************************************
  *		_adj_fpatan (MSVCRT.@)
@@ -1025,10 +1001,23 @@ void _adj_fptan(void)
  *    I _think_ this function should be a variable indicating whether
  *    Pentium fdiv bug safe code should be used.
  */
-void _adjust_fdiv(void)
-{
-  TRACE("(): stub\n");
-}
+int MSVCRT__adjust_fdiv = 0;   /* data export: no FDIV bug -> MSVC code does plain fdiv */
+/* The Pentium FDIV helpers called by MSVC code when _adjust_fdiv != 0.
+ * They take the operand by value on the stack and pop it (stdcall);
+ * the old empty C stubs left the operand on the stack, so the caller
+ * returned to the operand value (FS95 SIM1.SIM jumped to 0x302A80). */
+__asm__(
+"\t.text\n"
+"\t.globl __adj_fdiv_m16i\n__adj_fdiv_m16i:\n\tfidivs 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdiv_m32\n__adj_fdiv_m32:\n\tfdivs 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdiv_m32i\n__adj_fdiv_m32i:\n\tfidivl 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdiv_m64\n__adj_fdiv_m64:\n\tfdivl 4(%esp)\n\tret $8\n"
+"\t.globl __adj_fdivr_m16i\n__adj_fdivr_m16i:\n\tfidivrs 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdivr_m32\n__adj_fdivr_m32:\n\tfdivrs 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdivr_m32i\n__adj_fdivr_m32i:\n\tfidivrl 4(%esp)\n\tret $4\n"
+"\t.globl __adj_fdivr_m64\n__adj_fdivr_m64:\n\tfdivrl 4(%esp)\n\tret $8\n"
+);
+
 
 /***********************************************************************
  *		_safe_fdiv (MSVCRT.@)

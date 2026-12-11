@@ -43,11 +43,55 @@
 
 #include "dart.h"
 
+void dslog(const char *fmt, ...);   // initterm.cpp (DSOUND_LOG)
+
 #undef THIS
 #define THIS VOID*This
 
 #undef THIS_
 #define THIS_ VOID*This,
+
+//******************************************************************************
+// DART worker: the DART event routine runs on a thread Odin does not know, so
+// the Win32 mixer and the next pmixWrite run here, on a real Win32 thread.
+//******************************************************************************
+static HANDLE        hDartWorker  = 0;
+static volatile BOOL fWorkerQuit  = FALSE;
+
+static DWORD WIN32API DartWorkerThread(LPVOID)
+{
+   dslog("DSOUND: DART worker thread running");
+   while (!fWorkerQuit) {
+      Dart_WaitRefill(50);           // a finished buffer, or 50 ms (underrun recovery)
+      if (fWorkerQuit) break;
+      Dart_Refill();
+      if (Dart_ShouldBackOff())
+         Sleep(20);                  // driver not playing in real time: don't spin
+   }
+   return 0;
+}
+
+static void StartDartWorker()
+{
+   DWORD tid;
+   if (hDartWorker) return;
+   Dart_WaitRefill(0);               // creates the event semaphore
+   fWorkerQuit = FALSE;
+   hDartWorker = CreateThread(NULL, 0, DartWorkerThread, NULL, 0, &tid);
+   if (hDartWorker)
+      SetThreadPriority(hDartWorker, THREAD_PRIORITY_TIME_CRITICAL);
+   dslog("DSOUND: DART worker thread %p", hDartWorker);
+}
+
+static void StopDartWorker()
+{
+   if (!hDartWorker) return;
+   fWorkerQuit = TRUE;
+   Dart_WakeWorker();
+   WaitForSingleObject(hDartWorker, 1000);
+   CloseHandle(hDartWorker);
+   hDartWorker = 0;
+}
 
 //******************************************************************************
 //******************************************************************************
@@ -88,15 +132,17 @@ OS2PrimBuff::OS2PrimBuff(OS2IDirectSound *DSound, const DSBUFFERDESC *lpDSBuffer
    lpfxFormat = (WAVEFORMATEX *)malloc(/*bufferdesc.lpwfxFormat->cbSize +*/ sizeof(WAVEFORMATEX));
    lpfxFormat->wBitsPerSample = bps      = 16;
    lpfxFormat->nChannels      = channels = 2;
-   lpfxFormat->nSamplesPerSec = rate     = 22500;
+   lpfxFormat->nSamplesPerSec = rate     = 22050;
 
    bufferdesc.dwBufferBytes   = BUFFER_SIZE;
 
    lastError = Dart_Open_Device(&usDeviceID,  &vpMixBuffer, &vpMixSetup,
                                 &vpBuffParms, (PVOID*)&lpBuffer );
 
-   if (lastError == DS_OK)
+   if (lastError == DS_OK) {
       primary = this;
+      StartDartWorker();
+   }
 }
 
 //******************************************************************************
@@ -107,6 +153,7 @@ OS2PrimBuff::~OS2PrimBuff()
 
    if (fPlaying)
       Dart_Stop(usDeviceID);
+   StopDartWorker();
 
    lastError = Dart_Close_Device(usDeviceID, vpMixBuffer, vpMixSetup,
                                  vpBuffParms );
@@ -223,6 +270,10 @@ HRESULT __stdcall PrimBufGetCurrentPosition(THIS_ LPDWORD lpdwCurrentPlayCursor,
    LONG lDartPos;
 
    dprintf(("DSOUND-PrimBuff: GetCurrentPosition"));
+   // Windows accepts NULL for either cursor
+   DWORD dwDummyPlay, dwDummyWrite;
+   if (lpdwCurrentPlayCursor  == NULL) lpdwCurrentPlayCursor  = &dwDummyPlay;
+   if (lpdwCurrentWriteCursor == NULL) lpdwCurrentWriteCursor = &dwDummyWrite;
 
    if (me == NULL || lpdwCurrentPlayCursor == NULL || lpdwCurrentWriteCursor == NULL) {
       return DSERR_INVALIDPARAM;
@@ -451,20 +502,27 @@ HRESULT __stdcall PrimBufSetFormat(THIS_ LPWAVEFORMATEX lpfxFormat )
       return DSERR_INVALIDPARAM;
    }
 
-   /* Note: the software mixer doesn't really support mono output but */
-   /*       we can safely mix in stereo anyway                        */
-   if (lpfxFormat->nChannels == 1) {
-      if (me->parentDS->GetCoopLevel() != DSSCL_WRITEPRIMARY)
-         lpfxFormat->nChannels = 2;
-   }
-
+   /* Note: the format is the caller's and must stay untouched: games */
+   /*       such as C&C Red Alert reuse the same WAVEFORMATEX for     */
+   /*       their own timing after this call. Work on our copy only.  */
    memcpy( me->lpfxFormat, lpfxFormat, sizeof(WAVEFORMATEX) );
 
-   me->bps      = lpfxFormat->wBitsPerSample;
-   me->rate     = lpfxFormat->nSamplesPerSec;
-   me->channels = lpfxFormat->nChannels;
+   /* Note: the software mixer doesn't really support mono output but */
+   /*       we can safely mix in stereo anyway                        */
+   if (me->lpfxFormat->nChannels == 1) {
+      if (me->parentDS->GetCoopLevel() != DSSCL_WRITEPRIMARY) {
+         me->lpfxFormat->nChannels       = 2;
+         me->lpfxFormat->nBlockAlign     = (WORD)(2 * (me->lpfxFormat->wBitsPerSample / 8));
+         me->lpfxFormat->nAvgBytesPerSec = me->lpfxFormat->nSamplesPerSec * me->lpfxFormat->nBlockAlign;
+      }
+   }
+
+   me->bps      = me->lpfxFormat->wBitsPerSample;
+   me->rate     = me->lpfxFormat->nSamplesPerSec;
+   me->channels = me->lpfxFormat->nChannels;
 
    dprintf(("DSOUND-PrimBuff: BPS = %d, Rate = %d, Ch = %d", me->bps, me->rate, me->channels));
+   dslog("DSOUND: primary SetFormat %d bit, %d Hz, %d ch", me->bps, me->rate, me->channels);
 
    Dart_SetFormat(&me->usDeviceID, me->vpMixSetup, me->vpBuffParms, &me->vpMixBuffer, me->bps, me->rate, me->channels);
 
@@ -511,6 +569,15 @@ HRESULT __stdcall PrimBufStop(THIS  )
 
    if (!me->fPlaying)
       return DS_OK;
+
+   // Windows: below DSSCL_WRITEPRIMARY the primary buffer plays whenever
+   // secondary buffers play, Stop on it has no lasting effect. C&C Red Alert
+   // stops it before each movie and never starts it again; stopping the
+   // mixer here froze every sound (and the game clock) after the movie.
+   if (me->parentDS->GetCoopLevel() != DSSCL_WRITEPRIMARY) {
+      dslog("DSOUND: primary Stop ignored (coop %lx)", me->parentDS->GetCoopLevel());
+      return DS_OK;
+   }
 
    me->fPlaying = FALSE;
 

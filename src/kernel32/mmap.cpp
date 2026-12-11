@@ -351,6 +351,11 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
   }
 
   offset = pageAddr - (ULONG)pMapping;
+  if(offset >= mSize) {
+      //tail of the last page (Windows maps whole pages): commit it zero-filled
+      faultsize = PAGE_SIZE;
+  }
+  else
   if(offset + faultsize > mSize) {
       faultsize = mSize - offset;
   }
@@ -382,10 +387,14 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
 
                 offset = pageAddr - (ULONG)pMapping;
                 size   = memInfo.RegionSize;
+                if(offset >= mSize) size = 0;
+                else
                 if(offset + size > mSize) {
                     dprintf(("Adjusting size from %d to %d", size, mSize - offset));
                     size = mSize - offset;
                 }
+                if(size)
+                {
                 if(SetFilePointer(hMemFile, offset, NULL, FILE_BEGIN) != offset) {
                     dprintf(("Win32MemMap::commitPage: SetFilePointer failed to set pos to %x", offset));
                     goto fail;
@@ -397,6 +406,7 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
                 if(nrBytesRead != size) {
                     dprintf(("Win32MemMap::commitPage: ReadFile didn't read all bytes for %x", pageAddr));
                     goto fail;
+                }
                 }
             }
             //We set the protection flags to PAGE_READONLY, unless this pagefault
@@ -929,6 +939,18 @@ Win32MemMap *Win32MemMap::findMapByFile(HANDLE hFile)
 
   if(hFile == -1)
     return NULL;
+
+  //fast path: ReadFile/WriteFile call this for every access; skip the file
+  //name lookup when no file backed mapping exists in this process
+  {
+    BOOL fAny = FALSE;
+    DosEnterCriticalSection(&globalmapcritsect);
+    for(Win32MemMap *m = memmaps; m; m = m->next) {
+        if(m->mProcessId == processId && m->lpszFileName) { fAny = TRUE; break; }
+    }
+    DosLeaveCriticalSection(&globalmapcritsect);
+    if(!fAny) return NULL;
+  }
 
   if(HMGetFileNameFromHandle(hFile, szFileName, sizeof(szFileName)) == FALSE)
     return NULL;

@@ -19,6 +19,7 @@
 #include <heapstring.h>
 #include "pmwindow.h"
 #include "monitor.h"
+#include "options.h"
 #include "windef.h"
 
 #define DBG_LOCALLOG	DBG_display
@@ -351,19 +352,69 @@ BOOL WIN32API EnumDisplaySettingsW(LPCWSTR name,DWORD n,LPDEVMODEW devmode)
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// Odin cannot change the desktop mode. Faking success made games draw a
+// 640x480 picture into the corner of the real desktop (FS95 "640 X 480").
+// Windows 95 answers DISP_CHANGE_RESTART when a mode cannot be set on the
+// fly; games then fall back to DirectDraw SetDisplayMode, which Odin
+// emulates (DiveBlit stretches the game mode to the whole screen).
+// ODIN.INI [ODINSYSTEM] DisplayChangeRestart=0 restores the old behaviour.
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+static BOOL fDisplayRestartReported = FALSE;
+
+static BOOL DisplayChangeRestart()
+{
+    static int on = -1;
+    if(on < 0)
+        on = PROFILE_GetOdinIniBool(ODINSYSTEM_SECTION, "DisplayChangeRestart", TRUE) ? 1 : 0;
+    return on;
+}
+//******************************************************************************
 LONG WIN32API ChangeDisplaySettingsA(LPDEVMODEA  lpDevMode, DWORD dwFlags)
 {
     // lpDevMode might be NULL when change to default desktop mode
     // is being requested, this was the cause of trap
     if ( !lpDevMode )
     {
+        // back to the desktop mode: if the game was told to use DirectDraw
+        // for the mode change, it must use DirectDraw to restore it as well
+        if(fDisplayRestartReported) {
+            fDisplayRestartReported = FALSE;
+            OdinTraceExt("ChangeDisplaySettings-restore", dwFlags, DISP_CHANGE_RESTART);
+            return DISP_CHANGE_RESTART;
+        }
         return(DISP_CHANGE_SUCCESSFUL);
     }
-    if(lpDevMode) {
-        dprintf(("USER32:  ChangeDisplaySettingsA FAKED %X\n", dwFlags));
-        dprintf(("USER32:  ChangeDisplaySettingsA lpDevMode->dmBitsPerPel %d\n", lpDevMode->dmBitsPerPel));
-        dprintf(("USER32:  ChangeDisplaySettingsA lpDevMode->dmPelsWidth  %d\n", lpDevMode->dmPelsWidth));
-        dprintf(("USER32:  ChangeDisplaySettingsA lpDevMode->dmPelsHeight %d\n", lpDevMode->dmPelsHeight));
+    dprintf(("USER32:  ChangeDisplaySettingsA %X fields %x %dx%dx%d\n", dwFlags, lpDevMode->dmFields,
+             lpDevMode->dmPelsWidth, lpDevMode->dmPelsHeight, lpDevMode->dmBitsPerPel));
+    OdinTraceExt("ChangeDisplaySettings-size", (lpDevMode->dmFields & DM_PELSWIDTH) ? lpDevMode->dmPelsWidth : 0,
+                 (lpDevMode->dmFields & DM_PELSHEIGHT) ? lpDevMode->dmPelsHeight : 0);
+    if(DisplayChangeRestart())
+    {
+        BOOL fOther = FALSE;
+        if((lpDevMode->dmFields & DM_PELSWIDTH) &&
+           (int)lpDevMode->dmPelsWidth != GetSystemMetrics(SM_CXSCREEN))
+            fOther = TRUE;
+        if((lpDevMode->dmFields & DM_PELSHEIGHT) &&
+           (int)lpDevMode->dmPelsHeight != GetSystemMetrics(SM_CYSCREEN))
+            fOther = TRUE;
+        if(lpDevMode->dmFields & DM_BITSPERPEL)
+        {
+            HDC hdc = GetDC(0);
+            int bpp = hdc ? GetDeviceCaps(hdc, BITSPIXEL) : 0;
+            if(hdc) ReleaseDC(0, hdc);
+            if(bpp && (int)lpDevMode->dmBitsPerPel != bpp)
+                fOther = TRUE;
+        }
+        if(fOther)
+        {
+            if(!(dwFlags & CDS_TEST))
+                fDisplayRestartReported = TRUE;
+            OdinTraceExt("ChangeDisplaySettings-rc", dwFlags, DISP_CHANGE_RESTART);
+            return DISP_CHANGE_RESTART;
+        }
     }
     return(DISP_CHANGE_SUCCESSFUL);
 }

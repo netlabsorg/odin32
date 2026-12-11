@@ -60,6 +60,8 @@ static int           nrLines           = 0;
 
 /******************************************************************************/
 /******************************************************************************/
+void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
+
 MMRESULT WINAPI mixerGetControlDetailsA(HMIXEROBJ hmxobj, LPMIXERCONTROLDETAILS lpmcd, DWORD fdwDetails)
 {
     DWORD	lineID, controlType;
@@ -1216,6 +1218,7 @@ MMRESULT WINAPI mixerMessage(HMIXER hmx, UINT uMsg, DWORD dwParam1, DWORD dwPara
 /******************************************************************************/
 UINT WINAPI mixerGetNumDevs()
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "mixerGetNumDevs", c); }
     if(fMMPMAvailable == FALSE || DartWaveOut::getNumDevices() == 0) {
         return 0;
     }
@@ -1333,6 +1336,7 @@ MMRESULT WINAPI mixerGetID(HMIXEROBJ hmxobj, UINT * puMxId, DWORD fdwId)
 MMRESULT WINAPI mixerOpen(LPHMIXER phmx, UINT uMxId, DWORD dwCallback, DWORD dwInstance,
                           DWORD fdwOpen)
 {
+  { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "mixerOpen", c); }
     DEVICE_STRUCT *pMixInfo;
 
     if (mixerGetNumDevs() <= uMxId) {

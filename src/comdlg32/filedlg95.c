@@ -70,6 +70,20 @@
 
 DEFAULT_DEBUG_CHANNEL(commdlg);
 
+#ifdef __WIN32OS2__
+static void w95c95_trace(const char *tag, const FileOpenDlgInfos *infos, long result)
+{
+    FILE *fp;
+    fp = fopen("Z:\\WORD95_COMDLG_V26.LOG", "a");
+    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_COMDLG_V26.LOG", "a");
+    if (!fp) return;
+    fprintf(fp, "V26 %s infos=%p ofn=%p result=%ld\n", tag, (const void *)infos,
+            infos ? (void *)infos->ofnInfos : NULL, result);
+    fflush(fp); fclose(fp);
+}
+#endif
+
+
 #define UNIMPLEMENTED_FLAGS \
 (OFN_CREATEPROMPT | OFN_DONTADDTORECENT |\
 OFN_ENABLEINCLUDENOTIFY | OFN_ENABLESIZING | OFN_EXTENSIONDIFFERENT |\
@@ -261,12 +275,18 @@ BOOL WINAPI GetFileName95(FileOpenDlgInfos *fodInfos)
       fodInfos->HookMsg.sharevistring = RegisterWindowMessageA(SHAREVISTRINGA);
     }
 
+#ifdef __WIN32OS2__
+    w95c95_trace("dialog-box-enter", fodInfos, -1);
+#endif
     lRes = DialogBoxIndirectParamA(COMMDLG_hInstance32,
                                   (LPDLGTEMPLATEA) template,
                                   fodInfos->ofnInfos->hwndOwner,
                                   (DLGPROC) FileOpenDlgProc95,
                                   (LPARAM) fodInfos);
 
+#ifdef __WIN32OS2__
+    w95c95_trace("dialog-box-return", fodInfos, lRes);
+#endif
     /* Unable to create the dialog */
     if( lRes == -1)
         return FALSE;
@@ -292,6 +312,9 @@ BOOL  WINAPI GetFileDialog95A(LPOPENFILENAMEA ofn,UINT iDlgType)
   LPSTR lpstrSavDir = NULL;
   DWORD dwFlags = 0;
 
+#ifdef __WIN32OS2__
+  w95c95_trace("dialog95-entry", NULL, iDlgType);
+#endif
   /* Initialise FileOpenDlgInfos structure*/
   fodInfos = (FileOpenDlgInfos*)MemAlloc(sizeof(FileOpenDlgInfos));
   ZeroMemory(fodInfos, sizeof(FileOpenDlgInfos));
@@ -348,7 +371,13 @@ BOOL  WINAPI GetFileDialog95A(LPOPENFILENAMEA ofn,UINT iDlgType)
 
   ofn->Flags = dwFlags;
   ofn->hInstance = hInstance;
+#ifdef __WIN32OS2__
+  w95c95_trace("dialog95-before-free", fodInfos, ret);
+#endif
   MemFree((LPVOID)(fodInfos));
+#ifdef __WIN32OS2__
+  w95c95_trace("dialog95-after-free", NULL, ret);
+#endif
   return ret;
 }
 
@@ -1236,8 +1265,17 @@ static LRESULT FILEDLG95_OnWMCommand(HWND hwnd, WPARAM wParam, LPARAM lParam)
 #endif
     /* Cancel button */
   case IDCANCEL:
+#ifdef __WIN32OS2__
+      w95c95_trace("cancel-before-clean", fodInfos, 0);
+#endif
       FILEDLG95_Clean(hwnd);
+#ifdef __WIN32OS2__
+      w95c95_trace("cancel-after-clean", fodInfos, 0);
+#endif
       EndDialog(hwnd, FALSE);
+#ifdef __WIN32OS2__
+      w95c95_trace("cancel-after-enddialog", fodInfos, 0);
+#endif
     break;
     /* Filetype combo box */
   case IDC_FILETYPE:

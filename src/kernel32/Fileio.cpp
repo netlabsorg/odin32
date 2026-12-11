@@ -188,19 +188,79 @@ static void DOSFS_Hash( LPCSTR name, LPSTR buffer, BOOL dir_format,
 
 //******************************************************************************
 //******************************************************************************
+extern "C" BOOL WIN32API OdinInstallerCompat(void);   // directory.cpp
 HANDLE WIN32API CreateFileA(LPCSTR lpszName, DWORD fdwAccess, DWORD fdwShareMode,
                             LPSECURITY_ATTRIBUTES lpsa, DWORD fdwCreate,
                             DWORD  fdwAttrsAndFlags, HANDLE hTemplateFile)
 {
+  DWORD effectiveAttrs = fdwAttrsAndFlags;
+  const char *pszCompat = OdinInstallerCompat() ? "1" : NULL;   // setup programs only
+  const char *pszBase = lpszName;
+  const char *pszSlash;
+
+  /*
+   * Office 95 setup's MSCREATE.DIR file-system probe uses CREATE_ALWAYS
+   * with FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN.  Repeating the
+   * same probe can then fail with ERROR_ACCESS_DENIED because the previous
+   * probe left its own file read-only.  In the explicitly opted-in private
+   * Windows directory test only, keep HIDDEN but omit READONLY when creating
+   * the marker.  No other files or applications are affected.
+   *
+   * Remove this compatibility workaround after fixing the underlying
+   * attribute behavior or confirming it against native Win32.
+   */
+  if (lpszName && pszCompat && pszCompat[0] &&
+      fdwCreate == CREATE_ALWAYS &&
+      (fdwAccess & GENERIC_WRITE) &&
+      (fdwAttrsAndFlags & FILE_ATTRIBUTE_READONLY)) {
+    pszSlash = strrchr(lpszName, '\\');
+    if (pszSlash) pszBase = pszSlash + 1;
+    pszSlash = strrchr(pszBase, '/');
+    if (pszSlash) pszBase = pszSlash + 1;
+    if (strlen(pszBase) == 12 &&
+        (pszBase[0] == 'M' || pszBase[0] == 'm') &&
+        (pszBase[1] == 'S' || pszBase[1] == 's') &&
+        (pszBase[2] == 'C' || pszBase[2] == 'c') &&
+        (pszBase[3] == 'R' || pszBase[3] == 'r') &&
+        (pszBase[4] == 'E' || pszBase[4] == 'e') &&
+        (pszBase[5] == 'A' || pszBase[5] == 'a') &&
+        (pszBase[6] == 'T' || pszBase[6] == 't') &&
+        (pszBase[7] == 'E' || pszBase[7] == 'e') &&
+        pszBase[8] == '.' &&
+        (pszBase[9] == 'D' || pszBase[9] == 'd') &&
+        (pszBase[10] == 'I' || pszBase[10] == 'i') &&
+        (pszBase[11] == 'R' || pszBase[11] == 'r')) {
+      effectiveAttrs &= ~FILE_ATTRIBUTE_READONLY;
+      OdinTrace("O95-ReadonlyCompat", lpszName,
+                fdwAttrsAndFlags, effectiveAttrs);
+      /* A marker left read-only by an earlier setup run (or an earlier Odin
+         without this workaround) can't be replaced either: clear it first. */
+      {
+        DWORD oldAttr = O32_GetFileAttributes((LPSTR)lpszName);
+        if (oldAttr != (DWORD)-1 && (oldAttr & FILE_ATTRIBUTE_READONLY) &&
+            !(oldAttr & FILE_ATTRIBUTE_DIRECTORY))
+        {
+          O32_SetFileAttributes(lpszName, oldAttr & ~FILE_ATTRIBUTE_READONLY);
+          OdinTrace("O95-ReadonlyCleared", lpszName, oldAttr, 0);
+        }
+      }
+    }
+  }
+
   dprintf(("CreateFileA %s", lpszName));
   HANDLE hRes = HMCreateFile(lpszName,
                       fdwAccess,
                       fdwShareMode,
                       lpsa,
                       fdwCreate,
-                      fdwAttrsAndFlags,
+                      effectiveAttrs,
                       hTemplateFile);
   OdinTrace("CreateFile", lpszName, (DWORD)hRes, (hRes == INVALID_HANDLE_VALUE) ? GetLastError() : fdwAccess);
+  /* Retain diagnostics for Office 95 probe. */
+  if (lpszName && strstr(lpszName, "MSCREATE.DIR")) {
+    OdinTrace("O95-CreateAccessShare", lpszName, fdwAccess, fdwShareMode);
+    OdinTrace("O95-CreateModeFlags", lpszName, fdwCreate, fdwAttrsAndFlags);
+  }
   return hRes;
 }
 
@@ -677,7 +737,6 @@ UINT WIN32API GetTempFileNameW(LPCWSTR lpPathName, LPCWSTR lpPrefixString,
 BOOL WIN32API ReadFile(HANDLE hFile, PVOID pBuffer, DWORD dwLength,
                        PDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped)
 {
-    OdinTrace("ReadFile", NULL, (DWORD)hFile, dwLength);
   if(lpNumberOfBytesRead) *lpNumberOfBytesRead = 0;
   if(dwLength == 0) {
       dprintf(("!WARNING!: Nothing to do"));
@@ -689,7 +748,6 @@ BOOL WIN32API ReadFile(HANDLE hFile, PVOID pBuffer, DWORD dwLength,
                        dwLength,
                        lpNumberOfBytesRead,
                        lpOverlapped, NULL);
-  OdinTrace("ReadFile-rc", NULL, rc, lpNumberOfBytesRead ? *lpNumberOfBytesRead : 0xDEAD);
   return rc;
 }
 //******************************************************************************
@@ -790,7 +848,7 @@ BOOL WIN32API WriteFileEx(HANDLE       hFile,
 }
 //******************************************************************************
 //******************************************************************************
-DWORD WIN32API GetFileAttributesA(LPCSTR lpszFileName)
+static DWORD WIN32API GetFileAttributesA_Impl(LPCSTR lpszFileName)
 {
     DWORD rc, error;
 
@@ -819,6 +877,11 @@ DWORD WIN32API GetFileAttributesA(LPCSTR lpszFileName)
 #endif
     dprintf(("KERNEL32:  GetFileAttributes of %s returned %d\n", lpszFileName, rc));
     OdinTrace("FILEATTR-get", lpszFileName, rc, rc == -1 ? GetLastError() : 0);
+    if (getenv("ODIN_COMPAT_WINDIR") && rc == (DWORD)-1) {
+        DWORD savedError = GetLastError();
+        OdinTrace("O95-GetAttrA-FAIL", lpszFileName, savedError, rc);
+        SetLastError(savedError);
+    }
     return(rc);
 }
 //******************************************************************************
@@ -838,11 +901,55 @@ DWORD WIN32API GetFileAttributesW(LPCWSTR arg1)
 //******************************************************************************
 BOOL WIN32API SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes)
 {
+    BOOL rc;
+    DWORD savedError;
+    const char *compat = OdinInstallerCompat() ? "1" : NULL;     // setup programs only
+
     dprintf(("KERNEL32: SetFileAttributes of %s", lpFileName));
-    {   BOOL rcs = O32_SetFileAttributes(lpFileName, dwFileAttributes);
-        OdinTrace("FILEATTR-set", lpFileName, dwFileAttributes, rcs ? 0 : GetLastError());
-        return rcs;
+    rc = O32_SetFileAttributes(lpFileName, dwFileAttributes);
+    savedError = GetLastError();
+
+    /* Office 95 ANSI pathname vs OS/2 CP850 directory name.  Do not claim
+       success: retry the real API only for an existing path failure, only
+       in the private Office compatibility mode and only when a character
+       from the Windows-1252 German umlaut set is actually present. */
+    if (!rc && savedError == ERROR_PATH_NOT_FOUND && compat && *compat && lpFileName) {
+        size_t pathLen = strlen(lpFileName);
+        char *cp850Path = (char *)malloc(pathLen + 1);
+        int converted = 0;
+        if (cp850Path) {
+            size_t i;
+            memcpy(cp850Path, lpFileName, pathLen + 1);
+            for (i = 0; i < pathLen; ++i) {
+                switch ((unsigned char)cp850Path[i]) {
+                    case 0xE4: cp850Path[i] = (char)0x84; converted = 1; break; /* ae */
+                    case 0xC4: cp850Path[i] = (char)0x8E; converted = 1; break; /* AE */
+                    case 0xF6: cp850Path[i] = (char)0x94; converted = 1; break; /* oe */
+                    case 0xD6: cp850Path[i] = (char)0x99; converted = 1; break; /* OE */
+                    case 0xFC: cp850Path[i] = (char)0x81; converted = 1; break; /* ue */
+                    case 0xDC: cp850Path[i] = (char)0x9A; converted = 1; break; /* UE */
+                    case 0xDF: cp850Path[i] = (char)0xE1; converted = 1; break; /* sz */
+                    default: break;
+                }
+            }
+            if (converted) {
+                DWORD originalError = savedError;
+                OdinTrace("O95-AttrCP850Retry", lpFileName, dwFileAttributes, originalError);
+                rc = O32_SetFileAttributes(cp850Path, dwFileAttributes);
+                savedError = GetLastError();
+                OdinTrace("O95-AttrCP850Result", cp850Path, (DWORD)rc,
+                          rc ? (DWORD)ERROR_SUCCESS : savedError);
+            }
+            free(cp850Path);
+        }
     }
+    if (compat && *compat) {
+        OdinTrace("O95-SetAttrA", lpFileName, dwFileAttributes, (DWORD)rc);
+        if (!rc) OdinTrace("O95-SetAttrA-FAIL", lpFileName, savedError, 0);
+        SetLastError(savedError);
+    }
+    OdinTrace("FILEATTR-set", lpFileName, dwFileAttributes, rc ? 0 : savedError);
+    return rc;
 }
 //******************************************************************************
 //******************************************************************************
@@ -1607,3 +1714,12 @@ BOOL WIN32API  GetOverlappedResult(HANDLE hFile,              /* [in] handle of 
 }
 //******************************************************************************
 //******************************************************************************
+
+//******************************************************************************
+//******************************************************************************
+DWORD WIN32API GetFileAttributesA(LPCSTR lpszFileName)
+{
+    DWORD rc = GetFileAttributesA_Impl(lpszFileName);
+    OdinTrace("GetFileAttr", lpszFileName ? lpszFileName : "(null)", rc, 0);
+    return rc;
+}

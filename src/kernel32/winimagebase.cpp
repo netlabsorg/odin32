@@ -37,6 +37,8 @@
 #include "oslibdos.h"
 #include "initterm.h"
 #include "directory.h"
+char *InternalGetWinSystemDirectoryA();   // directory.cpp (also if directory.h was skipped)
+#include "odintrace.h"
 #include <win/virtual.h>
 #include <winconst.h>
 
@@ -345,6 +347,37 @@ BOOL Win32ImageBase::findDll(const char *szFileName, char *szFullName,
         strcat(szFullName, DLL_EXTENSION);
     }
 
+    //0) "known DLLs": Odin's own implementation always wins, even if a setup
+    //   or the program put an old copy of e.g. DDRAW.DLL next to the EXE or
+    //   into the SYSTEM folder (like the KnownDLLs of Windows)
+    {
+        static const char *known[] = {
+            "KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "ADVAPI32.DLL", "SHELL32.DLL",
+            "OLE32.DLL", "OLEAUT32.DLL", "COMCTL32.DLL", "COMDLG32.DLL", "DDRAW.DLL",
+            "DSOUND.DLL", "DINPUT.DLL", "DPLAY.DLL", "DPLAYX.DLL", "WINMM.DLL",
+            "MSACM32.DLL", "VERSION.DLL", "LZ32.DLL", "WSOCK32.DLL", "WS2_32.DLL",
+            "MPR.DLL", "RPCRT4.DLL", "SHLWAPI.DLL", "IMM32.DLL", "WINSPOOL.DRV",
+            "MSVFW32.DLL", "AVIFIL32.DLL", "OLEDLG.DLL", "OLEPRO32.DLL", "NTDLL.DLL",
+            "CRTDLL.DLL", "MSVCRT.DLL", "GLU32.DLL", "OPENGL32.DLL", NULL };
+        int k;
+        for (k = 0; known[k]; k++)
+        {
+            if (!strcmp(szFullName, known[k]))
+            {
+                strcpy(modname, InternalGetSystemDirectoryA());
+                strcat(modname, "\\");
+                strcat(modname, szFullName);
+                dllfile = OSLibDosOpen(modname, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+                if (dllfile) {
+                    strcpy(szFullName, modname);
+                    OSLibDosClose(dllfile);
+                    return TRUE;
+                }
+                break;
+            }
+        }
+    }
+
     //search order:
     //1) exe dir
     //2) current dir
@@ -367,10 +400,23 @@ BOOL Win32ImageBase::findDll(const char *szFileName, char *szFullName,
         dllfile = OSLibDosOpen(szFullName, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
         if(dllfile == NULL)
         {
-            strcpy(modname, InternalGetSystemDirectoryA());
-            strcat(modname, "\\");
-            strcat(modname, szFullName);
-            dllfile = OSLibDosOpen(modname, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+            /* SYSTEM folder of the private Windows directory: DLLs that
+             * setups installed for their programs (see InitDirectories).
+             */
+            if (strlen(InternalGetWinSystemDirectoryA()) + strlen(szFullName) + 2 < sizeof(modname))
+            {
+                strcpy(modname, InternalGetWinSystemDirectoryA());
+                strcat(modname, "\\");
+                strcat(modname, szFullName);
+                dllfile = OSLibDosOpen(modname, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+            }
+            if (dllfile == NULL)
+            {
+                strcpy(modname, InternalGetSystemDirectoryA());
+                strcat(modname, "\\");
+                strcat(modname, szFullName);
+                dllfile = OSLibDosOpen(modname, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+            }
             if(dllfile == NULL)
             {
                 strcpy(modname, InternalGetWindowsDirectoryA());
@@ -581,4 +627,11 @@ ULONG Win32ImageBase::getRVAFromPointer(void *pv, BOOL fOverride/* = FALSE*/)
 {
     return (ULONG)pv - (ULONG)hinstance;
 }
-
+//******************************************************************************
+// Full path of the Win32 EXE of this process (NULL while it is not loaded
+// yet); used for the installer detection in directory.cpp
+//******************************************************************************
+const char *OdinGetExeFullPath()
+{
+    return WinExe ? WinExe->getFullPath() : NULL;
+}

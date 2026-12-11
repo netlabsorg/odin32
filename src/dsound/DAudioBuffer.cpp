@@ -308,6 +308,10 @@ HRESULT IDirectAudioBuffer::GetCurrentPosition(LPDWORD lpdwCurrentPlayCursor,
                                                LPDWORD lpdwCurrentWriteCursor)
 {
     dprintf(("DSOUND-IDirectAudioBuffer::DAudioBufGetCurrentPosition (buf=%X)", this));
+    // Windows accepts NULL for either cursor
+    DWORD dwDummyPlay, dwDummyWrite;
+    if (lpdwCurrentPlayCursor  == NULL) lpdwCurrentPlayCursor  = &dwDummyPlay;
+    if (lpdwCurrentWriteCursor == NULL) lpdwCurrentWriteCursor = &dwDummyWrite;
     if ( lpdwCurrentPlayCursor == NULL || lpdwCurrentWriteCursor == NULL) {
         dprintf(("  Invalid parameters %d %d %d",this,lpdwCurrentPlayCursor,lpdwCurrentWriteCursor));
         return DSERR_INVALIDPARAM;

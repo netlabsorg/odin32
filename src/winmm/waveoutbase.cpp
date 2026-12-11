@@ -55,11 +55,19 @@ WaveOut::~WaveOut()
 }
 /******************************************************************************/
 /******************************************************************************/
+// Opening an MMPM/2 instance (even a shareable one, and even just to look)
+// takes the audio device away from the instance DirectSound is playing on.
+// So the device is probed only once per process.
 int WaveOut::getNumDevices()
 {
+    static int cDevs = -1;
     MCI_AMP_OPEN_PARMS AmpOpenParms;
     MCI_GENERIC_PARMS  GenericParms = {0};
     APIRET rc;
+
+    if (cDevs >= 0)
+        return cDevs;
+    cDevs = 0;
 
     // Try to open the device to see if it's there
     memset(&AmpOpenParms, 0, sizeof(AmpOpenParms));
@@ -78,6 +86,7 @@ int WaveOut::getNumDevices()
                      MCI_WAIT,
                      (PVOID)&GenericParms, 0);
 
+    cDevs = 1;
     return 1;
 }
 /******************************************************************************/
@@ -95,6 +104,17 @@ BOOL WaveOut::queryFormat(ULONG formatTag, ULONG nChannels,
 #endif
 
     dprintf(("WINMM: WaveOut::queryFormat %x srate=%d, nchan=%d, bps=%d", formatTag, nSamplesPerSec, nChannels, wBitsPerSample));
+
+    // Answer from what DART plays (any PCM 8/16 bit, mono/stereo, 8-48 kHz)
+    // instead of opening the waveaudio device: a non-shareable open here
+    // took the device from DirectSound for good (no more sound in AoE).
+    if (formatTag == 1 /*WAVE_FORMAT_PCM*/ &&
+        (wBitsPerSample == 8 || wBitsPerSample == 16) &&
+        (nChannels == 1 || nChannels == 2) &&
+        nSamplesPerSec >= 8000 && nSamplesPerSec <= 48000)
+        return TRUE;
+    if (formatTag != 1 /*WAVE_FORMAT_PCM*/)
+        return FALSE;
 
     // Open the device.
     memset(&OpenParms, 0, sizeof(OpenParms));

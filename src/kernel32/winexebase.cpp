@@ -94,6 +94,8 @@ Win32ExeBase::~Win32ExeBase()
 }
 //******************************************************************************
 //******************************************************************************
+void GameFixApply(ULONG base, const char *pszModule);   // gamefix.cpp
+
 ULONG Win32ExeBase::start()
 {
  WINEXCEPTION_FRAME exceptFrame;
@@ -111,6 +113,10 @@ ULONG Win32ExeBase::start()
   //      in OS/2
   OS2SetExceptionHandler((void *)&exceptFrame);
   USHORT sel = SetWin32TIB(isPEImage() ? TIB_SWITCH_FORCE_WIN32 : TIB_SWITCH_DEFAULT);
+
+  // fixes for single games (exact code bytes checked there)
+  if(isPEImage())
+      GameFixApply((ULONG)hinstance, szModule);
 
   //Set FPU control word to 0x27F (same as in NT)
   CONTROL87(0x27F, 0xFFF);

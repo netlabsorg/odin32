@@ -154,7 +154,7 @@ void CDECL Fill8on8( char *pDB,
                        )
 {
   dprintf(("Fill8on8\n"));
-  dwColor = (dwColor&0xFF)+(dwColor&0xFF<<8);
+  dwColor = (dwColor&0xFF)|((dwColor&0xFF)<<8)  /* was &0xFF<<8: every 2nd pixel 0 */;
   dwColor += (dwColor<<16);
 
   Fill8( pDB+(dwTop*dwPitchDB)+dwLeft,
@@ -248,7 +248,7 @@ void CDECL Fill8on16( char *pDB,
 {
   DWORD dwCol;
   dprintf(("Fill8on16\n"));
-  dwCol = (dwColor&0xFF)+(dwColor&0xFF<<8);
+  dwCol = (dwColor&0xFF)|((dwColor&0xFF)<<8)  /* was &0xFF<<8: every 2nd pixel 0 */;
   dwCol += (dwCol<<16);
 
   Fill8( pFB+(dwTop*dwPitchFB)+dwLeft,
@@ -281,7 +281,7 @@ void CDECL Fill8on24( char *pDB,
 {
   DWORD dwCol;
   dprintf(("Fill8on24\n"));
-  dwCol = (dwColor&0xFF)+(dwColor&0xFF<<8);
+  dwCol = (dwColor&0xFF)|((dwColor&0xFF)<<8)  /* was &0xFF<<8: every 2nd pixel 0 */;
   dwCol += (dwCol<<16);
 
   Fill8( pFB+(dwTop*dwPitchFB)+dwLeft,
@@ -314,7 +314,7 @@ void CDECL Fill8on32( char *pDB,
 {
   DWORD dwCol;
   dprintf(("Fill8on32\n"));
-  dwCol = (dwColor&0xFF)+(dwColor&0xFF<<8);
+  dwCol = (dwColor&0xFF)|((dwColor&0xFF)<<8)  /* was &0xFF<<8: every 2nd pixel 0 */;
   dwCol += (dwCol<<16);
 
   Fill8( pFB+(dwTop*dwPitchFB)+dwLeft,

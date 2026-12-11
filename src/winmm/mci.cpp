@@ -27,6 +27,8 @@
 #include <odinwrap.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include "debugtools.h"
 
 #include <misc.h>
@@ -236,12 +238,62 @@ UINT WINAPI mciLoadCommandResource(HINSTANCE hInstance, LPCWSTR lpResName,
 }
 
 
+//******************************************************************************
+// WINMM_LOG=<file>: which MCI / MIDI calls a program makes (music of games)
+//******************************************************************************
+void wmlog(const char *fmt, ...)
+{
+  static int fInit = 0;
+  static char szName[260];
+  FILE *f;
+  va_list va;
+
+  if(!fInit) {
+    const char *p = getenv("WINMM_LOG");
+    szName[0] = 0;
+    if(p) { strncpy(szName, p, sizeof(szName)-1); szName[sizeof(szName)-1] = 0; }
+    fInit = 1;
+  }
+  if(!szName[0]) return;
+  f = fopen(szName, "a");
+  if(!f) return;
+  va_start(va, fmt);
+  vfprintf(f, fmt, va);
+  va_end(va);
+  fputc(10, f);
+  fclose(f);
+}
+
+const char* MCI_MessageToString(UINT16 wMsg);
+
 MCIERROR WINAPI mciSendCommandA(MCIDEVICEID mciId, UINT uMsg, DWORD dwParam1,
                                 DWORD dwParam2)
 {
   DWORD dwRet;
   //  dprintf(("WINMM:mciSendCommandA - entering %X %X %X %X\n", mciId, uMsg, dwParam1, dwParam2));
+  if(uMsg == MCI_OPEN && dwParam2) {
+    LPMCI_OPEN_PARMSA p = (LPMCI_OPEN_PARMSA)dwParam2;
+    char type[64], elem[128];
+    if(dwParam1 & MCI_OPEN_TYPE_ID)
+      sprintf(type, "id %lx", (DWORD)p->lpstrDeviceType);
+    else if(dwParam1 & MCI_OPEN_TYPE && p->lpstrDeviceType)
+      { strncpy(type, p->lpstrDeviceType, 63); type[63] = 0; }
+    else strcpy(type, "-");
+    if((dwParam1 & MCI_OPEN_ELEMENT) && !(dwParam1 & MCI_OPEN_ELEMENT_ID) && p->lpstrElementName)
+      { strncpy(elem, p->lpstrElementName, 127); elem[127] = 0; }
+    else strcpy(elem, "-");
+    wmlog("WINMM: mciSendCommand MCI_OPEN flags %lx type '%s' element '%s'", dwParam1, type, elem);
+  }
   dwRet= MCI_SendCommand((UINT) mciId,  uMsg,  dwParam1, dwParam2) & 0xFFFF;
+  {
+    static ULONG cCalls = 0;
+    if(++cCalls <= 200 || dwRet != 0)
+      wmlog("WINMM: mciSendCommand dev %x %s flags %lx -> %lu%s", mciId,
+            MCI_MessageToString((UINT16)uMsg), dwParam1, dwRet,
+            (uMsg == MCI_OPEN && dwRet == 0 && dwParam2) ? "" : "");
+    if(uMsg == MCI_OPEN && dwRet == 0 && dwParam2)
+      wmlog("WINMM:   opened device id %x", ((LPMCI_OPEN_PARMSA)dwParam2)->wDeviceID);
+  }
   return(dwRet);
 }
 
@@ -545,6 +597,7 @@ MCIERROR WINAPI mciSendStringA(LPCSTR lpstrCommand, LPSTR lpstrReturnString,
   dprintf(("WINMM:mciSendStringA - stub\n"));
   if(lpstrCommand)
     dprintf(("WINMM:mciSendStringA command: %s\n",lpstrCommand));
+  wmlog("WINMM: mciSendStringA '%s' -> not implemented", lpstrCommand ? lpstrCommand : "(null)");
   return(MMSYSERR_NODRIVER);
 }
 
@@ -552,6 +605,7 @@ MCIERROR WINAPI mciSendStringW(LPCWSTR lpstrCommand, LPWSTR lpstrReturnString,
                                UINT uReturnLength, HWND hwndCallback)
 {
   dprintf(("WINMM:mciSendStringW - stub\n"));
+  wmlog("WINMM: mciSendStringW -> not implemented");
   return(MMSYSERR_NODRIVER);
 }
 

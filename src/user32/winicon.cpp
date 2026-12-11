@@ -503,9 +503,17 @@ HCURSOR WIN32API GetCursor(void)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 HCURSOR WIN32API SetCursor( HCURSOR hCursor)
 {
   HCURSOR hOldCursor;
+
+    if(hCursor == 0 || hActiveCursor == 0) {          /* hide/show changes only */
+        static int cSC = 0;
+        if(hCursor != hActiveCursor && ++cSC <= 40)
+            OdinTraceExt("USER32-SetCursor", (DWORD)hCursor, (DWORD)hActiveCursor);
+    }
 
     dprintf(("USER32: SetCursor %x (prev %x)", hCursor, hActiveCursor));
     GetCursor();
@@ -513,6 +521,14 @@ HCURSOR WIN32API SetCursor( HCURSOR hCursor)
 
     hOldCursor = hActiveCursor;
     hActiveCursor = hCursor;
+
+    // SetCursor(NULL) removes the cursor (games draw their own). This was
+    // rejected as an invalid handle and the PM arrow stayed visible.
+    if(hCursor == 0) {
+        OSLibWinSetPointer(0);
+        hActiveCursorPM = 0;
+        return hOldCursor;
+    }
 
 #ifdef __WIN32OS2__
     hCursor = ObjQueryHandleData(hCursor, HNDL_CURSORICON);
@@ -599,11 +615,27 @@ void RestoreCursor()
     }
 }
 //******************************************************************************
+// user32 termination: give the (system wide) PM pointer back. Only plain PM
+// calls here; the old RestoreCursor via Open32 hung PM at exit.
+//******************************************************************************
+void RestoreCursorAtExit()
+{
+    OdinTraceExt("USER32-RestoreCursorAtExit", (DWORD)cursorshowcnt, (DWORD)hActiveCursorPM);
+    if(cursorshowcnt < 0 || hActiveCursorPM == 0)
+        OSLibWinRestorePointer(cursorshowcnt < 0 ? -cursorshowcnt : 0);
+    cursorshowcnt = 0;
+}
+//******************************************************************************
 //******************************************************************************
 int WIN32API ShowCursor(BOOL bShow)
 {
     dprintf2(("USER32: ShowCursor %d", bShow));
     cursorshowcnt = cursorshowcnt + ((bShow) ? 1 : -1);
+    {
+        static int cShow = 0;
+        if(++cShow <= 60)
+            OdinTraceExt("USER32-ShowCursor", (DWORD)bShow, (DWORD)cursorshowcnt);
+    }
     return _ShowCursor(bShow);
 }
 /***********************************************************************

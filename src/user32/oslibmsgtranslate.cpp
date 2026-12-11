@@ -451,6 +451,9 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
             ClientPoint.x = winMsg->pt.x;
             ClientPoint.y = winMsg->pt.y;
             MapWindowPoints(0, win32wnd->getWindowHandle(), (LPPOINT)&ClientPoint, 1);
+            //DirectDraw game stretched by DDRAW: back to game coordinates
+            if(DDMouseScaleClient(win32wnd->getWindowHandle(), &ClientPoint.x, &ClientPoint.y))
+                DDMouseScaleScreen(&winMsg->pt.x, &winMsg->pt.y);
             winMsg->message = WINWM_LBUTTONDOWN + (os2Msg->msg - WM_BUTTON1DOWN);
             winMsg->wParam  = GetMouseKeyState();
             winMsg->lParam  = MAKELONG(ClientPoint.x, ClientPoint.y); //client coordinates
@@ -603,6 +606,9 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
             ClientPoint.x = winMsg->pt.x;
             ClientPoint.y = winMsg->pt.y;
             MapWindowPoints(0, win32wnd->getWindowHandle(), (LPPOINT)&ClientPoint, 1);
+            //DirectDraw game stretched by DDRAW: back to game coordinates
+            if(DDMouseScaleClient(win32wnd->getWindowHandle(), &ClientPoint.x, &ClientPoint.y))
+                DDMouseScaleScreen(&winMsg->pt.x, &winMsg->pt.y);
 
             winMsg->message = WINWM_MOUSEMOVE;
             winMsg->wParam  = GetMouseKeyState();

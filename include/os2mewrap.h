@@ -7,6 +7,12 @@
 #ifndef __OS2MEWRAP_H__
 #define __OS2MEWRAP_H__
 
+/* The OS/2 Toolkit 4.5 ssm.h uses PACB before it is declared on
+ * some toolkit/header combinations.  A forward declaration is
+ * sufficient for the pointer-only declarations in ssm.h.
+ */
+typedef struct _ACB *PACB;
+
 #include <os2me.h>
 
 // VAC: inline is a C++ keyword, must be translated to _Inline in C code
