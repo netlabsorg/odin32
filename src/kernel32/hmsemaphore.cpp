@@ -152,6 +152,8 @@ DWORD HMDeviceSemaphoreClass::OpenSemaphore(PHMHANDLEDATA         pHMHandleData,
  * Author    : Patrick Haller [Tue, 1999/07/06 20:44]
  *****************************************************************************/
 
+extern "C" ULONG OdinSignal442Begin(ULONG handle,ULONG op,ULONG amount);
+extern "C" void OdinSignal442End(ULONG handle,ULONG serial,ULONG result);
 BOOL HMDeviceSemaphoreClass::ReleaseSemaphore(PHMHANDLEDATA pHMHandleData,
                                               LONG          cReleaseCount,
                                               LPLONG        lpPreviousCount)
@@ -161,9 +163,15 @@ BOOL HMDeviceSemaphoreClass::ReleaseSemaphore(PHMHANDLEDATA pHMHandleData,
            cReleaseCount,
            lpPreviousCount));
 
-  return (O32_ReleaseSemaphore(pHMHandleData->hHMHandle,
+  DWORD before442=GetLastError();
+  ULONG handle442=(ULONG)pHMHandleData->hWin32Handle;
+  ULONG signal442=OdinSignal442Begin(handle442,4,(ULONG)cReleaseCount);
+  SetLastError(before442);
+  BOOL rc=O32_ReleaseSemaphore(pHMHandleData->hHMHandle,
                                cReleaseCount,
-                               lpPreviousCount));
+                               lpPreviousCount);
+  if(signal442) { DWORD e=GetLastError(); OdinSignal442End(handle442,signal442,rc); SetLastError(e); }
+  return rc;
 }
 
 //******************************************************************************

@@ -2,6 +2,7 @@
 #define __INITTERM_H__
 
 extern BOOL fMMPMReal;
+BOOL OdinAudio416Enabled();
 BOOL MMPMEnsure();        //loads MMPM/2 on first use
 BOOL MMPMInitialized();
 #define fMMPMAvailable MMPMEnsure()

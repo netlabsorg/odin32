@@ -308,7 +308,8 @@ static BOOL WINAPI BrsFolderDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
 	    switch (wParam)
 	    { case IDOK:
 		pdump ( pidlRet );
-		SHGetPathFromIDListA(pidlRet, lpBrowseInfo->pszDisplayName);
+		if (lpBrowseInfo->pszDisplayName)	/* 673: optional */
+		  SHGetPathFromIDListA(pidlRet, lpBrowseInfo->pszDisplayName);
 	        EndDialog(hWnd, (DWORD) ILClone(pidlRet));
 	        return TRUE;
 
@@ -363,4 +364,49 @@ LPITEMIDLIST WIN32API SHBrowseForFolderA(LPBROWSEINFOA lpbi)
 					       "SHBRSFORFOLDER_MSGBOX",  
 					       lpbi->hwndOwner,
 					       BrsFolderDlgProc, (INT)lpbi );
+}
+
+/*************************************************************************
+ * SHBrowseForFolderW [SHELL32.238]
+ *
+ * Patch 673: was a stub that always returned "cancelled" ("Browse" in the
+ * setup of Office 2010 did nothing). The callback is the same for A and W:
+ * the dialog understands the ...A and the ...W messages.
+ */
+LPITEMIDLIST WIN32API SHBrowseForFolderW(LPBROWSEINFOW lpbi)
+{
+	BROWSEINFOA	bi;
+	CHAR		szName[MAX_PATH];
+	LPSTR		lpszTitle = NULL;
+	LPITEMIDLIST	pidl;
+	INT		len;
+
+	if (!lpbi) return NULL;
+
+	szName[0] = 0;
+	if (lpbi->lpszTitle)
+	{ len = WideCharToMultiByte(CP_ACP, 0, lpbi->lpszTitle, -1, NULL, 0, NULL, NULL);
+	  lpszTitle = (LPSTR)HeapAlloc(GetProcessHeap(), 0, len + 1);
+	  if (lpszTitle)
+	    WideCharToMultiByte(CP_ACP, 0, lpbi->lpszTitle, -1, lpszTitle, len, NULL, NULL);
+	}
+
+	bi.hwndOwner      = lpbi->hwndOwner;
+	bi.pidlRoot       = lpbi->pidlRoot;
+	bi.pszDisplayName = szName;
+	bi.lpszTitle      = lpszTitle;
+	bi.ulFlags        = lpbi->ulFlags;
+	bi.lpfn           = lpbi->lpfn;
+	bi.lParam         = lpbi->lParam;
+	bi.iImage         = lpbi->iImage;
+
+	pidl = SHBrowseForFolderA(&bi);
+
+	if (lpszTitle) HeapFree(GetProcessHeap(), 0, lpszTitle);
+	if (pidl)
+	{ lpbi->iImage = bi.iImage;
+	  if (lpbi->pszDisplayName)
+	    MultiByteToWideChar(CP_ACP, 0, szName, -1, lpbi->pszDisplayName, MAX_PATH);
+	}
+	return pidl;
 }

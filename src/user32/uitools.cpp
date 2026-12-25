@@ -11,6 +11,8 @@
  * WINE version: 990923
  */
 
+#include <stdlib.h>
+#include <string.h>
 #include "winuser.h"
 #include "user32.h"
 #include "win32wbase.h"
@@ -18,6 +20,7 @@
 
 #define DBG_LOCALLOG    DBG_uitools
 #include "dbglocal.h"
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 
 /* These tables are used in:
  * UITOOLS_DrawDiagEdge()
@@ -1408,6 +1411,95 @@ static BOOL Paint_DrawStateJam(HDC hdc, UINT opcode,
 
 
 /******************************************************************************
+ * Build the black/white image DrawState needs for an icon without relying on
+ * DrawIcon into a monochrome DC (under PM the transparent part came out black,
+ * which gave disabled toolbar icons a grey box).  White = background, black =
+ * image.  Transparent pixels and pure white pixels become background, like the
+ * colour->mono conversion Windows does.
+ ******************************************************************************/
+static int drawStateTrace = 20;
+static HBITMAP Paint_IconToMono(HDC hdc, HICON hIcon, INT *pcx, INT *pcy)
+{
+    ICONINFO   ii;
+    BITMAP     bm;
+    HBITMAP    hbmMono = 0;
+    INT        w, h, hm, x, y;
+    DWORD     *pCol = NULL, *pMask = NULL;
+    BYTE      *pMono = NULL;
+    INT        monoStride, nTransp = 0, nWhite = 0;
+    struct { BITMAPINFOHEADER h; RGBQUAD c[2]; } bi;
+
+    if(!GetIconInfo(hIcon, &ii)) return 0;
+    if(!GetObjectA(ii.hbmMask, sizeof(bm), &bm)) goto done;
+    w  = bm.bmWidth;
+    hm = bm.bmHeight;                       /* mask height (2*h for mono icons) */
+    h  = ii.hbmColor ? hm : hm / 2;
+    if(w <= 0 || h <= 0) goto done;
+
+    pMask = (DWORD *)malloc(w * hm * 4);
+    pCol  = (DWORD *)malloc(w * h * 4);
+    monoStride = ((w + 31) / 32) * 4;
+    pMono = (BYTE *)malloc(monoStride * h);
+    if(!pMask || !pCol || !pMono) goto done;
+
+    memset(&bi, 0, sizeof(bi));
+    bi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bi.h.biWidth = w;
+    bi.h.biHeight = hm;                     /* bottom-up */
+    bi.h.biPlanes = 1;
+    bi.h.biBitCount = 32;
+    bi.h.biCompression = BI_RGB;
+    if(!GetDIBits(hdc, ii.hbmMask, 0, hm, pMask, (BITMAPINFO *)&bi, DIB_RGB_COLORS)) goto done;
+    if(ii.hbmColor) {
+        bi.h.biHeight = h;
+        bi.h.biBitCount = 32;
+        bi.h.biClrUsed = 0;
+        if(!GetDIBits(hdc, ii.hbmColor, 0, h, pCol, (BITMAPINFO *)&bi, DIB_RGB_COLORS)) goto done;
+    }
+
+    memset(pMono, 0, monoStride * h);
+    for(y = 0; y < h; y++) {                /* y = top-down row */
+        DWORD *mrow = pMask + (hm - 1 - y) * w;            /* AND mask row */
+        DWORD *crow = ii.hbmColor ? pCol + (h - 1 - y) * w /* colour row */
+                                  : pMask + (h - 1 - y) * w; /* XOR half (bottom-up) */
+        BYTE  *orow = pMono + (h - 1 - y) * monoStride;    /* bottom-up 1bpp */
+        for(x = 0; x < w; x++) {
+            DWORD m = mrow[x] & 0xFFFFFF, c = crow[x] & 0xFFFFFF;
+            BOOL  white;
+            if(m) { white = TRUE; nTransp++; }  /* transparent */
+            else  white = ((c & 0xF8) == 0xF8) && ((c & 0xF800) == 0xF800) && ((c & 0xF80000) == 0xF80000);
+            if(white) { orow[x >> 3] |= (BYTE)(0x80 >> (x & 7)); nWhite++; }
+        }
+    }
+
+    hbmMono = CreateBitmap(w, h, 1, 1, NULL);
+    if(hbmMono) {
+        bi.h.biHeight = h;
+        bi.h.biBitCount = 1;
+        bi.h.biClrUsed = 2;
+        bi.c[0].rgbBlue = bi.c[0].rgbGreen = bi.c[0].rgbRed = 0;
+        bi.c[1].rgbBlue = bi.c[1].rgbGreen = bi.c[1].rgbRed = 255;
+        if(!SetDIBits(hdc, hbmMono, 0, h, pMono, (BITMAPINFO *)&bi, DIB_RGB_COLORS)) {
+            DeleteObject(hbmMono);
+            hbmMono = 0;
+        }
+    }
+    if(hbmMono) { *pcx = w; *pcy = h; }
+    if(drawStateTrace > 0) {
+        drawStateTrace--;
+        OdinTraceExt("USR-drawstate-icon", ((DWORD)w << 24) | ((h & 0xFF) << 16) | (hbmMono ? 0 : 0x8000), (nTransp << 16) | (nWhite & 0xFFFF));
+    }
+
+done:
+    if(pMask) free(pMask);
+    if(pCol)  free(pCol);
+    if(pMono) free(pMono);
+    if(ii.hbmMask)  DeleteObject(ii.hbmMask);
+    if(ii.hbmColor) DeleteObject(ii.hbmColor);
+    return hbmMono;
+}
+
+/******************************************************************************
  *
  * This function is used by both DrawStateA and DrawStateW. The code is directly
  * borrowed from Wine
@@ -1418,7 +1510,7 @@ BOOL Paint_DrawState (HDC hdc, HBRUSH hbr, DRAWSTATEPROC func, LPARAM lp, WPARAM
 {
     HBITMAP hbm, hbmsave;
     HFONT hfsave;
-    HBRUSH hbsave;
+    HBRUSH hbsave, hbrtmp;
     HDC memdc;
     RECT rc;
     UINT dtflags = DT_NOCLIP;
@@ -1497,48 +1589,88 @@ BOOL Paint_DrawState (HDC hdc, HBRUSH hbr, DRAWSTATEPROC func, LPARAM lp, WPARAM
     fg = SetTextColor(hdc, RGB(0, 0, 0));
     bg = SetBkColor(hdc, RGB(255, 255, 255));
     hbm = (HBITMAP)NULL; hbmsave = (HBITMAP)NULL;
-    memdc = (HDC)NULL; hbsave = (HBRUSH)NULL;
+    memdc = (HDC)NULL; hbsave = (HBRUSH)NULL; hbrtmp = (HBRUSH)NULL;
     retval = FALSE; /* assume failure */
 
     /* From here on we must use "goto cleanup" when something goes wrong */
-    hbm     = CreateBitmap(cx, cy, 1, 1, NULL);
-    if(!hbm) goto cleanup;
-    memdc   = CreateCompatibleDC(hdc);
-    if(!memdc) goto cleanup;
-    hbmsave = (HBITMAP)SelectObject(memdc, hbm);
-    if(!hbmsave) goto cleanup;
-    rc.left = rc.top = 0;
-    rc.right = cx;
-    rc.bottom = cy;
-    if(!FillRect(memdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH))) goto cleanup;
-    SetBkColor(memdc, RGB(255, 255, 255));
-    SetTextColor(memdc, RGB(0, 0, 0));
-    hfsave  = (HFONT)SelectObject(memdc, GetCurrentObject(hdc, OBJ_FONT));
-    if(!hfsave && (opcode == DST_TEXT || opcode == DST_PREFIXTEXT)) goto cleanup;
-    tmp = Paint_DrawStateJam(memdc, opcode, func, lp, len, &rc, dtflags, unicode);
-    if(hfsave) SelectObject(memdc, hfsave);
-    if(!tmp) goto cleanup;
+    if(opcode == DST_ICON) {
+        INT icx = cx, icy = cy;
+        hbm = Paint_IconToMono(hdc, (HICON)lp, &icx, &icy);
+        if(hbm) {
+            /* draw the icon in its real size unless the caller asked for less */
+            if(icx < cx) cx = icx;
+            if(icy < cy) cy = icy;
+        }
+    }
+    if(hbm) {
+        memdc = CreateCompatibleDC(hdc);
+        if(!memdc) goto cleanup;
+        hbmsave = (HBITMAP)SelectObject(memdc, hbm);
+        if(!hbmsave) goto cleanup;
+        SetBkColor(memdc, RGB(255, 255, 255));
+        SetTextColor(memdc, RGB(0, 0, 0));
+    }
+    else {
+        hbm     = CreateBitmap(cx, cy, 1, 1, NULL);
+        if(!hbm) goto cleanup;
+        memdc   = CreateCompatibleDC(hdc);
+        if(!memdc) goto cleanup;
+        hbmsave = (HBITMAP)SelectObject(memdc, hbm);
+        if(!hbmsave) goto cleanup;
+        rc.left = rc.top = 0;
+        rc.right = cx;
+        rc.bottom = cy;
+        if(!FillRect(memdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH))) goto cleanup;
+        SetBkColor(memdc, RGB(255, 255, 255));
+        SetTextColor(memdc, RGB(0, 0, 0));
+        hfsave  = (HFONT)SelectObject(memdc, GetCurrentObject(hdc, OBJ_FONT));
+        if(!hfsave && (opcode == DST_TEXT || opcode == DST_PREFIXTEXT)) goto cleanup;
+        tmp = Paint_DrawStateJam(memdc, opcode, func, lp, len, &rc, dtflags, unicode);
+        if(hfsave) SelectObject(memdc, hfsave);
+        if(!tmp) goto cleanup;
+    }
 
-    /* These states cause the image to be dithered */
-    if(flags & (DSS_UNION|DSS_DISABLED))
+    /* DSS_UNION dithers the image */
+    if(flags & DSS_UNION)
     {
         hbsave = (HBRUSH)SelectObject(memdc,GetPattern55AABrush());
         if(!hbsave) goto cleanup;
         tmp = PatBlt(memdc, 0, 0, cx, cy, 0x00FA0089);
-        if(hbsave) SelectObject(memdc, hbsave);
+        SelectObject(memdc, hbsave);
+        hbsave = (HBRUSH)NULL;
         if(!tmp) goto cleanup;
     }
 
-    hbsave = (HBRUSH)SelectObject(hdc, hbr ? hbr : GetStockObject(WHITE_BRUSH));
+    /* DSS_DISABLED: embossed look like Windows - highlight shifted by one
+       pixel, then the shadow on top. DSS_DEFAULT: dark shadow shifted. */
+    if(flags & (DSS_DISABLED|DSS_DEFAULT))
+    {
+        hbrtmp = CreateSolidBrush(GetSysColor((flags & DSS_DISABLED) ? COLOR_3DHILIGHT : COLOR_3DSHADOW));
+        if(!hbrtmp) goto cleanup;
+        hbsave = (HBRUSH)SelectObject(hdc, hbrtmp);
+        if(!hbsave) goto cleanup;
+        tmp = BitBlt(hdc, x+1, y+1, cx, cy, memdc, 0, 0, 0x00B8074A);
+        SelectObject(hdc, hbsave);
+        hbsave = (HBRUSH)NULL;
+        DeleteObject(hbrtmp);
+        hbrtmp = (HBRUSH)NULL;
+        if(!tmp) goto cleanup;
+    }
+
+    if(flags & DSS_DISABLED)
+    {
+        hbr = hbrtmp = CreateSolidBrush(GetSysColor(COLOR_3DSHADOW));
+        if(!hbrtmp) goto cleanup;
+    }
+    else if(!hbr)
+    {
+        hbr = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    }
+
+    hbsave = (HBRUSH)SelectObject(hdc, hbr);
     if(!hbsave) goto cleanup;
 
     if(!BitBlt(hdc, x, y, cx, cy, memdc, 0, 0, 0x00B8074A)) goto cleanup;
-
-    /* DSS_DEFAULT makes the image boldface */
-    if(flags & DSS_DEFAULT)
-    {
-        if(!BitBlt(hdc, x+1, y, cx, cy, memdc, 0, 0, 0x00B8074A)) goto cleanup;
-    }
 
     retval = TRUE; /* We succeeded */
 
@@ -1550,6 +1682,7 @@ cleanup:
     if(hbmsave) SelectObject(memdc, hbmsave);
     if(hbm)     DeleteObject(hbm);
     if(memdc)   DeleteDC(memdc);
+    if(hbrtmp)  DeleteObject(hbrtmp);
 
     return retval;
 }
@@ -1654,6 +1787,14 @@ BOOL WIN32API DrawIcon( HDC hDC, int X, int Y, HICON  hIcon)
   COLORREF oldFg,oldBg;
 
   dprintf(("USER32:  DrawIcon\n"));
+  {
+    static int nDITrace = 0;
+    if(nDITrace < 300) {
+      nDITrace++;
+      OdinTraceExt("USR-drawicon", (DWORD)hDC, (DWORD)hIcon);
+      OdinTraceExt("USR-drawicon-xy", ((DWORD)X << 16) | (Y & 0xFFFF), 0);
+    }
+  }
 
   if (!hDC || !hIcon)
   {
@@ -1702,8 +1843,20 @@ BOOL WIN32API DrawIconEx(HDC hdc, int xLeft, int yTop, HICON hIcon,
   INT oldStretchMode;
 
   dprintf(("USER32:  DrawIconEx"));
+  {
+    static int nDIXTrace = 0;
+    if(nDIXTrace < 300) {
+      nDIXTrace++;
+      OdinTraceExt("USR-drawiconex", (DWORD)hdc, (DWORD)hIcon);
+      OdinTraceExt("USR-drawiconex-sz", ((DWORD)cxWidth << 16) | (cyWidth & 0xFFFF), diFlags);
+    }
+  }
 
   //CB: istepIfAniCur, DI_COMPAT ignored
+
+  //Patch 734: neither DI_MASK nor DI_IMAGE means a normal icon. Excel XP draws the
+  //document icon in its menu bar with diFlags = 0, the place stayed empty.
+  if (!(diFlags & DI_NORMAL)) diFlags |= DI_NORMAL;
 
   if (!hdc || !hIcon)
   {
@@ -1770,8 +1923,9 @@ BOOL WIN32API DrawIconEx(HDC hdc, int xLeft, int yTop, HICON hIcon,
     BitBlt(hdc,xLeft,yTop,cxWidth,cyWidth,hBmpDC,0,0,SRCCOPY);
     SelectObject(hMemDC,oldBmp);
     DeleteDC(hMemDC);
-    SetTextColor(hdc,oldFg);
-    SetBkColor(hdc,oldBg);
+    //the colors were changed in hBmpDC, hdc keeps its own (patch 734)
+    SetTextColor(hBmpDC,oldFg);
+    SetBkColor(hBmpDC,oldBg);
     SetStretchBltMode(hBmpDC,oldStretchMode);
     SelectObject(hBmpDC,oldMemBmp);
     DeleteDC(hBmpDC);

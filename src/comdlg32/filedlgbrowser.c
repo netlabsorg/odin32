@@ -408,6 +408,13 @@ HRESULT WINAPI IShellBrowserImpl_BrowseObject(IShellBrowser *iface,
     if (bViewHasFocus)
       SetFocus(fodInfos->ShellInfos.hwndView);
 
+#ifdef __WIN32OS2__
+    /* the hook learns about every folder change (the first one, while the
+       dialog is being set up, is sent after CDN_INITDONE by the dialog) */
+    if (IsWindowVisible(This->hwndOwner))
+      SendCustomDlgNotificationMessage(This->hwndOwner, CDN_FOLDERCHANGE);
+#endif
+
     return hRes; 
 error:
     ERR("Failed with error 0x%08lx\n", hRes);

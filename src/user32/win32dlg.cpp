@@ -31,7 +31,73 @@
 
 #define DBG_LOCALLOG    DBG_win32dlg
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
 #include "dbglocal.h"
+#include <win/options.h>
+
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+/* Windows dialog units for programs that lay out their dialogs on fixed size bitmaps
+ * (FS95: the buttons must land on the panel of the background picture).
+ * Odin replaces "MS Sans Serif" by an OS/2 font that is wider and higher, so the
+ * dialog units, and with them all control positions, grow. For the programs listed
+ * here the dialog units are those Windows has for the font instead:
+ *   built in:  FLTSIM95.EXE
+ *   ODIN.INI   [ODINSYSTEM] WinDialogUnits=EXE1.EXE,EXE2.EXE   (or ALL, or NONE)  */
+int dlgWinUnits(void)
+{
+    static int on = -1;
+    char list[512], exe[260], *name, *p;
+    int  n;
+
+    if(on >= 0) return on;
+    on = 0;
+    n = GetModuleFileNameA(0, exe, sizeof(exe));
+    if(n <= 0) return on;
+    exe[sizeof(exe) - 1] = 0;
+    name = exe;
+    for(p = exe; *p; p++) if(*p == '\\' || *p == '/' || *p == ':') name = p + 1;
+    strupr(name);
+    PROFILE_GetOdinIniString(ODINSYSTEM_SECTION, "WinDialogUnits", "", list, sizeof(list));
+    strupr(list);
+    if(!strcmp(list, "NONE")) return on;
+    if(!strcmp(list, "ALL") || !strcmp(name, "FLTSIM95.EXE")) on = 1;
+    else {
+        for(p = strtok(list, ",; "); p; p = strtok(NULL, ",; "))
+            if(!strcmp(p, name)) { on = 1; break; }
+    }
+    if(on) OdinTraceExt("DLG-winunits-on", 0, 0);
+    return on;
+}
+
+/* face name (unicode) equals name (upper case ASCII) */
+static int dlgIsFace(LPCWSTR face, const char *name)
+{
+    int i;
+    if(!face) return 0;
+    for(i = 0; name[i]; i++) {
+        WCHAR c = face[i];
+        if(c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if(c != (WCHAR)name[i]) return 0;
+    }
+    return face[i] == 0;
+}
+
+/* face name (unicode) is one of the Windows dialog fonts */
+static int dlgIsWinDlgFont(LPCWSTR face)
+{
+    static const char *names[] = { "MS SANS SERIF", "MS SHELL DLG", "MS SHELL DLG 2", "HELV", NULL };
+    char a[40];
+    int  i;
+
+    if(!face) return 0;
+    for(i = 0; face[i] && i < (int)sizeof(a) - 1; i++)
+        a[i] = (face[i] < 128) ? (char)face[i] : '?';
+    a[i] = 0;
+    strupr(a);
+    for(i = 0; names[i]; i++) if(!strcmp(a, names[i])) return 1;
+    return 0;
+}
 
 #define DEFAULT_DLGFONT "9.WarpSans"
 
@@ -58,6 +124,7 @@ Win32Dialog::Win32Dialog(HINSTANCE hInst, LPCSTR dlgTemplate, HWND owner,
     idResult     = 0;
     dialogFlags  = 0;
     fDialogInit  = FALSE;
+    fDlgProcEnabled = FALSE;
     memset(&dlgInfo, 0, sizeof(dlgInfo));
 
     dprintf(("********* CREATE DIALOG ************"));
@@ -99,6 +166,18 @@ Win32Dialog::Win32Dialog(HINSTANCE hInst, LPCSTR dlgTemplate, HWND owner,
             pixels = dlgInfo.pointSize * GetDeviceCaps(hdc, LOGPIXELSY)/72;
             ReleaseDC(0, hdc);
         }
+        int winUnits = dlgWinUnits() && dlgIsWinDlgFont((LPCWSTR)dlgInfo.faceName);
+        {
+            static int cnt = 0;
+            char fa[40];
+            int  k;
+            LPCWSTR fw = (LPCWSTR)dlgInfo.faceName;
+            for(k = 0; fw && fw[k] && k < 39; k++) fa[k] = (fw[k] < 128) ? (char)fw[k] : '?';
+            fa[k] = 0;
+            if(cnt++ < 40) OdinTraceStrExt("DLG-font", fa, (short)dlgInfo.pointSize, (pixels << 16) | winUnits);
+        }
+        if (winUnits && ((short)dlgInfo.pointSize) > 0)
+            pixels = (dlgInfo.pointSize * 96 + 36) / 72;    /* laid out for 96 dpi */
 
         hUserFont = CreateFontW(-pixels, 0, 0, 0,
                             dlgInfo.weight, dlgInfo.italic, FALSE,
@@ -111,6 +190,33 @@ Win32Dialog::Win32Dialog(HINSTANCE hInst, LPCSTR dlgTemplate, HWND owner,
             xUnit = charSize.cx;
             yUnit = charSize.cy;
         }
+        /* Windows: MS Sans Serif 8 pt (11 pixels at 96 dpi) gives 6 x 13 */
+        if (winUnits && pixels > 0)
+        {
+            OdinTraceExt("DLG-winunits", (xUnit << 16) | yUnit, pixels);
+            xUnit = (6 * pixels + 5) / 11;
+            yUnit = (13 * pixels + 5) / 11;
+            if (xUnit < 1) xUnit = 1;
+            if (yUnit < 1) yUnit = 1;
+        }
+        /* Windows: TrueType Courier New (FS95 uses 5 pt): average width 0.6 em,
+           height (ascent + descent) 1.133 em; the OS/2 replacement font differs */
+        else if (dlgWinUnits() && pixels > 0 && dlgIsFace((LPCWSTR)dlgInfo.faceName, "COURIER NEW"))
+        {
+            int ox = xUnit, oy = yUnit;
+            xUnit = (pixels * 6 + 5) / 10;
+            yUnit = (pixels * 1133 + 500) / 1000;
+            if (xUnit < 1) xUnit = 1;
+            if (yUnit < 1) yUnit = 1;
+            OdinTraceExt("DLG-winunits-courier", (ox << 16) | oy, (xUnit << 16) | yUnit);
+        }
+    }
+    else if (dlgWinUnits())
+    {
+        /* Windows system font: 8 x 16 at 96 dpi */
+        OdinTraceExt("DLG-winunits-sys", (xUnit << 16) | yUnit, 0);
+        xUnit = 8;
+        yUnit = 16;
     }
 
     //Set help id
@@ -244,6 +350,13 @@ ULONG Win32Dialog::MsgCreate(HWND hwndOS2)
         dprintf(("********* DIALOG CREATION FAILED! (main dialog window) ************"));
         return FALSE;
     }
+
+    //Windows (and Wine) only install the dialog procedure after the dialog window
+    //has been created. Messages sent during window creation (WM_GETMINMAXINFO,
+    //WM_SIZE, WM_MOVE, ...) therefore never reach it before WM_INITDIALOG.
+    //Applications that attach their per-dialog data in WM_INITDIALOG
+    //(e.g. Papyrus) fail otherwise.
+    fDlgProcEnabled = TRUE;
 
     if(!isUnicode) {
         if(cs->lpszName) FreeAsciiString((LPSTR)cs->lpszName);
@@ -929,8 +1042,15 @@ LRESULT Win32Dialog::DefDlgProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
     if(!fDialogInit && Msg == WM_NCCALCSIZE) {
         return DefWindowProcA(Msg, wParam, lParam );
     }
+    //Same for WM_WINDOWPOSCHANGING/CHANGED: Windows does not send them while the
+    //(hidden) dialog is still being created. Papyrus looks up the window id of the
+    //dialog on WM_WINDOWPOSCHANGED and reports "GetWindowLong() unspecific error"
+    //if it has not been attached yet.
+    if(!fDialogInit && (Msg == WM_WINDOWPOSCHANGING || Msg == WM_WINDOWPOSCHANGED)) {
+        return DefWindowProcA(Msg, wParam, lParam );
+    }
 
-    if (Win32DlgProc) {      /* Call dialog procedure */
+    if (Win32DlgProc && fDlgProcEnabled) {      /* Call dialog procedure */
         result = CallWindowProcA((WNDPROC)Win32DlgProc, getWindowHandle(), Msg, wParam, lParam);
     }
 
@@ -983,8 +1103,15 @@ LRESULT Win32Dialog::DefDlgProcW(UINT Msg, WPARAM wParam, LPARAM lParam)
     if(!fDialogInit && Msg == WM_NCCALCSIZE) {
         return DefWindowProcW(Msg, wParam, lParam );
     }
+    //Same for WM_WINDOWPOSCHANGING/CHANGED: Windows does not send them while the
+    //(hidden) dialog is still being created. Papyrus looks up the window id of the
+    //dialog on WM_WINDOWPOSCHANGED and reports "GetWindowLong() unspecific error"
+    //if it has not been attached yet.
+    if(!fDialogInit && (Msg == WM_WINDOWPOSCHANGING || Msg == WM_WINDOWPOSCHANGED)) {
+        return DefWindowProcW(Msg, wParam, lParam );
+    }
 
-    if (Win32DlgProc) {      /* Call dialog procedure */
+    if (Win32DlgProc && fDlgProcEnabled) {      /* Call dialog procedure */
         result = CallWindowProcW((WNDPROC)Win32DlgProc, getWindowHandle(), Msg, wParam, lParam);
     }
 
@@ -1208,15 +1335,18 @@ LONG Win32Dialog::SetWindowLong(int index, ULONG value, BOOL fUnicode)
         }
         oldval = (LONG)WINPROC_GetProc((HWINDOWPROC)Win32DlgProc, (fUnicode) ? WIN_PROC_32W : WIN_PROC_32A);
         WINPROC_SetProc((HWINDOWPROC *)&Win32DlgProc, (WNDPROC)value, type, WIN_PROC_WINDOW);
+        SetLastError(ERROR_SUCCESS);
         return oldval;
     }
     case DWL_MSGRESULT:
         oldval = msgResult;
         msgResult = value;
+        SetLastError(ERROR_SUCCESS);
         return oldval;
     case DWL_USER:
         oldval = userDlgData;
         userDlgData = value;
+        SetLastError(ERROR_SUCCESS);
         return oldval;
     default:
         return Win32BaseWindow::SetWindowLong(index, value, fUnicode);
@@ -1230,10 +1360,15 @@ ULONG Win32Dialog::GetWindowLong(int index, BOOL fUnicode)
     switch(index)
     {
     case DWL_DLGPROC:
+        SetLastError(ERROR_SUCCESS);
         return (ULONG)WINPROC_GetProc((HWINDOWPROC)Win32DlgProc, (fUnicode) ? WIN_PROC_32W : WIN_PROC_32A);
     case DWL_MSGRESULT:
+        SetLastError(ERROR_SUCCESS);
         return msgResult;
     case DWL_USER:
+        //Papyrus checks GetLastError after GetWindowLong; a value of 0 with
+        //a stale error code was reported as an "unspecific error"
+        SetLastError(ERROR_SUCCESS);
         return userDlgData;
     default:
         return Win32BaseWindow::GetWindowLong(index, fUnicode);

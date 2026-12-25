@@ -391,3 +391,4 @@ EXPORTS
 
     "_GetPMQueueName@12"                                        @1221 NONAME
     GdiAlphaBlend              = "_GdiAlphaBlend@44"        @1222
+    OdinGetRealizedPalette         = "_OdinGetRealizedPalette@4"  @1224

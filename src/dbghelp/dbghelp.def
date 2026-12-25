@@ -6,3 +6,8 @@ EXPORTS
 
  ImageNtHeader                  = "_ImageNtHeader@4"   @1
  SymFromAddr                    = "_SymFromAddr@20"   @5
+ SymInitialize                  = "_SymInitialize@12"   @6
+ SymRefreshModuleList           = "_SymRefreshModuleList@4"   @7
+ SymCleanup                     = "_SymCleanup@4"   @8
+ SymGetSymFromAddr64            = "_SymGetSymFromAddr64@20"   @9
+ SymGetLineFromAddr64           = "_SymGetLineFromAddr64@20"   @10

@@ -918,6 +918,23 @@ end:
   return hr;
 }
 
+void OdinNoServerName731(REFCLSID rclsid, char *name);
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+/* 731: a program that was started as a COM server cannot offer its class (no
+ * marshalling for it). Tell the client with a named event, it would wait for the
+ * pipe for hours otherwise (Word and AGENTSVR.EXE, the Office Assistant). The
+ * event lives as long as this process. */
+static DWORD NoServer731(RegisteredClass *newClass, DWORD step, HRESULT hres)
+{
+    char name[80];
+
+    OdinNoServerName731(&newClass->classIdentifier, name);
+    OdinTraceExt("COM731-noserver", step, (DWORD)hres);
+    CreateEventA(NULL, TRUE, TRUE, name);
+    return (DWORD)hres;
+}
+
 static DWORD WINAPI
 _LocalServerThread(LPVOID param) {
     HANDLE		hPipe;
@@ -938,20 +955,20 @@ _LocalServerThread(LPVOID param) {
     WINE_StringFromCLSID(&newClass->classIdentifier,pipefn+strlen(PIPEPREF));
 
     hres = IUnknown_QueryInterface(newClass->classObject,&IID_IClassFactory,(LPVOID*)&classfac);
-    if (hres) return hres;
+    if (hres) return NoServer731(newClass,1,hres);
 
     hres = CreateStreamOnHGlobal(0,TRUE,&pStm);
     if (hres) {
 	FIXME("Failed to create stream on hglobal.\n");
-	return hres;
+	return NoServer731(newClass,2,hres);
     }
     hres = CoMarshalInterface(pStm,&IID_IClassFactory,(LPVOID)classfac,0,NULL,0);
     if (hres) {
 	FIXME("CoMarshalInterface failed, %lx!\n",hres);
-	return hres;
+	return NoServer731(newClass,3,hres);
     }
     hres = IStream_Stat(pStm,&ststg,0);
-    if (hres) return hres;
+    if (hres) return NoServer731(newClass,4,hres);
 
     buflen = ststg.cbSize.DUMMYSTRUCTNAME_DOT LowPart;
     buffer = HeapAlloc(GetProcessHeap(),0,buflen);
@@ -960,12 +977,12 @@ _LocalServerThread(LPVOID param) {
     hres = IStream_Seek(pStm,seekto,SEEK_SET,&newpos);
     if (hres) {
 	FIXME("IStream_Seek failed, %lx\n",hres);
-	return hres;
+	return NoServer731(newClass,5,hres);
     }
     hres = IStream_Read(pStm,buffer,buflen,&res);
     if (hres) {
 	FIXME("Stream Read failed, %lx\n",hres);
-	return hres;
+	return NoServer731(newClass,6,hres);
     }
     IStream_Release(pStm);
 
@@ -982,7 +999,7 @@ _LocalServerThread(LPVOID param) {
 	);
 	if (hPipe == INVALID_HANDLE_VALUE) {
 	    FIXME("pipe creation failed for %s, le is %lx\n",pipefn,GetLastError());
-	    return 1;
+	    return NoServer731(newClass,7,GetLastError());
 	}
 	if (!ConnectNamedPipe(hPipe,NULL)) {
 	    ERR("Failure during ConnectNamedPipe %lx, ABORT!\n",GetLastError());
@@ -1230,9 +1247,35 @@ HRESULT WINAPI CoGetClassObject(
 	char keyname[MAX_PATH];
 	char dllpath[MAX_PATH+1];
 
-	sprintf(keyname,"CLSID\\%s\\InprocServer32",xclsid);
+	const CLSID *use668 = rclsid;
+	LONG	regrc;
 
-	if ( compobj_RegReadPath(keyname, NULL, dllpath, sizeof(dllpath)) != ERROR_SUCCESS) {
+	sprintf(keyname,"CLSID\\%s\\InprocServer32",xclsid);
+	regrc = compobj_RegReadPath(keyname, NULL, dllpath, sizeof(dllpath));
+
+	/* Patch 668: Windows always has MSXML 3. If only MSXML 6 is installed, let it stand in for the
+	 * document classes (setup of Office 2010 checks for MSXML 6 but reads its setup.xml files with
+	 * DOMDocument30; the interfaces are the same). An installed MSXML 3 is always used first. */
+	if (regrc != ERROR_SUCCESS) {
+	    static const struct { CLSID from, to; } xml668[] = {
+		/* DOMDocument30, FreeThreadedDOMDocument30 -> 60 */
+		{ {0xF5078F32,0xC551,0x11D3,{0x89,0xB9,0x00,0x00,0xF8,0x1F,0xE2,0x21}},
+		  {0x88D96A05,0xF192,0x11D4,{0xA6,0x5F,0x00,0x40,0x96,0x32,0x51,0xE5}} },
+		{ {0xF5078F33,0xC551,0x11D3,{0x89,0xB9,0x00,0x00,0xF8,0x1F,0xE2,0x21}},
+		  {0x88D96A06,0xF192,0x11D4,{0xA6,0x5F,0x00,0x40,0x96,0x32,0x51,0xE5}} }
+	    };
+	    int k;
+	    for (k = 0; k < sizeof(xml668)/sizeof(xml668[0]); k++) {
+		if (memcmp(rclsid, &xml668[k].from, sizeof(CLSID))) continue;
+		WINE_StringFromCLSID((LPCLSID)&xml668[k].to, xclsid);
+		sprintf(keyname,"CLSID\\%s\\InprocServer32",xclsid);
+		regrc = compobj_RegReadPath(keyname, NULL, dllpath, sizeof(dllpath));
+		if (regrc == ERROR_SUCCESS) use668 = &xml668[k].to;
+		break;
+	    }
+	}
+
+	if (regrc != ERROR_SUCCESS) {
 	    /* failure: CLSID is not found in registry */
 	    WARN("class %s not registred\n", xclsid);
             hres = REGDB_E_CLASSNOTREG;
@@ -1249,7 +1292,7 @@ HRESULT WINAPI CoGetClassObject(
 	  } else {
 	    /* OK: get the ClassObject */
 	    COMPOBJ_DLLList_Add( hLibrary );
-	    return DllGetClassObject(rclsid, iid, ppv);
+	    return DllGetClassObject(use668, iid, ppv);
 	  }
 	}
     }
@@ -1275,6 +1318,27 @@ HRESULT WINAPI CoGetClassObject(
  * Resumes classobjects registered with REGCLS suspended
  */
 HRESULT WINAPI CoResumeClassObjects(void)
+{
+	FIXME("\n");
+	return S_OK;
+}
+
+/***********************************************************************
+ *        CoSuspendClassObjects (patch 642, PDF-XChange Viewer)
+ *
+ * No other process can activate class objects of this one: nothing to suspend
+ */
+HRESULT WINAPI CoSuspendClassObjects(void)
+{
+	return S_OK;
+}
+
+/***********************************************************************
+ *        CoRegisterPSClsid (patch 642, PDF-XChange Viewer)
+ *
+ * Accepted but not remembered, see CoGetPSClsid
+ */
+HRESULT WINAPI CoRegisterPSClsid(REFIID riid, REFCLSID rclsid)
 {
 	FIXME("\n");
 	return S_OK;

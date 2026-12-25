@@ -37,6 +37,9 @@ BOOL  OSLibDisablePopups();
 #define TIB_STACKLOW    1
 
 ULONG OSLibGetTIB(int tiboff);
+ULONG OSLibFiberStackAlloc(ULONG size);
+void  OSLibFiberStackFree(ULONG p);
+void  OSLibTIBExtendStack(ULONG low, ULONG top);
 
 #define PIB_HMTE        0
 #define PIB_TASKHNDL    PIB_HMTE
@@ -53,6 +56,8 @@ ULONG OSLibAllocThreadLocalMemory(int nrdwords);
 ULONG OSLibWinInitialize();
 ULONG OSLibWinQueryMsgQueue(ULONG hab);
 void  OSLibWinDispatchSentMessages(ULONG hab);
+int   OSLibWinDispatchSentMessagesIfAny(ULONG hab);   //patch 316: 1 if a sent message was waiting
+ULONG OSLibCurrentTid(void);
 ULONG OSLibWinSetCp(ULONG hmq, ULONG codepage);
 
 //#define CTRY_NONE                        0

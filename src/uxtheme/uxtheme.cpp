@@ -433,6 +433,92 @@ HRESULT WIN32API CloseThemeData(
 }
 
 
+/*
+ * Patch 635: push buttons of LibreOffice, in the current colours.
+ * Without a theme LibreOffice paints a flat button (start window) with whatever fill colour the
+ * window has at that moment, normally white (vcl/source/window/decoview.cxx, ImplDrawButton): white
+ * text on white with dark system colours. With a theme for buttons it leaves flat buttons alone and lets
+ * the theme draw the others. So there is a theme with exactly one part, the push button; check boxes
+ * and the like answer "not drawn" and LibreOffice paints them itself as before.
+ */
+static char themeClass631 = 0;          // first letter of the class opened last
+static BOOL darkMode631 = FALSE;        // LibreOffice runs in dark mode (it asked for the colours)
+
+#define THEME_BUTTON635   ((HTHEME)0x00630635)
+#define BUTTON635_PUSH    1             // BP_PUSHBUTTON; states 1 normal, 2 hot, 3 pressed, 4 disabled, 5 default
+
+/*
+ * Patch 639: menu bar and tool bars of LibreOffice with dark colours. Without a theme they get a gradient
+ * from the dialog colour to nearly white, whatever the colours are (vcl, StyleSettings::GetFaceGradientColor):
+ * light text on light ground. With dark colours, and only then, there are also themes for "Rebar" (ground
+ * of menu bar and tool bars: dialog colour) and "Toolbar" (its buttons).
+ */
+#define THEME_BAR639      ((HTHEME)0x00639001)
+#define THEME_TOOL639     ((HTHEME)0x00639002)
+#define TOOL639_BUTTON    1             // TP_BUTTON; states 1 normal, 2 hot, 3 pressed, 4 disabled, 5 checked, 6 hot+checked
+
+static BOOL isLibreOffice631(void);     // below
+
+static BOOL isTheme635(HTHEME h) { return h == THEME_BUTTON635 || h == THEME_BAR639 || h == THEME_TOOL639; }
+
+static BOOL isClass635(LPCWSTR list, const char *name)
+{
+    int i;
+    for(i = 0; name[i] && list[i] == (WCHAR)name[i]; i++) ;
+    return !name[i] && !list[i];
+}
+
+static int brightness639(COLORREF c)
+{
+    return (GetRValue(c) * 30 + GetGValue(c) * 59 + GetBValue(c) * 11) / 100;
+}
+static BOOL darkColors639(void)
+{
+    int face = brightness639(GetSysColor(COLOR_BTNFACE));
+    return darkMode631 || (face < 110 && face < brightness639(GetSysColor(COLOR_BTNTEXT)));
+}
+
+static BYTE mix635(BYTE a, BYTE b, int percent) { return (BYTE)(a + ((int)b - a) * percent / 100); }
+static COLORREF mixColor635(COLORREF a, COLORREF b, int percent)
+{
+    return RGB(mix635(GetRValue(a), GetRValue(b), percent), mix635(GetGValue(a), GetGValue(b), percent),
+               mix635(GetBValue(a), GetBValue(b), percent));
+}
+static void fill635(HDC hdc, int l, int t, int r, int b, HBRUSH brush)
+{
+    RECT rc;
+    if(r <= l || b <= t) return;
+    rc.left = l; rc.top = t; rc.right = r; rc.bottom = b;
+    FillRect(hdc, &rc, brush);
+}
+
+static void drawPushButton635(HDC hdc, int iStateId, const RECT *prc)
+{
+    const int l = prc->left, t = prc->top, r = prc->right, b = prc->bottom;
+    COLORREF face = darkMode631 ? RGB(0x33, 0x33, 0x33) : GetSysColor(COLOR_BTNFACE);
+    COLORREF text = darkMode631 ? RGB(0xF0, 0xF0, 0xF0) : GetSysColor(COLOR_BTNTEXT);
+    COLORREF mark = GetSysColor(COLOR_HIGHLIGHT);
+    COLORREF frame;
+    HBRUSH   brush;
+
+    if(r - l < 3 || b - t < 3) return;
+    //the text colour is always the far end of the scale: works for light and dark colours alike
+    if(iStateId == 2)      face = mixColor635(face, text, 8);
+    else if(iStateId == 3) face = mixColor635(face, text, 20);
+    frame = mixColor635(face, text, iStateId == 4 ? 15 : 40);
+    if(iStateId == 5)      frame = mixColor635(mark, text, 25);
+
+    brush = CreateSolidBrush(frame);    //frame without the corner points
+    fill635(hdc, l + 1, t, r - 1, t + 1, brush);
+    fill635(hdc, l + 1, b - 1, r - 1, b, brush);
+    fill635(hdc, l, t + 1, l + 1, b - 1, brush);
+    fill635(hdc, r - 1, t + 1, r, b - 1, brush);
+    DeleteObject(brush);
+    brush = CreateSolidBrush(face);
+    fill635(hdc, l + 1, t + 1, r - 1, b - 1, brush);
+    DeleteObject(brush);
+}
+
 /**
  *
  * @returns
@@ -462,6 +548,22 @@ HRESULT WIN32API DrawThemeBackground(
              iStateId,
              pRect,
              pClipRect));
+    if(hTheme == THEME_BUTTON635) {
+        if(iPartId != BUTTON635_PUSH || !pRect) return E_NOTIMPL;
+        drawPushButton635(hdc, iStateId, pRect);
+    }
+    else if(hTheme == THEME_BAR639) {
+        HBRUSH brush;
+        if(!pRect) return E_NOTIMPL;
+        brush = CreateSolidBrush(darkMode631 ? RGB(0x20, 0x20, 0x20) : GetSysColor(COLOR_BTNFACE));
+        fill635(hdc, pRect->left, pRect->top, pRect->right, pRect->bottom, brush);
+        DeleteObject(brush);
+    }
+    else if(hTheme == THEME_TOOL639) {
+        if(iPartId != TOOL639_BUTTON || !pRect) return E_NOTIMPL;
+        if(iStateId != 1)
+            drawPushButton635(hdc, (iStateId == 2 || iStateId == 4) ? 2 : 3, pRect);
+    }
     return S_OK;
 }
 
@@ -823,6 +925,47 @@ HRESULT WIN32API GetThemeBool(
 }
 
 
+/*
+ * Patch 631: dark colours for LibreOffice.
+ * LibreOffice in dark mode takes its window colours from the Windows theme (vcl/win/window/salframe.cxx,
+ * UpdateSettings: OpenThemeData + GetThemeColor) and uses whatever is returned without a check. It does
+ * so only in dark mode. There is still no theme here (except the push button, patch 635) and IsThemeActive is
+ * FALSE, so LibreOffice goes on drawing the controls itself, just with these colours.
+ */
+
+static BOOL isLibreOffice631(void)
+{
+    static int is = -1;
+    if(is < 0) {
+        static const char bin[] = "\\soffice.bin";
+        char exe[300];
+        int  n = (int)GetModuleFileNameA(NULL, exe, sizeof(exe) - 1), l = sizeof(bin) - 1;
+        is = 0;
+        if(n > l && n < (int)sizeof(exe)) {
+            is = 1;
+            for(int i = 0; i < l && is; i++) {
+                char c = exe[n - l + i];
+                if(c >= 'A' && c <= 'Z') c += 32;
+                if(c != bin[i]) is = 0;
+            }
+        }
+    }
+    return is;
+}
+
+static COLORREF darkColor631(int iPropId)
+{
+    switch(iPropId) {
+    case 3802:                          // TMT_FILLCOLOR: windows and dialogs, inactive tabs (Toolbar)
+        return themeClass631 == 'T' ? RGB(0x33, 0x33, 0x33) : RGB(0x20, 0x20, 0x20);
+    case 3803:                          // TMT_TEXTCOLOR
+        return RGB(0xF0, 0xF0, 0xF0);
+    }
+    if(iPropId < 3800)                  // TMT_DKSHADOW3D
+        return RGB(0x10, 0x10, 0x10);
+    return RGB(0x58, 0x58, 0x58);       // TMT_SHADOWCOLOR
+}
+
 /**
  *
  * @returns
@@ -849,6 +992,13 @@ HRESULT WIN32API GetThemeColor(
              iStateId,
              iPropId,
              pColor));
+    if(!pColor)
+        return E_POINTER;
+    if(isLibreOffice631()) {
+        darkMode631 = TRUE;
+        *pColor = darkColor631(iPropId);
+        return S_OK;
+    }
     return S_FALSE;
 }
 
@@ -1137,6 +1287,7 @@ HRESULT WIN32API GetThemePartSize(
              prc,
              eSize,
              psz));
+    if(isTheme635(hTheme)) return E_NOTIMPL;        //patch 639: S_FALSE counts as success, psz is not set
     return S_FALSE;
 }
 
@@ -1639,6 +1790,7 @@ BOOL WIN32API IsThemePartDefined(
              hTheme,
              iPartId,
              iStateId));
+    if(hTheme == THEME_BUTTON635) return iPartId == BUTTON635_PUSH;
     return FALSE;
 }
 
@@ -1660,6 +1812,14 @@ HTHEME OpenThemeData(
              __FUNCTION__,
              hwnd,
              pszClassList));
+    themeClass631 = (pszClassList && pszClassList[0] < 128) ? (char)pszClassList[0] : 0;
+    if(pszClassList && isLibreOffice631()) {
+        if(isClass635(pszClassList, "Button")) return THEME_BUTTON635;      //patch 635
+        if(darkColors639()) {                                               //patch 639
+            if(isClass635(pszClassList, "Rebar"))   return THEME_BAR639;
+            if(isClass635(pszClassList, "Toolbar")) return THEME_TOOL639;
+        }
+    }
     return NULL;
 }
 

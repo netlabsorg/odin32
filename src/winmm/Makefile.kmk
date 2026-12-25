@@ -43,6 +43,8 @@ winmm_SOURCES       = \
     joyos2.cpp \
     waveoutflash.cpp \
     waveoutnull.cpp \
+    mfstub628.cpp \
+    httpstub629.cpp \
     dbglocal.cpp \
     initterm.cpp \
     winmmrsrc.orc

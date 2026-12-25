@@ -37,26 +37,67 @@
 WINE_DEFAULT_DEBUG_CHANNEL(storage);
 
 
+/* 724 (diagnostic): failing stream calls */
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+static int n724s = 0;
+static HRESULT T724s(const char *tag, DWORD b, HRESULT hr)
+{
+    if (hr != S_OK && n724s < 500) { n724s++; OdinTraceExt(tag, (DWORD)hr, b); }
+    return hr;
+}
+static HRESULT WINAPI M724_QueryInterface(IStream *p, REFIID riid, void **ppv)
+{ return T724s("STM724-qi", ((DWORD*)riid)[0], StgStreamImpl_QueryInterface(p, riid, ppv)); }
+static HRESULT WINAPI M724_Read(IStream *p, void *pv, ULONG cb, ULONG *pcb)
+{
+    ULONG   got = 0;
+    HRESULT hr = StgStreamImpl_Read(p, pv, cb, &got);
+    if (pcb) *pcb = got;
+    if (hr == S_OK && got != cb && n724s < 500) { n724s++; OdinTraceExt("STM724-readshort", cb, got); }
+    return T724s("STM724-read", cb, hr);
+}
+static HRESULT WINAPI M724_Write(IStream *p, const void *pv, ULONG cb, ULONG *pcb)
+{
+    ULONG   put = 0;
+    HRESULT hr = StgStreamImpl_Write(p, pv, cb, &put);
+    if (pcb) *pcb = put;
+    if (hr == S_OK && put != cb && n724s < 500) { n724s++; OdinTraceExt("STM724-writeshort", cb, put); }
+    return T724s("STM724-write", cb, hr);
+}
+static HRESULT WINAPI M724_Seek(IStream *p, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n)
+{ return T724s("STM724-seek", o, StgStreamImpl_Seek(p, d, o, n)); }
+static HRESULT WINAPI M724_SetSize(IStream *p, ULARGE_INTEGER n)
+{ return T724s("STM724-setsize", n.DUMMYSTRUCTNAME_DOT LowPart, StgStreamImpl_SetSize(p, n)); }
+static HRESULT WINAPI M724_CopyTo(IStream *p, IStream *d, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w)
+{ return T724s("STM724-copyto", c.DUMMYSTRUCTNAME_DOT LowPart, StgStreamImpl_CopyTo(p, d, c, r, w)); }
+static HRESULT WINAPI M724_LockRegion(IStream *p, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t)
+{ return T724s("STM724-lock", t, StgStreamImpl_LockRegion(p, o, c, t)); }
+static HRESULT WINAPI M724_UnlockRegion(IStream *p, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t)
+{ return T724s("STM724-unlock", t, StgStreamImpl_UnlockRegion(p, o, c, t)); }
+static HRESULT WINAPI M724_Stat(IStream *p, STATSTG *s, DWORD f)
+{ return T724s("STM724-stat", f, StgStreamImpl_Stat(p, s, f)); }
+static HRESULT WINAPI M724_Clone(IStream *p, IStream **pp)
+{ return T724s("STM724-clone", 0, StgStreamImpl_Clone(p, pp)); }
+
 /*
  * Virtual function table for the StgStreamImpl class.
  */
 static ICOM_VTABLE(IStream) StgStreamImpl_Vtbl =
 {
     ICOM_MSVTABLE_COMPAT_DummyRTTIVALUE
-    StgStreamImpl_QueryInterface,
+    M724_QueryInterface,
     StgStreamImpl_AddRef,
     StgStreamImpl_Release,
-    StgStreamImpl_Read,
-    StgStreamImpl_Write,
-    StgStreamImpl_Seek,
-    StgStreamImpl_SetSize,
-    StgStreamImpl_CopyTo,
+    M724_Read,
+    M724_Write,
+    M724_Seek,
+    M724_SetSize,
+    M724_CopyTo,
     StgStreamImpl_Commit,
     StgStreamImpl_Revert,
-    StgStreamImpl_LockRegion,
-    StgStreamImpl_UnlockRegion,
-    StgStreamImpl_Stat,
-    StgStreamImpl_Clone
+    M724_LockRegion,
+    M724_UnlockRegion,
+    M724_Stat,
+    M724_Clone
 };
 
 /******************************************************************************
@@ -560,7 +601,18 @@ HRESULT WINAPI StgStreamImpl_Seek(
   }
 
 #ifdef __WIN32OS2__
-  *((LARGE_INTEGER*)plibNewPosition )= RtlpLargeIntegerAdd( (LARGE_INTEGER *)plibNewPosition, &dlibMove );
+  /* ODIN 211: RtlpLargeIntegerAdd (ntdll asm) expects a hidden result pointer,
+   * GCC returns the 8 byte struct in EDX:EAX -> crash in IStream::Seek
+   * (msi.dll reading a storage stream). Add the 64 bit values directly. */
+  {
+    unsigned long long pos = ((unsigned long long)(ULONG)plibNewPosition->DUMMYSTRUCTNAME_DOT HighPart << 32)
+                             | plibNewPosition->DUMMYSTRUCTNAME_DOT LowPart;
+    unsigned long long mov = ((unsigned long long)(ULONG)dlibMove.DUMMYSTRUCTNAME_DOT HighPart << 32)
+                             | dlibMove.DUMMYSTRUCTNAME_DOT LowPart;
+    pos += mov;
+    plibNewPosition->DUMMYSTRUCTNAME_DOT LowPart  = (DWORD)pos;
+    plibNewPosition->DUMMYSTRUCTNAME_DOT HighPart = (DWORD)(pos >> 32);
+  }
 #else
   plibNewPosition->QuadPart = RtlLargeIntegerAdd( plibNewPosition->QuadPart, dlibMove.QuadPart );
 #endif

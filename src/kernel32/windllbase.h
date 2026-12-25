@@ -65,6 +65,9 @@ static  void      attachThreadToAllDlls();
 //Send DLL_THREAD_DETACH message to all dlls for thread that's about to die
 static  void      detachThreadFromAllDlls();
 
+//Patch 630: does the work of both without holding the dll list lock
+static  void      threadCalls630(BOOL fAttach);
+
 //Send DLL_PROCESS_DETACH message to all dlls for process that's about to end
 static  void      detachProcessFromAllDlls();
 
@@ -108,6 +111,7 @@ virtual BOOL      isLxDll() const = 0;
 virtual BOOL      isDll();
 
 static  void      renameDll(char *dllname, BOOL fWinToOS2=TRUE);
+static  BOOL      mapApiSet(const char *dllname, char *target, int cbTarget);
 static  void      setDefaultRenaming();
 
 static  Win32DllBase *findModule(char *dllname, BOOL fRenameFirst = FALSE);

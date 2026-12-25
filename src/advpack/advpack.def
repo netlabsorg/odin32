@@ -1,0 +1,87 @@
+; Odin32 ADVPACK.DLL (port of Wine advpack)
+;
+LIBRARY ADVPACK INITINSTANCE TERMINSTANCE
+DESCRIPTION 'Odin32 System DLL - AdvPack'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+  AddDelBackupEntryA           = "_AddDelBackupEntryA@16"  @1
+  AddDelBackupEntryW           = "_AddDelBackupEntryW@16"  @2
+  AddDelBackupEntry            = "_AddDelBackupEntryA@16"  @3
+  AdvInstallFileA              = "_AdvInstallFileA@28"  @4
+  AdvInstallFileW              = "_AdvInstallFileW@28"  @5
+  AdvInstallFile               = "_AdvInstallFileA@28"  @6
+  CloseINFEngine               = "_CloseINFEngine@4"  @7
+  DelNodeA                     = "_DelNodeA@8"  @8
+  DelNodeW                     = "_DelNodeW@8"  @9
+  DelNode                      = "_DelNodeA@8"  @10
+  DelNodeRunDLL32A             = "_DelNodeRunDLL32A@16"  @11
+  DelNodeRunDLL32W             = "_DelNodeRunDLL32W@16"  @12
+  DelNodeRunDLL32              = "_DelNodeRunDLL32A@16"  @13
+  DoInfInstall                 = "_DoInfInstall@4"  @14
+  ExecuteCabA                  = "_ExecuteCabA@12"  @15
+  ExecuteCabW                  = "_ExecuteCabW@12"  @16
+  ExecuteCab                   = "_ExecuteCabA@12"  @17
+  ExtractFilesA                = "_ExtractFilesA@24"  @18
+  ExtractFiles                 = "_ExtractFilesA@24"  @19
+  FileSaveMarkNotExistA        = "_FileSaveMarkNotExistA@12"  @20
+  FileSaveMarkNotExistW        = "_FileSaveMarkNotExistW@12"  @21
+  FileSaveMarkNotExist         = "_FileSaveMarkNotExistA@12"  @22
+  FileSaveRestoreA             = "_FileSaveRestoreA@20"  @23
+  FileSaveRestoreW             = "_FileSaveRestoreW@20"  @24
+  FileSaveRestore              = "_FileSaveRestoreA@20"  @25
+  FileSaveRestoreOnINFA        = "_FileSaveRestoreOnINFA@28"  @26
+  FileSaveRestoreOnINFW        = "_FileSaveRestoreOnINFW@28"  @27
+  FileSaveRestoreOnINF         = "_FileSaveRestoreOnINFA@28"  @28
+  GetVersionFromFileA          = "_GetVersionFromFileA@16"  @29
+  GetVersionFromFileW          = "_GetVersionFromFileW@16"  @30
+  GetVersionFromFile           = "_GetVersionFromFileA@16"  @31
+  GetVersionFromFileExA        = "_GetVersionFromFileExA@16"  @32
+  GetVersionFromFileExW        = "_GetVersionFromFileExW@16"  @33
+  GetVersionFromFileEx         = "_GetVersionFromFileExA@16"  @34
+  IsNTAdmin                    = "_IsNTAdmin@8"  @35
+  LaunchINFSectionA            = "_LaunchINFSectionA@16"  @36
+  LaunchINFSectionW            = "_LaunchINFSectionW@16"  @37
+  LaunchINFSection             = "_LaunchINFSectionA@16"  @38
+  LaunchINFSectionExA          = "_LaunchINFSectionExA@16"  @39
+  LaunchINFSectionExW          = "_LaunchINFSectionExW@16"  @40
+  LaunchINFSectionEx           = "_LaunchINFSectionExA@16"  @41
+  NeedReboot                   = "_NeedReboot@4"  @42
+  NeedRebootInit               = "_NeedRebootInit@0"  @43
+  OpenINFEngineA               = "_OpenINFEngineA@20"  @44
+  OpenINFEngineW               = "_OpenINFEngineW@20"  @45
+  OpenINFEngine                = "_OpenINFEngineA@20"  @46
+  RebootCheckOnInstallA        = "_RebootCheckOnInstallA@16"  @47
+  RebootCheckOnInstallW        = "_RebootCheckOnInstallW@16"  @48
+  RebootCheckOnInstall         = "_RebootCheckOnInstallA@16"  @49
+  RegInstallA                  = "_RegInstallA@12"  @50
+  RegInstallW                  = "_RegInstallW@12"  @51
+  RegInstall                   = "_RegInstallA@12"  @52
+  RegRestoreAllA               = "_RegRestoreAllA@12"  @53
+  RegRestoreAllW               = "_RegRestoreAllW@12"  @54
+  RegRestoreAll                = "_RegRestoreAllA@12"  @55
+  RegSaveRestoreA              = "_RegSaveRestoreA@28"  @56
+  RegSaveRestoreW              = "_RegSaveRestoreW@28"  @57
+  RegSaveRestore               = "_RegSaveRestoreA@28"  @58
+  RegSaveRestoreOnINFA         = "_RegSaveRestoreOnINFA@28"  @59
+  RegSaveRestoreOnINFW         = "_RegSaveRestoreOnINFW@28"  @60
+  RegSaveRestoreOnINF          = "_RegSaveRestoreOnINFA@28"  @61
+  RegisterOCX                  = "_RegisterOCX@16"  @62
+  RunSetupCommandA             = "_RunSetupCommandA@32"  @63
+  RunSetupCommandW             = "_RunSetupCommandW@32"  @64
+  RunSetupCommand              = "_RunSetupCommandA@32"  @65
+  SetPerUserSecValuesA         = "_SetPerUserSecValuesA@4"  @66
+  SetPerUserSecValuesW         = "_SetPerUserSecValuesW@4"  @67
+  SetPerUserSecValues          = "_SetPerUserSecValuesA@4"  @68
+  TranslateInfStringA          = "_TranslateInfStringA@32"  @69
+  TranslateInfStringW          = "_TranslateInfStringW@32"  @70
+  TranslateInfString           = "_TranslateInfStringA@32"  @71
+  TranslateInfStringExA        = "_TranslateInfStringExA@32"  @72
+  TranslateInfStringExW        = "_TranslateInfStringExW@32"  @73
+  TranslateInfStringEx         = "_TranslateInfStringExA@32"  @74
+  UserInstStubWrapperA         = "_UserInstStubWrapperA@16"  @75
+  UserInstStubWrapperW         = "_UserInstStubWrapperW@16"  @76
+  UserInstStubWrapper          = "_UserInstStubWrapperA@16"  @77
+  UserUnInstStubWrapperA       = "_UserUnInstStubWrapperA@16"  @78
+  UserUnInstStubWrapperW       = "_UserUnInstStubWrapperW@16"  @79
+  UserUnInstStubWrapper        = "_UserUnInstStubWrapperA@16"  @80

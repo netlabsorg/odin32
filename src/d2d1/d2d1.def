@@ -1,0 +1,11 @@
+LIBRARY D2D1 INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - d2d1'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ D2D1CreateFactory                  = "_D2D1CreateFactory@16"   @1
+ D2D1MakeRotateMatrix               = "_D2D1MakeRotateMatrix@16"   @2
+ D2D1MakeSkewMatrix                 = "_D2D1MakeSkewMatrix@20"   @3
+ D2D1IsMatrixInvertible             = "_D2D1IsMatrixInvertible@4"   @4
+ D2D1InvertMatrix                   = "_D2D1InvertMatrix@4"   @5

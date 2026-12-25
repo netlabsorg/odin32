@@ -554,6 +554,20 @@ DWORD WINAPI SHCreateDirectoryExW(HWND hWnd, LPCWSTR path, LPSECURITY_ATTRIBUTES
 	else
 	{
 	  ret = SHNotifyCreateDirectoryW(path, sec);
+	  if (ret == ERROR_PATH_NOT_FOUND && lstrlenW(path) < MAX_PATH)
+	  {
+	    /* patch 659: also creates the missing folders above it */
+	    WCHAR up[MAX_PATH], *p;
+	    lstrcpyW(up, path);
+	    for (p = up; *p; p++)
+	    {
+	      if (*p != '\\' || p == up || p[-1] == ':' || p[-1] == '\\') continue;
+	      *p = 0;
+	      SHNotifyCreateDirectoryW(up, sec);
+	      *p = '\\';
+	    }
+	    ret = SHNotifyCreateDirectoryW(path, sec);
+	  }
 	  if (ret && ret != ERROR_FILE_EXISTS &&
 	      ret != ERROR_ALREADY_EXISTS &&
 	      ret != ERROR_FILENAME_EXCED_RANGE)

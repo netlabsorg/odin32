@@ -365,10 +365,10 @@ NTSTATUS WINAPI NtQueryInformationToken(
         len = sizeof(TOKEN_PRIVILEGES);
         break;
     case TokenOwner:
-        len = sizeof(TOKEN_OWNER);
+        len = sizeof(TOKEN_OWNER) + sizeof(SID);       /* patch 375: SID follows the structure */
         break;
     case TokenPrimaryGroup:
-        len = sizeof(TOKEN_PRIMARY_GROUP);
+        len = sizeof(TOKEN_PRIMARY_GROUP) + sizeof(SID);
         break;
     case TokenDefaultDacl:
         len = sizeof(TOKEN_DEFAULT_DACL);
@@ -379,14 +379,19 @@ NTSTATUS WINAPI NtQueryInformationToken(
     case TokenType:
         len = sizeof (TOKEN_TYPE);
         break;
+    /* patch 682: Vista's questions for administrator rights. They returned success without an
+     * answer, so an installer (Java 8) found "not elevated" in its own zeroed variable. */
+    case 18:                                           /* TokenElevationType */
+    case 20:                                           /* TokenElevation */
+        len = sizeof(DWORD);
+        break;
 #if 0
     case TokenImpersonationLevel:
     case TokenStatistics:
 #endif /* 0 */
     }
 
-    /* FIXME: what if retlen == NULL ? */
-    *retlen = len;
+    if (retlen) *retlen = len;       /* patch 375: retlen may be NULL */
 
     if (tokeninfolength < len)
         return STATUS_BUFFER_TOO_SMALL;
@@ -403,6 +408,36 @@ NTSTATUS WINAPI NtQueryInformationToken(
             *(RtlSubAuthoritySid(sid, 0)) = SECURITY_INTERACTIVE_RID;
             tuser->User.Sid = sid;
         }
+        break;
+    /* patch 375: TokenOwner, TokenPrimaryGroup, TokenDefaultDacl and TokenType
+     * returned success without writing anything. NSPR (LibreOffice's nspr4.dll,
+     * _PR_NT_InitSids) read the owner SID pointer from the unwritten buffer,
+     * got stale heap data (5) and GetLengthSid(5) killed the process (soff34).
+     * The owner and the primary group are the same SID as the user. */
+    case TokenOwner:
+    case TokenPrimaryGroup:
+        if( tokeninfo )
+        {
+            PSID *pp = (PSID *)tokeninfo;
+            PSID sid = (PSID) ((BYTE *)tokeninfo + sizeof(PSID));
+            SID_IDENTIFIER_AUTHORITY localSidAuthority = {SECURITY_NT_AUTHORITY};
+            RtlInitializeSid(sid, &localSidAuthority, 1);
+            *(RtlSubAuthoritySid(sid, 0)) = SECURITY_INTERACTIVE_RID;
+            *pp = sid;
+        }
+        break;
+    case TokenDefaultDacl:
+        if( tokeninfo )
+            *(PVOID *)tokeninfo = NULL;                /* no default DACL */
+        break;
+    case TokenType:
+        if( tokeninfo )
+            *(DWORD *)tokeninfo = TokenPrimary;
+        break;
+    case 18:                                           /* TokenElevationTypeDefault: no second, limited token */
+    case 20:                                           /* elevated, as TokenGroups says below */
+        if( tokeninfo )
+            *(DWORD *)tokeninfo = 1;
         break;
     case TokenGroups:
         if (tokeninfo)

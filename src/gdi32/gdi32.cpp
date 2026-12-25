@@ -31,6 +31,8 @@
 
 #define DBG_LOCALLOG    DBG_gdi32
 #include "dbglocal.h"
+#include "paint741.h"
+#include "gdtrace.h"
 
 ODINDEBUGCHANNEL(GDI32-GDI32)
 
@@ -45,6 +47,7 @@ BOOL WIN32API GdiFlush()
 //******************************************************************************
 int WIN32API FillRect(HDC hDC, const RECT * lprc, HBRUSH hbr)
 {
+    if(lprc) PAINT741("GP741-fillrect", hDC, lprc->left, lprc->top, lprc->right, lprc->bottom, hbr);
     int ret;
 
     //SvL: brush 0 means current selected brush (verified in NT4)
@@ -77,6 +80,7 @@ int WIN32API FrameRect( HDC hDC, const RECT * lprc, HBRUSH  hbr)
 //******************************************************************************
 BOOL WIN32API InvertRect( HDC hDC, const RECT * lprc)
 {
+    if(lprc) PAINT741("GP741-invrect", hDC, lprc->left, lprc->top, lprc->right, lprc->bottom, 0);
     int ret;
 
     if(lprc) {
@@ -187,11 +191,14 @@ HPEN WIN32API ExtCreatePen(DWORD dwPenStyle, DWORD dwWidth, const LOGBRUSH *lplb
 }
 //******************************************************************************
 //******************************************************************************
+void BigPatternAdd694(HBRUSH hBrush, HBITMAP hBitmap);          //blit.cpp
 HBRUSH WIN32API CreatePatternBrush(HBITMAP hBitmap)
 {
  HBRUSH hBrush;
 
+    DIBSECTION_CHECK_IF_DIRTY_BMP(hBitmap);                     //694: PM must know the bits of a DIB section
     hBrush = O32_CreatePatternBrush(hBitmap);
+    BigPatternAdd694(hBrush, hBitmap);
     if(hBrush) STATS_CreatePatternBrush(hBrush, hBitmap);
     return(hBrush);
 }
@@ -384,6 +391,7 @@ BOOL WIN32API EndPath( HDC hdc)
 //******************************************************************************
 BOOL WIN32API Rectangle(HDC hdc, int left, int top, int right, int bottom)
 {
+    PAINT741("GP741-rectangle", hdc, left, top, right, bottom, 0);
     return O32_Rectangle(hdc, left, top, right, bottom);
 }
 //******************************************************************************
@@ -626,6 +634,56 @@ const char *GetDeviceCapsString(int nIndex)
 #endif
 //******************************************************************************
 //******************************************************************************
+/* programs laid out for 96 dpi Windows ("small fonts"), whose dialogs sit on fixed size
+   bitmaps: they get 96 as screen font resolution, whatever OS/2 reports.
+   Built in: FLTSIM95.EXE; same list as user32 (ODIN.INI [ODINSYSTEM] WinDialogUnits=, optional) */
+//******************************************************************************
+// UI scale in percent for high resolution screens (same rule as in user32):
+// environment ODIN_SCALE=100..400 (dx -scale 150), otherwise 100 %.
+// Patch 632: no automatic scale from the screen height any more (it was 200 %
+// from 1000 lines, 150 % from 800).
+//******************************************************************************
+static int gdiScaleSet = 0;     // ODIN_SCALE is set by the user
+static int gdiUIScale(void)
+{
+    static int scale = 0;
+    if(!scale)
+    {
+        char *env = getenv("ODIN_SCALE");
+        int   s = (env && *env) ? atoi(env) : 0;
+        if(s < 100 || s > 400) s = 100;
+        else                   gdiScaleSet = 1;
+        scale = s;
+        OdinTraceExt("GDI-uiscale", scale, 96 * scale / 100);
+    }
+    return scale;
+}
+
+static int gdiWinUnits(void)
+{
+    static int on = -1;
+    char list[512], exe[260], *name, *p;
+    int  n;
+
+    if(on >= 0) return on;
+    on = 0;
+    n = GetModuleFileNameA(0, exe, sizeof(exe));
+    if(n <= 0) return on;
+    exe[sizeof(exe) - 1] = 0;
+    name = exe;
+    for(p = exe; *p; p++) if(*p == '\\' || *p == '/' || *p == ':') name = p + 1;
+    strupr(name);
+    PROFILE_GetOdinIniString(ODINSYSTEM_SECTION, "WinDialogUnits", "", list, sizeof(list));
+    strupr(list);
+    if(!strcmp(list, "NONE")) return on;
+    if(!strcmp(list, "ALL") || !strcmp(name, "FLTSIM95.EXE")) on = 1;
+    else {
+        for(p = strtok(list, ",; "); p; p = strtok(NULL, ",; "))
+            if(!strcmp(p, name)) { on = 1; break; }
+    }
+    return on;
+}
+
 int WIN32API GetDeviceCaps(HDC hdc, int nIndex)
 {
  int rc;
@@ -644,19 +702,34 @@ int WIN32API GetDeviceCaps(HDC hdc, int nIndex)
             if(logPixels < 72 || logPixels > 480)
                 logPixels = 0;
         }
-        if(logPixels)
+        int curPixels = logPixels;
+        // programs that need exact Windows dialog units (FS95) keep 96;
+        // otherwise a UI scale set by the user (ODIN_SCALE, dx -scale) wins over ODIN.INI;
+        // patch 632: without both 96 dpi as Windows at 100 %, not what the OS/2 driver reports
+        if(gdiWinUnits())
+            curPixels = logPixels ? logPixels : 96;
+        else
+        {
+            int uiScale = gdiUIScale();
+            if(gdiScaleSet || !curPixels)
+                curPixels = 96 * uiScale / 100;
+        }
+        if(curPixels)
         {
             // Open32 does not report DT_RASDISPLAY reliably: exclude printers
             // by the DC data instead
             pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
             if(pHps == NULL || !pHps->isPrinter)
-                rc = logPixels;
+                rc = curPixels;
         }
     }
     dprintf(("GDI32: GetDeviceCaps %x %s returned %d\n", hdc, GetDeviceCapsString(nIndex), rc));
     //SvL: 13-9-'98: NT returns -1 when using 16 bits colors, NOT 65536!
     if(nIndex == NUMCOLORS && rc > 256)
-        return -1;
+        rc = -1;
+    {
+        GD_TRACE_FIRST(100) OdinTraceExt("GDI-devcaps", GD_XY(nIndex, 0) | ((DWORD)hdc & 0xFFFF), rc);
+    }
 
     return(rc);
 }
@@ -774,6 +847,7 @@ BOOL WIN32API PolyPolyline( HDC hdc, const POINT * lppt, const DWORD * lpdwPolyP
 //******************************************************************************
 BOOL WIN32API Polygon( HDC hdc, const POINT *lpPoints, int count)
 {
+    if(lpPoints && count > 2) PAINT741("GP741-polygon", hdc, lpPoints[0].x, lpPoints[0].y, lpPoints[2].x, lpPoints[2].y, count);
     BOOL ret = FALSE;
 #ifdef DEBUG
     if(lpPoints && count) {
@@ -1058,5 +1132,48 @@ DWORD WIN32API GdiSetBatchLimit(DWORD dwLimit)
 
   return (1);
 }
+//******************************************************************************
+//Patch 741: see paint741.h. Only windows (no memory DCs) with at least 150 lines;
+//the clip box is written in logical coordinates.
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+int fPaint741 = -1;
 
+extern "C" void Paint741(const char *tag, unsigned long hdcArg, int x, int y, int w, int h, unsigned long extra)
+{
+    HDC hdc = (HDC)hdcArg;
+    static HWND hwndLast = 0;
+    static int  nLines = 0;
+    static BOOL fBusy = FALSE;
+    HWND  hwnd;
+    RECT  rc;
+    DWORD err;
+    int   clip;
 
+    if(fPaint741 < 0) {
+        const char *env = getenv("ODIN_PAINTLOG");
+        fPaint741 = (env && *env == '1') ? 1 : 0;
+    }
+    if(!fPaint741 || fBusy || nLines > 12000) return;
+    err   = GetLastError();
+    fBusy = TRUE;
+    hwnd  = WindowFromDC(hdc);
+    memset(&rc, 0, sizeof(rc));
+    if(hwnd && GetClientRect(hwnd, (PRECT)&rc) && rc.bottom >= 150) {
+        if(hwnd != hwndLast) {
+            hwndLast = hwnd;
+            nLines++;
+            OdinTraceExt("GP741-win", (DWORD)hwnd, ((DWORD)rc.right << 16) | (rc.bottom & 0xFFFF));
+        }
+        memset(&rc, 0, sizeof(rc));
+        clip = GetClipBox(hdc, (PRECT)&rc);
+        nLines += 4;
+        OdinTraceExt(tag, (DWORD)hdc, extra);
+        OdinTraceExt("GP741-xy", ((DWORD)x << 16) | (y & 0xFFFF), ((DWORD)w << 16) | (h & 0xFFFF));
+        OdinTraceExt("GP741-clip", ((DWORD)rc.left << 16) | (rc.top & 0xFFFF),
+                                   ((DWORD)rc.right << 16) | (rc.bottom & 0xFFFF));
+        if(clip != 2) OdinTraceExt("GP741-cliptype", clip, 0);     //2 = rectangle, 1 = empty, 3 = complex
+    }
+    fBusy = FALSE;
+    SetLastError(err);
+}

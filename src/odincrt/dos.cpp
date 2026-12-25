@@ -70,12 +70,30 @@ static BOOL matchModuleName(PCSZ pszFullModname, PCSZ pszModname)
     return stricmp(fullFname, modFname) == 0 && stricmp(fullExt, modExt) == 0;
 }
 
+#define QSBUF_SIZE  (64 * 1024)
+
+/* patch 645: does [p, p+cb) lie inside the buffer of DosQuerySysState? */
+static BOOL inBuffer(const void *pBuf, const void *p, ULONG cb)
+{
+    ULONG ofs = (ULONG)p - (ULONG)pBuf;
+    return (ULONG)p >= (ULONG)pBuf && cb <= QSBUF_SIZE && ofs <= QSBUF_SIZE - cb;
+}
+
 static BOOL walkModules(QSPTRREC *pPtrRec, USHORT hmteStart,
                         PCSZ pszModname, PHMODULE pHmod)
 {
     QSLREC *pLibRec = pPtrRec->pLibRec;
 
-    while (pLibRec)
+    if (hmteStart == NULLHANDLE)
+        return FALSE;
+
+    // patch 645: the pNextRec computed below points behind the last record at the
+    // end of the list. That part of the buffer is not written by the system; with
+    // old heap contents in it (text of the registry) this loop followed a wild
+    // pointer and kernel32 did not load (rc=87). The buffer is cleared now, and
+    // only records and names inside of it are used.
+    while (pLibRec && inBuffer(pPtrRec, pLibRec, sizeof(QSLREC)) &&
+           inBuffer(pPtrRec, pLibRec->pName, 1))
     {
         // It happens that for some modules ctObj is > 0 but pObjInfo is
         // NULL and pNextRec points right to the object table instead of the
@@ -103,6 +121,8 @@ static BOOL walkModules(QSPTRREC *pPtrRec, USHORT hmteStart,
             pLibRec->hmte = NULLHANDLE;
             // walk through imported modules of this module
             USHORT *pImpMods = (USHORT *)(((ULONG) pLibRec) + sizeof(*pLibRec));
+            if (!inBuffer(pPtrRec, pImpMods, pLibRec->ctImpMod * sizeof(USHORT)))
+                break;
             for (ULONG i = 0; i < pLibRec->ctImpMod; ++i) {
                 if (walkModules(pPtrRec, pImpMods[i], pszModname, pHmod))
                     return TRUE;
@@ -136,7 +156,7 @@ APIRET WIN32API DosQueryModuleHandleStrict(PCSZ pszModname, PHMODULE pHmod)
     // module by its basename, we first walk the modules belonging to the
     // current process (which is in effect of LIBPATHSTRICT=T) to pick up the
     // ones loaded due to this effect.
-    char *buf = (char *)malloc(64 * 1024);
+    char *buf = (char *)calloc(1, QSBUF_SIZE);
     if (buf == NULL)
     {
         dprintf(("DosQueryModuleHandleStrict: not enough memory"));
@@ -144,7 +164,7 @@ APIRET WIN32API DosQueryModuleHandleStrict(PCSZ pszModname, PHMODULE pHmod)
     }
 
     arc = DosQuerySysState(QS_PROCESS | QS_MTE, QS_MTE,
-                           ppib->pib_ulpid, 0, buf, 64 * 1024);
+                           ppib->pib_ulpid, 0, buf, QSBUF_SIZE);
     if (arc != NO_ERROR)
     {
         dprintf(("DosQueryModuleHandleStrict: DosQuerySysState failed with %d", arc));

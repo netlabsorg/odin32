@@ -159,3 +159,34 @@ BOOL WINAPI SetupDiGetDeviceRegistryPropertyA(
         RequiredSize);
     return FALSE;
 }
+
+/***********************************************************************
+ *		SetupDiGetDeviceRegistryPropertyW (SETUPAPI.@)
+ * No device database: the property is not present. Supermium's P_SETAPI.DLL
+ * imports it; without the export it called a NULL pointer.
+ */
+BOOL WINAPI SetupDiGetDeviceRegistryPropertyW(
+        HDEVINFO  devinfo,
+        PSP_DEVINFO_DATA  DeviceInfoData,
+        DWORD   Property,
+        PDWORD  PropertyRegDataType,
+        PBYTE   PropertyBuffer,
+        DWORD   PropertyBufferSize,
+        PDWORD  RequiredSize)
+{
+    if(RequiredSize) *RequiredSize = 0;
+    SetLastError(13);      /* ERROR_INVALID_DATA */
+    return FALSE;
+}
+
+/***********************************************************************
+ *		SetupDiGetDeviceInstanceIdW (SETUPAPI.@)
+ */
+BOOL WINAPI SetupDiGetDeviceInstanceIdW(HDEVINFO devinfo, PSP_DEVINFO_DATA DeviceInfoData,
+                                        LPWSTR DeviceInstanceId, DWORD DeviceInstanceIdSize,
+                                        PDWORD RequiredSize)
+{
+    if(RequiredSize) *RequiredSize = 0;
+    SetLastError(87);      /* ERROR_INVALID_PARAMETER */
+    return FALSE;
+}

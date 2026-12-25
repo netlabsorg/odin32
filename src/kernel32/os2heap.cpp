@@ -23,6 +23,7 @@
  *
  */
 #define  INCL_DOSMEMMGR
+#define  INCL_DOSMISC
 #define  INCL_DOSSEMAPHORES
 #define  INCL_DOSERRORS
 #include <os2wrap.h>	//Odin32 OS/2 api wrappers
@@ -36,6 +37,13 @@
 #include "vmutex.h"
 #include "initterm.h"
 #include <odin32validate.h>
+#ifndef OBJ_ANY
+#define OBJ_ANY 0x00000400
+#endif
+#ifndef QSV_MAXPRMEM
+#define QSV_MAXPRMEM 20
+#endif
+void OdinTrace(const char *tag, const char *str, unsigned long a, unsigned long b); //odintrace.h
 
 //A pointer that was not allocated by this heap (e.g. VirtualAlloc'ed memory
 //handed to HeapFree) may have its would-be header on an unmapped page.
@@ -123,7 +131,15 @@ OS2Heap::OS2Heap(DWORD flOptions, DWORD dwInitialSize, DWORD dwMaximumSize)
 
     APIRET rc;
 
-    rc = DosAllocMem((PPVOID)&pInitialHeapMem, dwInitialSize, PAG_READ|PAG_WRITE|PAG_COMMIT);
+    /* 485: with ODIN_HEAPFIRST=1 the initial block of a big heap (>= 1 MB) also comes from high memory first */
+    rc = 1;
+    {   const char *e485 = getenv("ODIN_HEAPFIRST");
+        if(e485 && e485[0] == '1' && dwInitialSize >= 0x100000 && (flAllocMem & OBJ_ANY)) {
+            rc = DosAllocMem((PPVOID)&pInitialHeapMem, dwInitialSize, PAG_READ|PAG_WRITE|PAG_COMMIT|OBJ_ANY);
+            if(rc == 0) OdinTrace("HEAP485-high", "", (ULONG)pInitialHeapMem, dwInitialSize);
+        }
+    }
+    if(rc != 0) rc = DosAllocMem((PPVOID)&pInitialHeapMem, dwInitialSize, PAG_READ|PAG_WRITE|PAG_COMMIT);
     if(rc != 0) {
 	    dprintf(("OS2Heap::OS2Heap: DosAllocSharedMem failed with %d", rc));
         DebugInt3();
@@ -415,10 +431,60 @@ void * _LNK_CONV getmoreHeapMem(Heap_t pHeap, size_t *size, int *clean)
     //      memory space. (when allocating 4kb we actually get 4kb + 60k uncommited)
     *size = ( (*size / 65536) + 1) * 65536;
 
-    rc = DosAllocMem(&newblock, *size, PAG_READ|PAG_WRITE|PAG_COMMIT|PAG_EXECUTE);
-    if(rc != 0) {
-    	dprintf(("getmoreHeapMem: DosAllocMem failed with %d", rc));
-    	return FALSE;
+    //Patch 352: the heap grows below 512 MB (see the note at the top: 16 bit
+    //TCP/IP). LibreOffice filled that space completely (soff16.log: a 512 KB
+    //HeapAlloc failed, abort() followed, thread stacks failed before). When the
+    //largest free block below 512 MB is smaller than 96 MB (patch 355; was 32 MB), or the allocation
+    //there fails, take the block from high memory instead. Programs that do
+    //not run short of low memory are not affected. ODIN_HEAPHIGH=0 disables it.
+    {
+        static int heapHigh = -1;
+        static ULONG heapReserve = 0x19000000; //patch 387: default 400 MB (heap goes high early)
+        if(heapHigh < 0) {
+            const char *e = getenv("ODIN_HEAPHIGH");
+            //Patch 355: ODIN_HEAPHIGH=<n> (n >= 2) sets the low-memory reserve in MB.
+            //32 MB was too little: the heap filled the space below 512 MB up to the
+            //reserve, and three 10 MB thread stacks took the rest (soff19.log).
+            heapHigh = ((e && e[0] == '0') || !(flAllocMem & OBJ_ANY)) ? 0 : 1; //no high memory support: never
+            if(heapHigh) {
+                int mb = e ? atoi(e) : 0;
+                heapReserve = (mb >= 2 && mb < 512) ? ((ULONG)mb << 20) : 0x19000000; //patch 387: default 400 MB (was 96 MB)
+            }
+        }
+        /* 484: ODIN_HEAPFIRST=1 takes every heap block from high memory first (low memory only if that fails).
+           Supermium's heap otherwise grew below 512 MB (a 32 MB and a 66 MB block, nearly full) and took the
+           space that aliases and shared memory need there. Opt-in. */
+        static int heapFirst = -1;
+        if(heapFirst < 0) { const char *e2 = getenv("ODIN_HEAPFIRST"); heapFirst = (e2 && e2[0] == '1') ? 1 : 0; }
+        ULONG flags = PAG_READ|PAG_WRITE|PAG_COMMIT|PAG_EXECUTE;
+        ULONG maxpr = 0xFFFFFFFF;
+        BOOL  high = FALSE;
+        if(heapFirst && (flAllocMem & OBJ_ANY)) {
+            rc = DosAllocMem(&newblock, *size, flags | OBJ_ANY);
+            high = (rc == 0);
+        }
+        if(!high && heapHigh) {
+            if(DosQuerySysInfo(QSV_MAXPRMEM, QSV_MAXPRMEM, &maxpr, sizeof(maxpr)) != 0)
+                maxpr = 0xFFFFFFFF;
+            if(maxpr < heapReserve) {
+                rc = DosAllocMem(&newblock, *size, flags | OBJ_ANY);
+                high = (rc == 0);
+            }
+        }
+        if(!high) {
+            rc = DosAllocMem(&newblock, *size, flags);
+            if(rc != 0 && heapHigh) {
+                rc = DosAllocMem(&newblock, *size, flags | OBJ_ANY);
+                high = (rc == 0);
+            }
+        }
+        if(high) OdinTrace("HEAP352-high", "", (ULONG)newblock, *size);
+        if(rc != 0) {
+            OdinTrace("HEAP352-fail", "", rc, *size);
+            OdinTrace("HEAP352-mem", "", maxpr, 0);
+            dprintf(("getmoreHeapMem: DosAllocMem failed with %d", rc));
+            return FALSE;
+        }
     }
     *clean = _BLOCK_CLEAN;
     dprintf(("KERNEL32: getmoreHeapMem %x %d", newblock, *size));

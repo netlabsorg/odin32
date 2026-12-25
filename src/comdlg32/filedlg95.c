@@ -68,14 +68,37 @@
 #include "shlwapi.h"
 #include "wine/obj_contextmenu.h"
 
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
+
 DEFAULT_DEBUG_CHANNEL(commdlg);
 
 #ifdef __WIN32OS2__
 static void w95c95_trace(const char *tag, const FileOpenDlgInfos *infos, long result)
 {
     FILE *fp;
-    fp = fopen("Z:\\WORD95_COMDLG_V26.LOG", "a");
-    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_COMDLG_V26.LOG", "a");
+    fp = w95open("Z:\\WORD95_COMDLG_V26.LOG");
+    if (!fp) fp = w95open("C:\\ODIN95\\WORD95_COMDLG_V26.LOG");
     if (!fp) return;
     fprintf(fp, "V26 %s infos=%p ofn=%p result=%ld\n", tag, (const void *)infos,
             infos ? (void *)infos->ofnInfos : NULL, result);
@@ -936,12 +959,32 @@ HRESULT WINAPI FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
             so it will be easily accessible through a GetPropA(...) */
       	 SetPropA(hwnd, FileOpenDlgInfosStr, (HANDLE) fodInfos);
 
+#ifdef __WIN32OS2__
+         /* As on Windows the file type combo box is filled and has its
+            selection before the hook's template dialog gets WM_INITDIALOG:
+            Paint Shop Pro 6 reads the selected file type there (and only
+            there, unless the user changes it). */
+         fodInfos->DlgInfos.hwndFileTypeCB = GetDlgItem(hwnd,IDC_FILETYPE);
+         FILEDLG95_FILETYPE_Init(hwnd);
+         SetPropA(hwnd, "OdinFileTypeInitDone", (HANDLE)1);
+#endif
       	 fodInfos->DlgInfos.hwndCustomDlg =
      	   CreateTemplateDialog((FileOpenDlgInfos *)lParam, hwnd);
 
          FILEDLG95_InitControls(hwnd);
+#ifdef __WIN32OS2__
+         /* As on Windows: CDN_INITDONE and CDN_FOLDERCHANGE come when the
+            controls are filled (the file type combo box has its items and
+            current selection). Paint Shop Pro 6 reads the selected file type
+            there; before, it found an empty combo box and saved with file
+            format 0, i.e. not at all. */
+      	 FILEDLG95_FillControls(hwnd, wParam, lParam);
+         SendCustomDlgNotificationMessage(hwnd,CDN_INITDONE);
+         SendCustomDlgNotificationMessage(hwnd,CDN_FOLDERCHANGE);
+#else
          SendCustomDlgNotificationMessage(hwnd,CDN_INITDONE);
       	 FILEDLG95_FillControls(hwnd, wParam, lParam);
+#endif
          SendCustomDlgNotificationMessage(hwnd,CDN_SELCHANGE);
          SetWindowPos(fodInfos->DlgInfos.hwndCustomDlg, HWND_BOTTOM,
                       0,0,0,0, SWP_NOMOVE|SWP_NOSIZE);
@@ -967,6 +1010,9 @@ HRESULT WINAPI FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
 
     case WM_DESTROY:
       RemovePropA(hwnd, FileOpenDlgInfosStr);
+#ifdef __WIN32OS2__
+      RemovePropA(hwnd, "OdinFileTypeInitDone");
+#endif
       return FALSE;
 
     case WM_NOTIFY:
@@ -1204,6 +1250,9 @@ static LRESULT FILEDLG95_FillControls(HWND hwnd, WPARAM wParam, LPARAM lParam)
   FILEDLG95_LOOKIN_Init(fodInfos->DlgInfos.hwndLookInCB);
 
   /* Initialize the filter combo box */
+#ifdef __WIN32OS2__
+  if(!GetPropA(hwnd, "OdinFileTypeInitDone"))  /* already done in WM_INITDIALOG */
+#endif
   FILEDLG95_FILETYPE_Init(hwnd);
 
   /* Browse to the initial directory */
@@ -1254,12 +1303,9 @@ static LRESULT FILEDLG95_OnWMCommand(HWND hwnd, WPARAM wParam, LPARAM lParam)
     break;
 #else
     {
-      // 20011017 PH
-      // some apps require the resources to be still there
-      // for the CDN_ processing.
-      BOOL fResult = FILEDLG95_OnOpen(hwnd);
-      if(fResult)
-        SendCustomDlgNotificationMessage(hwnd,CDN_FILEOK);
+      // CDN_FILEOK is sent by FILEDLG95_OnOpen itself, before the dialog
+      // cleans up and closes (see there).
+      FILEDLG95_OnOpen(hwnd);
       break;
     }
 #endif
@@ -1761,7 +1807,17 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
 	  }
 
           /* ask the hook if we can close */
+#ifdef __WIN32OS2__
+          /* As on Windows: an Explorer-style hook gets CDN_FILEOK (and no
+             FILEOKSTRING) while the dialog and its controls - the file type
+             combo box with its items - are still intact, and it may refuse
+             to close. Before, CDN_FILEOK was sent after FILEDLG95_Clean had
+             emptied the file type combo box: Paint Shop Pro 6 then took
+             file format 0 and silently refused to save. */
+          if(IsHooked(fodInfos) && !(fodInfos->ofnInfos->Flags & OFN_EXPLORER))
+#else
           if(IsHooked(fodInfos))
+#endif
 	  {
 	    /* FIXME we are sending ASCII-structures. Does not work with NT */
 	    /* first old style */
@@ -1776,6 +1832,19 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
 	      goto ret;
 	    }
 	  }
+#ifdef __WIN32OS2__
+          if(fodInfos->DlgInfos.hwndCustomDlg)
+          {
+            SetWindowLongA(fodInfos->DlgInfos.hwndCustomDlg, DWL_MSGRESULT, 0);
+            SendCustomDlgNotificationMessage(hwnd, CDN_FILEOK);
+            if (GetWindowLongA(fodInfos->DlgInfos.hwndCustomDlg, DWL_MSGRESULT))
+            {
+              TRACE("CDN_FILEOK: hook refused to close\n");
+              ret = FALSE;
+              goto ret;
+            }
+          }
+#endif
 
           TRACE("close\n");
 	  FILEDLG95_Clean(hwnd);
@@ -2121,9 +2190,24 @@ static HRESULT FILEDLG95_LOOKIN_Init(HWND hwndCombo)
 
   SetPropA(hwndCombo, LookInInfosStr, (HANDLE) liInfos);
 
-  /* set item height for both text field and listbox */
-  CBSetItemHeight(hwndCombo,-1,GetSystemMetrics(SM_CYSMICON));
-  CBSetItemHeight(hwndCombo,0,GetSystemMetrics(SM_CYSMICON));
+  /* set item height for both text field and listbox: the small icon or the
+     text of the dialog font, whichever is higher (large fonts / UI scale) */
+  {
+    int    itemHeight = GetSystemMetrics(SM_CYSMICON);
+    HDC    hdcCombo = GetDC(hwndCombo);
+    HFONT  hFont = (HFONT)SendMessageA(hwndCombo, WM_GETFONT, 0, 0);
+    if(hdcCombo)
+    {
+      TEXTMETRICA tm;
+      HFONT hOldFont = hFont ? SelectObject(hdcCombo, hFont) : 0;
+      if(GetTextMetricsA(hdcCombo, &tm) && tm.tmHeight + 2 > itemHeight)
+        itemHeight = tm.tmHeight + 2;
+      if(hOldFont) SelectObject(hdcCombo, hOldFont);
+      ReleaseDC(hwndCombo, hdcCombo);
+    }
+    CBSetItemHeight(hwndCombo,-1,itemHeight);
+    CBSetItemHeight(hwndCombo,0,itemHeight);
+  }
 
   /* Initialise data of Desktop folder */
   SHGetSpecialFolderLocation(0,CSIDL_DESKTOP,&pidlTmp);

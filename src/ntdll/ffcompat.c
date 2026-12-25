@@ -253,6 +253,27 @@ typedef struct {
     WCHAR szCSDVersion[128];
 } FF_OSVERSIONINFOW;
 
+/* Patch 631: LibreOffice offers its dark mode only from build 18362 on (Windows 10 1903) and asks
+ * RtlGetVersion for it, nowhere else. Its dark colours then come from uxtheme (GetThemeColor). */
+static int FF_IsLibreOffice631(void)
+{
+    static int is = -1;
+    if(is < 0) {
+        static const char bin[] = "\\soffice.bin";
+        char  exe[300];
+        int   i, n = (int)GetModuleFileNameA(NULL, exe, sizeof(exe) - 1), l = sizeof(bin) - 1, ok = 0;
+        if(n > l && n < (int)sizeof(exe)) {
+            for(ok = 1, i = 0; i < l && ok; i++) {
+                char c = exe[n - l + i];
+                if(c >= 'A' && c <= 'Z') c += 32;
+                if(c != bin[i]) ok = 0;
+            }
+        }
+        is = ok;
+    }
+    return is;
+}
+
 NTSTATUS WINAPI FF_RtlGetVersion(FF_OSVERSIONINFOW *vi)
 {
     OSVERSIONINFOA a;
@@ -267,6 +288,12 @@ NTSTATUS WINAPI FF_RtlGetVersion(FF_OSVERSIONINFOW *vi)
     vi->dwBuildNumber  = a.dwBuildNumber;
     vi->dwPlatformId   = a.dwPlatformId;
     vi->szCSDVersion[0] = 0;
+    if(FF_IsLibreOffice631()) {
+        vi->dwMajorVersion = 10;
+        vi->dwMinorVersion = 0;
+        vi->dwBuildNumber  = 19045;
+        vi->dwPlatformId   = 2;
+    }
     return FF_STATUS_SUCCESS;
 }
 

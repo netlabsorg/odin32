@@ -42,6 +42,7 @@
 
 #define DBG_LOCALLOG    DBG_windlllx
 #include "dbglocal.h"
+#include "odintrace.h"
 
 /*******************************************************************************
 *   Global Variables                                                           *
@@ -319,9 +320,29 @@ ULONG Win32LxDll::Release()
     //DosFreeModule sends a termination message to the dll.
     //The LX dll informs us when it's removed (UnregisterDll call)
     rc = DosFreeModule(hinst);
-    if(rc) {
+    /* odin: DosFreeModule can succeed and still leave the module loaded
+     * (another module still references it, e.g. msiexec -> comctl32).
+     * Its init routine then never runs again, so no new Win32LxDll object
+     * is registered and the next LoadLibrary/import fails ("nohandle").
+     * Treat it like the ERROR_INVALID_ACCESS case below. */
+    BOOL fStillLoaded = FALSE;
+    if(rc == 0 && !fExitProcess) {
+        char szStillName[CCHMAXPATH];
+        if(DosQueryModuleName(hinst, sizeof(szStillName), szStillName) == 0) {
+            char    szErrName[CCHMAXPATH];
+            HMODULE hmodAgain = 0;
+            fStillLoaded = TRUE;
+            OdinTrace("LxDll232-stillloaded", szStillName, (DWORD)hinst, 0);
+            /* The workaround below (RegisterLxDll + setDllHandleOS2) is
+             * written for a failed DosFreeModule and drops one reference.
+             * Take back the one we just released, otherwise the module is
+             * freed later and its handle becomes invalid (rc 6). */
+            DosLoadModule(szErrName, sizeof(szErrName), szStillName, &hmodAgain);
+        }
+    }
+    if(rc || fStillLoaded) {
             dprintf(("Win32LxDll::Release: DosFreeModule %x returned %d", hinst, rc));
-            if(rc == ERROR_INVALID_ACCESS && !fExitProcess)
+            if((rc == ERROR_INVALID_ACCESS || fStillLoaded) && !fExitProcess)
             {
                 #ifndef HACK_NEVER_UNLOAD_LX_DLLS
                 #error  @todo: call pfnLxDllLoadCallback and let it do the registering if it did that on the initial load..

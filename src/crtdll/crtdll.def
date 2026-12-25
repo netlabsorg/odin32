@@ -1,556 +1,952 @@
-; $Id: crtdll.def,v 1.21 2003-01-10 13:14:55 sandervl Exp $
-
-;
-; Based on Windows 98 (Build 2222): CRTDLL.DLL
-;
-LIBRARY CRTDLL32 INITINSTANCE TERMINSTANCE
+; CRTDLL.DLL (Windows 95/98 C runtime) for Odin: re-exports MSVCRT entries
+; (imported by ordinal below; names like ??2@YAPAXI@Z cannot be imported by name).
+; Functions CRTDLL has and MSVCRT does not are in crtdll.c.
+LIBRARY CRTDLL32 INITINSTANCE
 DESCRIPTION 'Odin32 System DLL - CrtDll'
 DATA MULTIPLE NONSHARED
 
 IMPORTS
-  WriteLog = KERNEL32.1202
-  RegisterLxDll = KERNEL32.1238
-  UnregisterLxDll = KERNEL32.1239
-  MSVCRT_HUGE = MSVCRT.68
-  MSVCRT__argc = MSVCRT.78
-  MSVCRT__argv = MSVCRT.79
-  MSVCRT__acmdln = MSVCRT.126
-  MSVCRT_mb_max = MSVCRT.88
-  MSVCRT_commode = MSVCRT.160
-  MSVCRT__environ = MSVCRT.173
-  MSVCRT__fmode = MSVCRT.589
-  MSVCRT__pctype = MSVCRT._pctype
-  MSVCRT__sys_nerr = MSVCRT._sys_nerr
-  MSVCRT_tzset = MSVCRT._tzset
-  MSVCRT_winmajor_dll = MSVCRT._winmajor
-  MSVCRT_winminor_dll = MSVCRT._winminor
-  MSVCRT_winver_dll = MSVCRT._winver
-  MSVCRT_gmtime = MSVCRT._gmtime
-  MSVCRT_mktime = MSVCRT.mktime
+    msvcrt_15    = MSVCRT.15
+    msvcrt_17    = MSVCRT.17
+    msvcrt_33    = MSVCRT.33
+    msvcrt_45    = MSVCRT.45
+    msvcrt_46    = MSVCRT.46
+    msvcrt_47    = MSVCRT.47
+    msvcrt_48    = MSVCRT.48
+    msvcrt_49    = MSVCRT.49
+    msvcrt_50    = MSVCRT.50
+    msvcrt_51    = MSVCRT.51
+    msvcrt_52    = MSVCRT.52
+    msvcrt_53    = MSVCRT.53
+    msvcrt_54    = MSVCRT.54
+    msvcrt_55    = MSVCRT.55
+    msvcrt_56    = MSVCRT.56
+    msvcrt_57    = MSVCRT.57
+    msvcrt_58    = MSVCRT.58
+    msvcrt_59    = MSVCRT.59
+    msvcrt_60    = MSVCRT.60
+    msvcrt_68    = MSVCRT.68
+    msvcrt_70    = MSVCRT.70
+    msvcrt_78    = MSVCRT.78
+    msvcrt_79    = MSVCRT.79
+    msvcrt_80    = MSVCRT.80
+    msvcrt_81    = MSVCRT.81
+    msvcrt_84    = MSVCRT.84
+    msvcrt_85    = MSVCRT.85
+    msvcrt_86    = MSVCRT.86
+    msvcrt_88    = MSVCRT.88
+    msvcrt_115   = MSVCRT.115
+    msvcrt_116   = MSVCRT.116
+    msvcrt_117   = MSVCRT.117
+    msvcrt_124   = MSVCRT.124
+    msvcrt_125   = MSVCRT.125
+    msvcrt_126   = MSVCRT.126
+    msvcrt_141   = MSVCRT.141
+    msvcrt_142   = MSVCRT.142
+    msvcrt_143   = MSVCRT.143
+    msvcrt_145   = MSVCRT.145
+    msvcrt_147   = MSVCRT.147
+    msvcrt_148   = MSVCRT.148
+    msvcrt_150   = MSVCRT.150
+    msvcrt_151   = MSVCRT.151
+    msvcrt_152   = MSVCRT.152
+    msvcrt_153   = MSVCRT.153
+    msvcrt_154   = MSVCRT.154
+    msvcrt_156   = MSVCRT.156
+    msvcrt_157   = MSVCRT.157
+    msvcrt_158   = MSVCRT.158
+    msvcrt_159   = MSVCRT.159
+    msvcrt_160   = MSVCRT.160
+    msvcrt_161   = MSVCRT.161
+    msvcrt_162   = MSVCRT.162
+    msvcrt_163   = MSVCRT.163
+    msvcrt_164   = MSVCRT.164
+    msvcrt_165   = MSVCRT.165
+    msvcrt_166   = MSVCRT.166
+    msvcrt_167   = MSVCRT.167
+    msvcrt_168   = MSVCRT.168
+    msvcrt_169   = MSVCRT.169
+    msvcrt_1057  = MSVCRT.1057
+    msvcrt_170   = MSVCRT.170
+    msvcrt_171   = MSVCRT.171
+    msvcrt_173   = MSVCRT.173
+    msvcrt_174   = MSVCRT.174
+    msvcrt_175   = MSVCRT.175
+    msvcrt_176   = MSVCRT.176
+    msvcrt_178   = MSVCRT.178
+    msvcrt_180   = MSVCRT.180
+    msvcrt_182   = MSVCRT.182
+    msvcrt_183   = MSVCRT.183
+    msvcrt_184   = MSVCRT.184
+    msvcrt_185   = MSVCRT.185
+    msvcrt_186   = MSVCRT.186
+    msvcrt_187   = MSVCRT.187
+    msvcrt_188   = MSVCRT.188
+    msvcrt_189   = MSVCRT.189
+    msvcrt_190   = MSVCRT.190
+    msvcrt_191   = MSVCRT.191
+    msvcrt_192   = MSVCRT.192
+    msvcrt_193   = MSVCRT.193
+    msvcrt_195   = MSVCRT.195
+    msvcrt_197   = MSVCRT.197
+    msvcrt_198   = MSVCRT.198
+    msvcrt_199   = MSVCRT.199
+    msvcrt_201   = MSVCRT.201
+    msvcrt_203   = MSVCRT.203
+    msvcrt_204   = MSVCRT.204
+    msvcrt_205   = MSVCRT.205
+    msvcrt_206   = MSVCRT.206
+    msvcrt_207   = MSVCRT.207
+    msvcrt_209   = MSVCRT.209
+    msvcrt_210   = MSVCRT.210
+    msvcrt_211   = MSVCRT.211
+    msvcrt_212   = MSVCRT.212
+    msvcrt_213   = MSVCRT.213
+    msvcrt_215   = MSVCRT.215
+    msvcrt_216   = MSVCRT.216
+    msvcrt_217   = MSVCRT.217
+    msvcrt_218   = MSVCRT.218
+    msvcrt_219   = MSVCRT.219
+    msvcrt_220   = MSVCRT.220
+    msvcrt_222   = MSVCRT.222
+    msvcrt_223   = MSVCRT.223
+    msvcrt_224   = MSVCRT.224
+    msvcrt_225   = MSVCRT.225
+    msvcrt_226   = MSVCRT.226
+    msvcrt_227   = MSVCRT.227
+    msvcrt_228   = MSVCRT.228
+    msvcrt_229   = MSVCRT.229
+    msvcrt_232   = MSVCRT.232
+    msvcrt_234   = MSVCRT.234
+    msvcrt_236   = MSVCRT.236
+    msvcrt_238   = MSVCRT.238
+    msvcrt_239   = MSVCRT.239
+    msvcrt_240   = MSVCRT.240
+    msvcrt_242   = MSVCRT.242
+    msvcrt_243   = MSVCRT.243
+    msvcrt_246   = MSVCRT.246
+    msvcrt_250   = MSVCRT.250
+    msvcrt_252   = MSVCRT.252
+    msvcrt_253   = MSVCRT.253
+    msvcrt_258   = MSVCRT.258
+    msvcrt_261   = MSVCRT.261
+    msvcrt_264   = MSVCRT.264
+    msvcrt_266   = MSVCRT.266
+    msvcrt_267   = MSVCRT.267
+    msvcrt_269   = MSVCRT.269
+    msvcrt_270   = MSVCRT.270
+    msvcrt_275   = MSVCRT.275
+    msvcrt_276   = MSVCRT.276
+    msvcrt_278   = MSVCRT.278
+    msvcrt_279   = MSVCRT.279
+    msvcrt_280   = MSVCRT.280
+    msvcrt_281   = MSVCRT.281
+    msvcrt_282   = MSVCRT.282
+    msvcrt_283   = MSVCRT.283
+    msvcrt_284   = MSVCRT.284
+    msvcrt_285   = MSVCRT.285
+    msvcrt_286   = MSVCRT.286
+    msvcrt_287   = MSVCRT.287
+    msvcrt_288   = MSVCRT.288
+    msvcrt_289   = MSVCRT.289
+    msvcrt_290   = MSVCRT.290
+    msvcrt_291   = MSVCRT.291
+    msvcrt_292   = MSVCRT.292
+    msvcrt_294   = MSVCRT.294
+    msvcrt_295   = MSVCRT.295
+    msvcrt_297   = MSVCRT.297
+    msvcrt_298   = MSVCRT.298
+    msvcrt_299   = MSVCRT.299
+    msvcrt_300   = MSVCRT.300
+    msvcrt_302   = MSVCRT.302
+    msvcrt_303   = MSVCRT.303
+    msvcrt_304   = MSVCRT.304
+    msvcrt_305   = MSVCRT.305
+    msvcrt_306   = MSVCRT.306
+    msvcrt_309   = MSVCRT.309
+    msvcrt_312   = MSVCRT.312
+    msvcrt_315   = MSVCRT.315
+    msvcrt_317   = MSVCRT.317
+    msvcrt_320   = MSVCRT.320
+    msvcrt_321   = MSVCRT.321
+    msvcrt_322   = MSVCRT.322
+    msvcrt_324   = MSVCRT.324
+    msvcrt_325   = MSVCRT.325
+    msvcrt_326   = MSVCRT.326
+    msvcrt_327   = MSVCRT.327
+    msvcrt_328   = MSVCRT.328
+    msvcrt_330   = MSVCRT.330
+    msvcrt_331   = MSVCRT.331
+    msvcrt_332   = MSVCRT.332
+    msvcrt_334   = MSVCRT.334
+    msvcrt_335   = MSVCRT.335
+    msvcrt_337   = MSVCRT.337
+    msvcrt_338   = MSVCRT.338
+    msvcrt_341   = MSVCRT.341
+    msvcrt_342   = MSVCRT.342
+    msvcrt_343   = MSVCRT.343
+    msvcrt_345   = MSVCRT.345
+    msvcrt_346   = MSVCRT.346
+    msvcrt_347   = MSVCRT.347
+    msvcrt_349   = MSVCRT.349
+    msvcrt_350   = MSVCRT.350
+    msvcrt_351   = MSVCRT.351
+    msvcrt_352   = MSVCRT.352
+    msvcrt_353   = MSVCRT.353
+    msvcrt_354   = MSVCRT.354
+    msvcrt_355   = MSVCRT.355
+    msvcrt_357   = MSVCRT.357
+    msvcrt_359   = MSVCRT.359
+    msvcrt_360   = MSVCRT.360
+    msvcrt_361   = MSVCRT.361
+    msvcrt_362   = MSVCRT.362
+    msvcrt_363   = MSVCRT.363
+    msvcrt_364   = MSVCRT.364
+    msvcrt_365   = MSVCRT.365
+    msvcrt_366   = MSVCRT.366
+    msvcrt_367   = MSVCRT.367
+    msvcrt_368   = MSVCRT.368
+    msvcrt_369   = MSVCRT.369
+    msvcrt_375   = MSVCRT.375
+    msvcrt_379   = MSVCRT.379
+    msvcrt_380   = MSVCRT.380
+    msvcrt_381   = MSVCRT.381
+    msvcrt_382   = MSVCRT.382
+    msvcrt_385   = MSVCRT.385
+    msvcrt_386   = MSVCRT.386
+    msvcrt_387   = MSVCRT.387
+    msvcrt_388   = MSVCRT.388
+    msvcrt_389   = MSVCRT.389
+    msvcrt_394   = MSVCRT.394
+    msvcrt_395   = MSVCRT.395
+    msvcrt_400   = MSVCRT.400
+    msvcrt_404   = MSVCRT.404
+    msvcrt_406   = MSVCRT.406
+    msvcrt_407   = MSVCRT.407
+    msvcrt_409   = MSVCRT.409
+    msvcrt_410   = MSVCRT.410
+    msvcrt_412   = MSVCRT.412
+    msvcrt_414   = MSVCRT.414
+    msvcrt_415   = MSVCRT.415
+    msvcrt_416   = MSVCRT.416
+    msvcrt_417   = MSVCRT.417
+    msvcrt_418   = MSVCRT.418
+    msvcrt_419   = MSVCRT.419
+    msvcrt_421   = MSVCRT.421
+    msvcrt_422   = MSVCRT.422
+    msvcrt_423   = MSVCRT.423
+    msvcrt_424   = MSVCRT.424
+    msvcrt_425   = MSVCRT.425
+    msvcrt_426   = MSVCRT.426
+    msvcrt_428   = MSVCRT.428
+    msvcrt_430   = MSVCRT.430
+    msvcrt_432   = MSVCRT.432
+    msvcrt_433   = MSVCRT.433
+    msvcrt_434   = MSVCRT.434
+    msvcrt_435   = MSVCRT.435
+    msvcrt_436   = MSVCRT.436
+    msvcrt_437   = MSVCRT.437
+    msvcrt_438   = MSVCRT.438
+    msvcrt_439   = MSVCRT.439
+    msvcrt_440   = MSVCRT.440
+    msvcrt_442   = MSVCRT.442
+    msvcrt_444   = MSVCRT.444
+    msvcrt_445   = MSVCRT.445
+    msvcrt_447   = MSVCRT.447
+    msvcrt_450   = MSVCRT.450
+    msvcrt_451   = MSVCRT.451
+    msvcrt_452   = MSVCRT.452
+    msvcrt_453   = MSVCRT.453
+    msvcrt_454   = MSVCRT.454
+    msvcrt_455   = MSVCRT.455
+    msvcrt_457   = MSVCRT.457
+    msvcrt_458   = MSVCRT.458
+    msvcrt_459   = MSVCRT.459
+    msvcrt_466   = MSVCRT.466
+    msvcrt_467   = MSVCRT.467
+    msvcrt_468   = MSVCRT.468
+    msvcrt_469   = MSVCRT.469
+    msvcrt_471   = MSVCRT.471
+    msvcrt_473   = MSVCRT.473
+    msvcrt_474   = MSVCRT.474
+    msvcrt_475   = MSVCRT.475
+    msvcrt_476   = MSVCRT.476
+    msvcrt_499   = MSVCRT.499
+    msvcrt_500   = MSVCRT.500
+    msvcrt_501   = MSVCRT.501
+    msvcrt_512   = MSVCRT.512
+    msvcrt_533   = MSVCRT.533
+    msvcrt_535   = MSVCRT.535
+    msvcrt_538   = MSVCRT.538
+    msvcrt_539   = MSVCRT.539
+    msvcrt_540   = MSVCRT.540
+    msvcrt_541   = MSVCRT.541
+    msvcrt_542   = MSVCRT.542
+    msvcrt_543   = MSVCRT.543
+    msvcrt_544   = MSVCRT.544
+    msvcrt_545   = MSVCRT.545
+    msvcrt_546   = MSVCRT.546
+    msvcrt_547   = MSVCRT.547
+    msvcrt_548   = MSVCRT.548
+    msvcrt_549   = MSVCRT.549
+    msvcrt_550   = MSVCRT.550
+    msvcrt_551   = MSVCRT.551
+    msvcrt_552   = MSVCRT.552
+    msvcrt_553   = MSVCRT.553
+    msvcrt_554   = MSVCRT.554
+    msvcrt_555   = MSVCRT.555
+    msvcrt_556   = MSVCRT.556
+    msvcrt_557   = MSVCRT.557
+    msvcrt_558   = MSVCRT.558
+    msvcrt_559   = MSVCRT.559
+    msvcrt_560   = MSVCRT.560
+    msvcrt_561   = MSVCRT.561
+    msvcrt_562   = MSVCRT.562
+    msvcrt_563   = MSVCRT.563
+    msvcrt_564   = MSVCRT.564
+    msvcrt_565   = MSVCRT.565
+    msvcrt_566   = MSVCRT.566
+    msvcrt_567   = MSVCRT.567
+    msvcrt_568   = MSVCRT.568
+    msvcrt_569   = MSVCRT.569
+    msvcrt_570   = MSVCRT.570
+    msvcrt_571   = MSVCRT.571
+    msvcrt_572   = MSVCRT.572
+    msvcrt_574   = MSVCRT.574
+    msvcrt_575   = MSVCRT.575
+    msvcrt_576   = MSVCRT.576
+    msvcrt_577   = MSVCRT.577
+    msvcrt_578   = MSVCRT.578
+    msvcrt_579   = MSVCRT.579
+    msvcrt_580   = MSVCRT.580
+    msvcrt_582   = MSVCRT.582
+    msvcrt_583   = MSVCRT.583
+    msvcrt_584   = MSVCRT.584
+    msvcrt_585   = MSVCRT.585
+    msvcrt_586   = MSVCRT.586
+    msvcrt_587   = MSVCRT.587
+    msvcrt_588   = MSVCRT.588
+    msvcrt_589   = MSVCRT.589
+    msvcrt_590   = MSVCRT.590
+    msvcrt_591   = MSVCRT.591
+    msvcrt_592   = MSVCRT.592
+    msvcrt_593   = MSVCRT.593
+    msvcrt_594   = MSVCRT.594
+    msvcrt_595   = MSVCRT.595
+    msvcrt_596   = MSVCRT.596
+    msvcrt_599   = MSVCRT.599
+    msvcrt_600   = MSVCRT.600
+    msvcrt_601   = MSVCRT.601
+    msvcrt_602   = MSVCRT.602
+    msvcrt_603   = MSVCRT.603
+    msvcrt_604   = MSVCRT.604
+    msvcrt_605   = MSVCRT.605
+    msvcrt_606   = MSVCRT.606
+    msvcrt_607   = MSVCRT.607
+    msvcrt_608   = MSVCRT.608
+    msvcrt_609   = MSVCRT.609
+    msvcrt_610   = MSVCRT.610
+    msvcrt_611   = MSVCRT.611
+    msvcrt_612   = MSVCRT.612
+    msvcrt_613   = MSVCRT.613
+    msvcrt_614   = MSVCRT.614
+    msvcrt_615   = MSVCRT.615
+    msvcrt_616   = MSVCRT.616
+    msvcrt_617   = MSVCRT.617
+    msvcrt_618   = MSVCRT.618
+    msvcrt_619   = MSVCRT.619
+    msvcrt_620   = MSVCRT.620
+    msvcrt_621   = MSVCRT.621
+    msvcrt_622   = MSVCRT.622
+    msvcrt_623   = MSVCRT.623
+    msvcrt_624   = MSVCRT.624
+    msvcrt_625   = MSVCRT.625
+    msvcrt_626   = MSVCRT.626
+    msvcrt_627   = MSVCRT.627
+    msvcrt_628   = MSVCRT.628
+    msvcrt_630   = MSVCRT.630
+    msvcrt_631   = MSVCRT.631
+    msvcrt_632   = MSVCRT.632
+    msvcrt_633   = MSVCRT.633
+    msvcrt_634   = MSVCRT.634
+    msvcrt_635   = MSVCRT.635
+    msvcrt_636   = MSVCRT.636
+    msvcrt_637   = MSVCRT.637
+    msvcrt_638   = MSVCRT.638
+    msvcrt_639   = MSVCRT.639
+    msvcrt_640   = MSVCRT.640
+    msvcrt_641   = MSVCRT.641
+    msvcrt_642   = MSVCRT.642
+    msvcrt_643   = MSVCRT.643
+    msvcrt_644   = MSVCRT.644
+    msvcrt_645   = MSVCRT.645
+    msvcrt_646   = MSVCRT.646
+    msvcrt_647   = MSVCRT.647
+    msvcrt_648   = MSVCRT.648
+    msvcrt_649   = MSVCRT.649
+    msvcrt_650   = MSVCRT.650
+    msvcrt_653   = MSVCRT.653
+    msvcrt_655   = MSVCRT.655
+    msvcrt_656   = MSVCRT.656
+    msvcrt_657   = MSVCRT.657
+    msvcrt_658   = MSVCRT.658
+    msvcrt_659   = MSVCRT.659
+    msvcrt_660   = MSVCRT.660
+    msvcrt_661   = MSVCRT.661
+    msvcrt_662   = MSVCRT.662
+    msvcrt_663   = MSVCRT.663
+    msvcrt_664   = MSVCRT.664
+    msvcrt_665   = MSVCRT.665
+    msvcrt_666   = MSVCRT.666
+    msvcrt_667   = MSVCRT.667
+    msvcrt_668   = MSVCRT.668
+    msvcrt_669   = MSVCRT.669
+    msvcrt_670   = MSVCRT.670
+    msvcrt_671   = MSVCRT.671
+    msvcrt_672   = MSVCRT.672
+    msvcrt_673   = MSVCRT.673
+    msvcrt_674   = MSVCRT.674
+    msvcrt_675   = MSVCRT.675
+    msvcrt_676   = MSVCRT.676
+    msvcrt_677   = MSVCRT.677
+    msvcrt_678   = MSVCRT.678
+    msvcrt_679   = MSVCRT.679
+    msvcrt_680   = MSVCRT.680
+    msvcrt_681   = MSVCRT.681
+    msvcrt_682   = MSVCRT.682
+    msvcrt_683   = MSVCRT.683
+    msvcrt_684   = MSVCRT.684
+    msvcrt_685   = MSVCRT.685
+    msvcrt_686   = MSVCRT.686
+    msvcrt_687   = MSVCRT.687
+    msvcrt_688   = MSVCRT.688
+    msvcrt_689   = MSVCRT.689
+    msvcrt_690   = MSVCRT.690
+    msvcrt_691   = MSVCRT.691
+    msvcrt_692   = MSVCRT.692
+    msvcrt_693   = MSVCRT.693
+    msvcrt_694   = MSVCRT.694
+    msvcrt_695   = MSVCRT.695
+    msvcrt_696   = MSVCRT.696
+    msvcrt_697   = MSVCRT.697
+    msvcrt_698   = MSVCRT.698
+    msvcrt_699   = MSVCRT.699
+    msvcrt_700   = MSVCRT.700
+    msvcrt_701   = MSVCRT.701
+    msvcrt_702   = MSVCRT.702
+    msvcrt_703   = MSVCRT.703
+    msvcrt_704   = MSVCRT.704
+    msvcrt_705   = MSVCRT.705
+    msvcrt_706   = MSVCRT.706
+    msvcrt_707   = MSVCRT.707
+    msvcrt_708   = MSVCRT.708
+    msvcrt_709   = MSVCRT.709
+    msvcrt_710   = MSVCRT.710
+    msvcrt_711   = MSVCRT.711
+    msvcrt_712   = MSVCRT.712
+    msvcrt_713   = MSVCRT.713
+    msvcrt_714   = MSVCRT.714
+    msvcrt_715   = MSVCRT.715
+    msvcrt_716   = MSVCRT.716
+    msvcrt_717   = MSVCRT.717
+    msvcrt_719   = MSVCRT.719
+    msvcrt_720   = MSVCRT.720
+    msvcrt_721   = MSVCRT.721
+    msvcrt_722   = MSVCRT.722
+    msvcrt_723   = MSVCRT.723
+    msvcrt_724   = MSVCRT.724
+    msvcrt_725   = MSVCRT.725
+    msvcrt_726   = MSVCRT.726
+    msvcrt_728   = MSVCRT.728
+    msvcrt_729   = MSVCRT.729
+    msvcrt_730   = MSVCRT.730
+    msvcrt_731   = MSVCRT.731
+    msvcrt_733   = MSVCRT.733
+    msvcrt_734   = MSVCRT.734
+    msvcrt_735   = MSVCRT.735
+
 EXPORTS
-    ??2@YAPAXI@Z            @1
-    ??3@YAXPAX@Z            @2
-    ?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z   @3
-    _CIacos         @4
-    _CIasin         @5
-    _CIatan         @6
-    _CIatan2        @7
-    _CIcos          @8
-    _CIcosh         @9
-    _CIexp          @10
-    _CIfmod         @11
-    _CIlog          @12
-    _CIlog10        @13
-    _CIpow          @14
-    _CIsin          @15
-    _CIsinh         @16
-    _CIsqrt         @17
-    _CItan          @18
-    _CItanh         @19
-    _HUGE_dll = MSVCRT_HUGE  @20
-    _XcptFilter     @21
-    __GetMainArgs   @22
-    __argc_dll = MSVCRT__argc @23
-    __argv_dll = MSVCRT__argv @24
-    __dllonexit     @25
-    __doserrno      @26
-;    __fpecode       @27
-    __isascii       @28
-    __iscsym        @29
-    __iscsymf       @30
-    __mb_cur_max_dll = MSVCRT_mb_max @31
-;   __pxcptinfoptrs   @32
-    __threadhandle    @33
-    __threadid        @34
-    __toascii         @35
-    _abnormal_termination  @36
-    _access           @37
-    _acmdln_dll = MSVCRT__acmdln @38
-;   _aexit_rtn_dll    @39
-    _amsg_exit        @40
-    _assert           @41
-    _basemajor_dll   = CRTDLL__basemajor_dll      @42
-    _baseminor_dll   = CRTDLL__baseminor_dll      @43
-    _baseversion_dll = CRTDLL__baseversion_dll    @44
-    _beep  @45
-    _beginthread  @46
-    _c_exit   @47
-    _cabs     @48
-    _cexit    @49
-    _cgets    @50
-    _chdir    @51
-    _chdrive  @52
-    _chgsign  @53
-    _chmod    @54
-    _chsize   @55
-    _clearfp   @56
-    _close     @57
-    _commit    @58
-    _commode_dll = MSVCRT_commode @59
-    _control87    @60
-    _controlfp    @61
-    _copysign     @62
-    _cprintf      @63
-    _cpumode_dll  = CRTDLL__cpumode_dll        @64
-    _cputs       @65
-    _creat       @66
-    _cscanf      @67
-    _ctype       @68
-    _cwait       @69
-;    _daylight_dll   @70
-    _dup            @71
-;   _dup2           @72
-    _ecvt           @73
-    _endthread      @74
-    _environ_dll = MSVCRT__environ   @75
-    _eof            @76
-    _errno          @77
-    _except_handler2  @78
-    _execl            @79
-;    _execle           @80
-    _execlp            @81
-    _execlpe           @82
-    _execv             @83
-    _execve            @84
-    _execvp            @85
-    _execvpe           @86
-    _exit              @87
-    _expand            @88
-    _fcloseall         @89
-    _fcvt              @90
-    _fdopen            @91
-    _fgetchar          @92
-    _fgetwchar         @93
-    _filbuf            @94
-;    _fileinfo_dll      @95
-    _filelength        @96
-    _fileno            @97
-    _findclose         @98
-    _findfirst         @99
-    _findnext          @100
-    _finite            @101
-    _flsbuf            @102
-    _flushall          @103
-    _fmode_dll = MSVCRT__fmode  @104
-    _fpclass           @105
-;   _fpieee_flt        @106
-    _fpreset           @107
-    _fputchar          @108
-    _fputwchar         @109
-    _fsopen            @110
-    _fstat          = CRTDLL__fstat  @111
-    _ftime             @112
-    _ftol              @113
-    _fullpath          @114
-    _futime            @115
-    _gcvt              @116
-    _get_osfhandle     @117
-    _getch             @118
-    _getche            @119
-    _getcwd            @120
-    _getdcwd           @121
-    _getdiskfree       @122
-    _getdllprocaddr    @123
-    _getdrive          @124
-    _getdrives         @125
-    _getpid            @126
-;   _getsystime        @127
-    _getw              @128
-    _global_unwind2    @129
-    _heapchk           @130
-    _heapmin           @131
-    _heapset           @132
-    _heapwalk          @133
-    _hypot             @134
-    _initterm          @135
-    _iob               @136
-    _isatty            @137
-    _isctype           @138
-;   _ismbbalnum        @139
-;   _ismbbalpha        @140
-;   _ismbbgraph        @141
-;   _ismbbkalnum       @142
-    _ismbbkana         @143
-;   _ismbbkpunct       @144
-    _ismbblead         @145
-;   _ismbbprint        @146
-;   _ismbbpunct        @147
-    _ismbbtrail        @148
-    _ismbcalpha        @149
-    _ismbcdigit        @150
-    _ismbchira         @151
-    _ismbckata         @152
-;   _ismbcl0           @153
-;   _ismbcl1           @154
-;   _ismbcl2           @155
-;   _ismbclegal        @156
-    _ismbclower        @157
-    _ismbcprint        @158
-    _ismbcspace        @159
-    _ismbcsymbol       @160
-    _ismbcupper        @161
-    _ismbslead         @162
-    _ismbstrail        @163
-    _isnan             @164
-    _itoa              @165
-    _itow              @600 ; @@@PH fix ordinal
-    _j0                @166
-    _j1                @167
-    _jn                @168
-    _kbhit             @169
-    _lfind             @170
-    _loaddll           @171
-    _local_unwind2     @172
-    _locking           @173
-    _logb              @174
-    _lrotl             @175
-    _lrotr             @176
-    _lsearch           @177
-    _lseek             @178
-    _ltoa              @179
-    _ltow              @601   ; @@@PH ordinal missing!
-    _makepath          @180
-    _matherr           @181
-    _mbbtombc          @182
-;   _mbbtype           @183
-    _mbccpy            @184
-;   _mbcjistojms       @185
-;   _mbcjmstojis       @186
-    _mbclen            @187
-;   _mbctohira         @188
-;   _mbctokata         @189
-    _mbctolower        @190
-;   _mbctombb          @191
-    _mbctoupper        @192
-;   _mbctype           @193
-;   _mbsbtype          @194
-    _mbscat            @195
-    _mbschr            @196
-    _mbscmp            @197
-    _mbscpy            @198
-    _mbscspn           @199
-    _mbsdec            @200
-    _mbsdup            @201
-    _mbsicmp           @202
-    _mbsinc            @203
-    _mbslen            @204
-    _mbslwr            @205
-;   _mbsnbcat          @206
-    _mbsnbcmp          @207
-    _mbsnbcnt          @208
-    _mbsnbcpy          @209
-    _mbsnbicmp         @210
-;   _mbsnbset          @211
-    _mbsncat           @212
-    _mbsnccnt          @213
-    _mbsncmp           @214
-    _mbsncpy           @215
-    _mbsnextc          @216
-    _mbsnicmp          @217
-    _mbsninc           @218
-    _mbsnset           @219
-    _mbspbrk           @220
-    _mbsrchr           @221
-    _mbsrev            @222
-    _mbsset            @223
-    _mbsspn            @224
-;   _mbsspnp           @225
-    _mbsstr            @226
-;   _mbstok            @227
-    _mbstrlen          @228
-    _mbsupr            @229
-    _memccpy           @230
-    _memicmp           @231
-    _mkdir             @232
-    _mktemp            @233
-    _msize             @234
-    _nextafter         @235
-    _onexit            @236
-    _open              @237
-    _open_osfhandle    @238
-    _osmajor_dll  =    CRTDLL__osmajor_dll        @239
-    _osminor_dll  =    CRTDLL__osminor_dll        @240
-    _osmode_dll   =    CRTDLL__osmode_dll     @241
-;   _osver_dll         @242
-    _osversion_dll =   CRTDLL__osversion_dll      @243
-    _pclose            @244
-    _pctype_dll = MSVCRT__pctype @245
-;   _pgmptr_dll        @246
-    _pipe              @247
-    _popen             @248
-    _purecall          @249
-    _putch             @250
-    _putenv            @251
-    _putw              @252
-;   _pwctype_dll       @253
-    _read              @254
-    _rmdir             @255
-    _rmtmp             @256
-    _rotl              @257
-    _rotr              @258
-    _scalb             @259
-    _searchenv         @260
-;   _seterrormode      @261
-    _setjmp            @262
-    _setmode           @263
-;   _setsystime        @264
-    _sleep             @265
-    _snprintf          @266
-    _snwprintf         @267
-    _sopen             @268
-    _spawnl            @269
-    _spawnle           @270
-    _spawnlp           @271
-    _spawnlpe          @272
-    _spawnv            @273
-    _spawnve           @274
-    _spawnvp           @275
-    _spawnvpe          @276
-    _splitpath         @277
-    _stat           = CRTDLL__stat         @278
-    _statusfp         @279
-    _strcmpi          @280
-    _strdate          @281
-    _strdec           @282
-    _strdup           @283
-    _strerror         @284
-    _stricmp          @285
-;   _stricoll         @286
-    _strinc           @287
-    _strlwr           @288
-    _strncnt          @289
-    _strnextc         @290
-    _strnicmp         @291
-    _strninc          @292
-    _strnset          @293
-    _strrev           @294
-    _strset           @295
-    _strspnp          @296
-    _strtime          @297
-    _strupr           @298
-    _swab             @299
-    _sys_errlist      @300
-    _sys_nerr_dll = MSVCRT__sys_nerr  @301
-    _tell             @302
-    _tempnam          @303
-;   _timezone_dll     @304
-    _tolower          @305
-    _toupper          @306
-    _tzname           @307
-    _tzset = MSVCRT_tzset @308
-    _ultoa            @309
-    _ultow            @602 ; @@@PH ordinal missing
-    _umask            @310
-    _ungetch          @311
-    _unlink           @312
-    _unloaddll        @313
-    _utime            @314
-    _vsnprintf        @315
-    _vsnwprintf       @316
-    _wcsdup           @317
-    _wcsicmp          @318
-    _wcsicoll         @319
-    _wcslwr           @320
-    _wcsnicmp         @321
-    _wcsnset          @322
-    _wcsrev           @323
-    _wcsset           @324
-    _wcsupr           @325
-    _winmajor_dll = MSVCRT_winmajor_dll       @326
-    _winminor_dll = MSVCRT_winminor_dll       @327
-    _winver_dll   = MSVCRT_winver_dll      @328
-    _write            @329
-    _wtoi             @330
-    _wtol             @331
-    _y0               @332
-    _y1               @333
-    _yn               @334
-    abort             @335
-    abs               @336
-    acos              @337
-    asctime           @338
-    asin              @339
-    atan              @340
-    atan2             @341
-    atexit            @342
-    atof              @343
-    atoi              @344
-    atol              @345
-    bsearch           @346
-    calloc            @347
-    ceil              @348
-    clearerr          @349
-    clock             @350
-    cos               @351
-    cosh              @352
-    ctime             @353
-    difftime          @354
-    div               @355
-    exit              @356
-    exp               @357
-    fabs              @358
-    fclose            @359
-    feof              @360
-    ferror            @361
-    fflush            @362
-    fgetc             @363
-    fgetpos           @364
-    fgets             @365
-    fgetwc            @366
-    floor             @367
-    fmod              @368
-    fopen             @369
-    fprintf           @370
-    fputc             @371
-    fputs             @372
-    fputwc            @373
-    fread             @374
-    free              @375
-    freopen           @376
-    frexp             @377
-    fscanf            @378
-    fseek             @379
-    fsetpos           @380
-    ftell             @381
-    fwprintf          @382
-    fwrite            @383
-    fwscanf           @384
-    getc              @385
-    getchar           @386
-    getenv            @387
-    gets              @388
-    gmtime = MSVCRT_gmtime  @389
-    is_wctype         @390
-    isalnum           @391
-    isalpha           @392
-    iscntrl           @393
-    isdigit           @394
-    isgraph           @395
-    isleadbyte        @396
-    islower           @397
-    isprint           @398
-    ispunct           @399
-    isspace           @400
-    isupper           @401
-    iswalnum          @402
-    iswalpha          @403
-    iswascii          @404
-    iswcntrl          @405
-    iswctype          @406
-    iswdigit          @407
-    iswgraph          @408
-    iswlower          @409
-    iswprint          @410
-    iswpunct          @411
-    iswspace          @412
-    iswupper          @413
-    iswxdigit         @414
-    isxdigit          @415
-    labs              @416
-    ldexp             @417
-    ldiv              @418
-    localeconv        @419
-    localtime         @420
-    log               @421
-    log10             @422
-    longjmp           @423
-    malloc            @424
-    mblen             @425
-    mbstowcs          @426
-    mbtowc            @427
-    memchr            @428
-    memcmp            @429
-    memcpy            @430
-    memmove           @431
-    memset            @432
-    mktime = MSVCRT_mktime   @433
-    modf              @434
-    perror            @435
-    pow               @436
-    printf            @437
-    putc              @438
-    putchar           @439
-    puts              @440
-    qsort             @441
-    raise             @442
-    rand              @443
-    realloc           @444
-    remove            @445
-    rename            @446
-    rewind            @447
-    scanf             @448
-    setbuf            @449
-    setlocale         @450
-    setvbuf           @451
-    signal            @452
-    sin               @453
-    sinh              @454
-    sprintf           @455
-    sqrt              @456
-    srand             @457
-    sscanf            @458
-    strcat            @459
-    strchr            @460
-    strcmp            @461
-    strcoll           @462
-    strcpy            @463
-    strcspn           @464
-    strerror          @465
-    strftime          @466
-    strlen            @467
-    strncat           @468
-    strncmp           @469
-    strncpy           @470
-    strpbrk           @471
-    strrchr           @472
-    strspn            @473
-    strstr            @474
-    strtod            @475
-    strtok            @476
-    strtol            @477
-    strtoul           @478
-    strxfrm           @479
-    swprintf          @480
-    swscanf           @481
-    system            @482
-    tan               @483
-    tanh              @484
-    time              @485
-    tmpfile           @486
-    tmpnam            @487
-    tolower           @488
-    toupper           @489
-    towlower          @490
-    towupper          @491
-    ungetc            @492
-    ungetwc           @493
-    vfprintf          @494
-    vfwprintf         @495
-    vprintf           @496
-    vsprintf          @497
-    vswprintf         @498
-    vwprintf          @499
-    wcscat            @500
-    wcschr            @501
-    wcscmp            @502
-    wcscoll           @503
-    wcscpy            @504
-    wcscspn           @505
-;   wcsftime          @506
-    wcslen            @507
-    wcsncat           @508
-    wcsncmp           @509
-    wcsncpy           @510
-    wcspbrk           @511
-    wcsrchr           @512
-    wcsspn            @513
-    wcsstr            @514
-;   wcstod            @515
-    wcstok            @516
-    wcstol            @517
-    wcstombs          @518
-    wcstoul           @519
-;   wcsxfrm           @520
-    wctomb            @521
-    wprintf           @522
-    wscanf            @523
+    '??2@YAPAXI@Z'                           = msvcrt_15 @1
+    '??3@YAXPAX@Z'                           = msvcrt_17 @2
+    '?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z'  = msvcrt_33 @3
+    '_CIacos'                                = msvcrt_45 @4
+    '_CIasin'                                = msvcrt_46 @5
+    '_CIatan'                                = msvcrt_47 @6
+    '_CIatan2'                               = msvcrt_48 @7
+    '_CIcos'                                 = msvcrt_49 @8
+    '_CIcosh'                                = msvcrt_50 @9
+    '_CIexp'                                 = msvcrt_51 @10
+    '_CIfmod'                                = msvcrt_52 @11
+    '_CIlog'                                 = msvcrt_53 @12
+    '_CIlog10'                               = msvcrt_54 @13
+    '_CIpow'                                 = msvcrt_55 @14
+    '_CIsin'                                 = msvcrt_56 @15
+    '_CIsinh'                                = msvcrt_57 @16
+    '_CIsqrt'                                = msvcrt_58 @17
+    '_CItan'                                 = msvcrt_59 @18
+    '_CItanh'                                = msvcrt_60 @19
+    '_HUGE_dll'                              = msvcrt_68 @20
+    '_XcptFilter'                            = msvcrt_70 @21
+    '__GetMainArgs'                          = _CRTDLL___GetMainArgs @22
+    '__argc_dll'                             = msvcrt_78 @23
+    '__argv_dll'                             = msvcrt_79 @24
+    '__dllonexit'                            = msvcrt_80 @25
+    '__doserrno'                             = msvcrt_81 @26
+    '__isascii'                              = msvcrt_84 @28
+    '__iscsym'                               = msvcrt_85 @29
+    '__iscsymf'                              = msvcrt_86 @30
+    '__mb_cur_max_dll'                       = msvcrt_88 @31
+    '__threadhandle'                         = msvcrt_115 @33
+    '__threadid'                             = msvcrt_116 @34
+    '__toascii'                              = msvcrt_117 @35
+    '_abnormal_termination'                  = msvcrt_124 @36
+    '_access'                                = msvcrt_125 @37
+    '_acmdln_dll'                            = msvcrt_126 @38
+    '_amsg_exit'                             = msvcrt_141 @40
+    '_assert'                                = msvcrt_142 @41
+    '_basemajor_dll'                         = _CRTDLL__basemajor_dll @42
+    '_baseminor_dll'                         = _CRTDLL__baseminor_dll @43
+    '_baseversion_dll'                       = _CRTDLL__baseversion_dll @44
+    '_beep'                                  = msvcrt_143 @45
+    '_beginthread'                           = msvcrt_145 @46
+    '_c_exit'                                = msvcrt_147 @47
+    '_cabs'                                  = msvcrt_148 @48
+    '_cexit'                                 = msvcrt_150 @49
+    '_cgets'                                 = msvcrt_151 @50
+    '_chdir'                                 = msvcrt_152 @51
+    '_chdrive'                               = msvcrt_153 @52
+    '_chgsign'                               = msvcrt_154 @53
+    '_chmod'                                 = msvcrt_156 @54
+    '_chsize'                                = _CRTDLL__chsize @55
+    '_clearfp'                               = msvcrt_157 @56
+    '_close'                                 = msvcrt_158 @57
+    '_commit'                                = msvcrt_159 @58
+    '_commode_dll'                           = msvcrt_160 @59
+    '_control87'                             = msvcrt_161 @60
+    '_controlfp'                             = msvcrt_162 @61
+    '_copysign'                              = msvcrt_163 @62
+    '_cprintf'                               = msvcrt_164 @63
+    '_cpumode_dll'                           = _CRTDLL__cpumode_dll @64
+    '_cputs'                                 = msvcrt_165 @65
+    '_creat'                                 = msvcrt_166 @66
+    '_cscanf'                                = msvcrt_167 @67
+    '_ctype'                                 = msvcrt_168 @68
+    '_cwait'                                 = msvcrt_169 @69
+    '_dup'                                   = msvcrt_1057 @71
+    '_ecvt'                                  = msvcrt_170 @73
+    '_endthread'                             = msvcrt_171 @74
+    '_environ_dll'                           = msvcrt_173 @75
+    '_eof'                                   = msvcrt_174 @76
+    '_errno'                                 = msvcrt_175 @77
+    '_except_handler2'                       = msvcrt_176 @78
+    '_execl'                                 = msvcrt_178 @79
+    '_execlp'                                = msvcrt_180 @81
+    '_execlpe'                               = _CRTDLL__execlpe @82
+    '_execv'                                 = msvcrt_182 @83
+    '_execve'                                = msvcrt_183 @84
+    '_execvp'                                = msvcrt_184 @85
+    '_execvpe'                               = msvcrt_185 @86
+    '_exit'                                  = msvcrt_186 @87
+    '_expand'                                = msvcrt_187 @88
+    '_fcloseall'                             = msvcrt_188 @89
+    '_fcvt'                                  = msvcrt_189 @90
+    '_fdopen'                                = msvcrt_190 @91
+    '_fgetchar'                              = msvcrt_191 @92
+    '_fgetwchar'                             = msvcrt_192 @93
+    '_filbuf'                                = msvcrt_193 @94
+    '_filelength'                            = msvcrt_195 @96
+    '_fileno'                                = msvcrt_197 @97
+    '_findclose'                             = msvcrt_198 @98
+    '_findfirst'                             = msvcrt_199 @99
+    '_findnext'                              = msvcrt_201 @100
+    '_finite'                                = msvcrt_203 @101
+    '_flsbuf'                                = msvcrt_204 @102
+    '_flushall'                              = msvcrt_205 @103
+    '_fmode_dll'                             = msvcrt_206 @104
+    '_fpclass'                               = msvcrt_207 @105
+    '_fpreset'                               = msvcrt_209 @107
+    '_fputchar'                              = msvcrt_210 @108
+    '_fputwchar'                             = msvcrt_211 @109
+    '_fsopen'                                = msvcrt_212 @110
+    '_fstat'                                 = msvcrt_213 @111
+    '_ftime'                                 = msvcrt_215 @112
+    '_ftol'                                  = msvcrt_216 @113
+    '_fullpath'                              = msvcrt_217 @114
+    '_futime'                                = msvcrt_218 @115
+    '_gcvt'                                  = msvcrt_219 @116
+    '_get_osfhandle'                         = msvcrt_220 @117
+    '_getch'                                 = msvcrt_222 @118
+    '_getche'                                = msvcrt_223 @119
+    '_getcwd'                                = msvcrt_224 @120
+    '_getdcwd'                               = msvcrt_225 @121
+    '_getdiskfree'                           = msvcrt_226 @122
+    '_getdllprocaddr'                        = msvcrt_227 @123
+    '_getdrive'                              = msvcrt_228 @124
+    '_getdrives'                             = msvcrt_229 @125
+    '_getpid'                                = msvcrt_232 @126
+    '_getw'                                  = msvcrt_234 @128
+    '_global_unwind2'                        = msvcrt_236 @129
+    '_heapchk'                               = msvcrt_238 @130
+    '_heapmin'                               = msvcrt_239 @131
+    '_heapset'                               = msvcrt_240 @132
+    '_heapwalk'                              = msvcrt_242 @133
+    '_hypot'                                 = msvcrt_243 @134
+    '_initterm'                              = msvcrt_246 @135
+    '_iob'                                   = msvcrt_250 @136
+    '_isatty'                                = msvcrt_252 @137
+    '_isctype'                               = msvcrt_253 @138
+    '_ismbbkana'                             = msvcrt_258 @143
+    '_ismbblead'                             = msvcrt_261 @145
+    '_ismbbtrail'                            = msvcrt_264 @148
+    '_ismbcalpha'                            = msvcrt_266 @149
+    '_ismbcdigit'                            = msvcrt_267 @150
+    '_ismbchira'                             = msvcrt_269 @151
+    '_ismbckata'                             = msvcrt_270 @152
+    '_ismbclower'                            = msvcrt_275 @157
+    '_ismbcprint'                            = msvcrt_276 @158
+    '_ismbcspace'                            = msvcrt_278 @159
+    '_ismbcsymbol'                           = msvcrt_279 @160
+    '_ismbcupper'                            = msvcrt_280 @161
+    '_ismbslead'                             = msvcrt_281 @162
+    '_ismbstrail'                            = msvcrt_282 @163
+    '_isnan'                                 = msvcrt_283 @164
+    '_itoa'                                  = msvcrt_284 @165
+    '_itow'                                  = msvcrt_285 @600
+    '_j0'                                    = msvcrt_286 @166
+    '_j1'                                    = msvcrt_287 @167
+    '_jn'                                    = msvcrt_288 @168
+    '_kbhit'                                 = msvcrt_289 @169
+    '_lfind'                                 = msvcrt_290 @170
+    '_loaddll'                               = msvcrt_291 @171
+    '_local_unwind2'                         = msvcrt_292 @172
+    '_locking'                               = msvcrt_294 @173
+    '_logb'                                  = msvcrt_295 @174
+    '_lrotl'                                 = msvcrt_297 @175
+    '_lrotr'                                 = msvcrt_298 @176
+    '_lsearch'                               = msvcrt_299 @177
+    '_lseek'                                 = msvcrt_300 @178
+    '_ltoa'                                  = msvcrt_302 @179
+    '_ltow'                                  = msvcrt_303 @601
+    '_makepath'                              = msvcrt_304 @180
+    '_matherr'                               = msvcrt_305 @181
+    '_mbbtombc'                              = msvcrt_306 @182
+    '_mbccpy'                                = msvcrt_309 @184
+    '_mbclen'                                = msvcrt_312 @187
+    '_mbctolower'                            = msvcrt_315 @190
+    '_mbctoupper'                            = msvcrt_317 @192
+    '_mbscat'                                = msvcrt_320 @195
+    '_mbschr'                                = msvcrt_321 @196
+    '_mbscmp'                                = msvcrt_322 @197
+    '_mbscpy'                                = msvcrt_324 @198
+    '_mbscspn'                               = msvcrt_325 @199
+    '_mbsdec'                                = msvcrt_326 @200
+    '_mbsdup'                                = msvcrt_327 @201
+    '_mbsicmp'                               = msvcrt_328 @202
+    '_mbsinc'                                = msvcrt_330 @203
+    '_mbslen'                                = msvcrt_331 @204
+    '_mbslwr'                                = msvcrt_332 @205
+    '_mbsnbcmp'                              = msvcrt_334 @207
+    '_mbsnbcnt'                              = msvcrt_335 @208
+    '_mbsnbcpy'                              = msvcrt_337 @209
+    '_mbsnbicmp'                             = msvcrt_338 @210
+    '_mbsncat'                               = msvcrt_341 @212
+    '_mbsnccnt'                              = msvcrt_342 @213
+    '_mbsncmp'                               = msvcrt_343 @214
+    '_mbsncpy'                               = msvcrt_345 @215
+    '_mbsnextc'                              = msvcrt_346 @216
+    '_mbsnicmp'                              = msvcrt_347 @217
+    '_mbsninc'                               = msvcrt_349 @218
+    '_mbsnset'                               = msvcrt_350 @219
+    '_mbspbrk'                               = msvcrt_351 @220
+    '_mbsrchr'                               = msvcrt_352 @221
+    '_mbsrev'                                = msvcrt_353 @222
+    '_mbsset'                                = msvcrt_354 @223
+    '_mbsspn'                                = msvcrt_355 @224
+    '_mbsstr'                                = msvcrt_357 @226
+    '_mbstrlen'                              = msvcrt_359 @228
+    '_mbsupr'                                = msvcrt_360 @229
+    '_memccpy'                               = msvcrt_361 @230
+    '_memicmp'                               = msvcrt_362 @231
+    '_mkdir'                                 = msvcrt_363 @232
+    '_mktemp'                                = msvcrt_364 @233
+    '_msize'                                 = msvcrt_365 @234
+    '_nextafter'                             = msvcrt_366 @235
+    '_onexit'                                = msvcrt_367 @236
+    '_open'                                  = msvcrt_368 @237
+    '_open_osfhandle'                        = msvcrt_369 @238
+    '_osmajor_dll'                           = _CRTDLL__osmajor_dll @239
+    '_osminor_dll'                           = _CRTDLL__osminor_dll @240
+    '_osmode_dll'                            = _CRTDLL__osmode_dll @241
+    '_osversion_dll'                         = _CRTDLL__osversion_dll @243
+    '_pclose'                                = _CRTDLL__pclose @244
+    '_pctype_dll'                            = msvcrt_375 @245
+    '_pipe'                                  = _CRTDLL__pipe @247
+    '_popen'                                 = _CRTDLL__popen @248
+    '_purecall'                              = msvcrt_379 @249
+    '_putch'                                 = msvcrt_380 @250
+    '_putenv'                                = msvcrt_381 @251
+    '_putw'                                  = msvcrt_382 @252
+    '_read'                                  = msvcrt_385 @254
+    '_rmdir'                                 = msvcrt_386 @255
+    '_rmtmp'                                 = msvcrt_387 @256
+    '_rotl'                                  = msvcrt_388 @257
+    '_rotr'                                  = msvcrt_389 @258
+    '_scalb'                                 = msvcrt_394 @259
+    '_searchenv'                             = msvcrt_395 @260
+    '_setjmp'                                = msvcrt_400 @262
+    '_setmode'                               = msvcrt_404 @263
+    '_sleep'                                 = msvcrt_406 @265
+    '_snprintf'                              = msvcrt_407 @266
+    '_snwprintf'                             = _CRTDLL__snwprintf @267
+    '_sopen'                                 = msvcrt_409 @268
+    '_spawnl'                                = msvcrt_410 @269
+    '_spawnle'                               = _CRTDLL__spawnle @270
+    '_spawnlp'                               = msvcrt_412 @271
+    '_spawnlpe'                              = _CRTDLL__spawnlpe @272
+    '_spawnv'                                = msvcrt_414 @273
+    '_spawnve'                               = msvcrt_415 @274
+    '_spawnvp'                               = msvcrt_416 @275
+    '_spawnvpe'                              = msvcrt_417 @276
+    '_splitpath'                             = msvcrt_418 @277
+    '_stat'                                  = msvcrt_419 @278
+    '_statusfp'                              = msvcrt_421 @279
+    '_strcmpi'                               = msvcrt_422 @280
+    '_strdate'                               = msvcrt_423 @281
+    '_strdec'                                = _CRTDLL__strdec @282
+    '_strdup'                                = msvcrt_424 @283
+    '_strerror'                              = msvcrt_425 @284
+    '_stricmp'                               = msvcrt_426 @285
+    '_strinc'                                = _CRTDLL__strinc @287
+    '_strlwr'                                = msvcrt_428 @288
+    '_strncnt'                               = _CRTDLL__strncnt @289
+    '_strnextc'                              = _CRTDLL__strnextc @290
+    '_strnicmp'                              = msvcrt_430 @291
+    '_strninc'                               = _CRTDLL__strninc @292
+    '_strnset'                               = msvcrt_432 @293
+    '_strrev'                                = msvcrt_433 @294
+    '_strset'                                = msvcrt_434 @295
+    '_strspnp'                               = _CRTDLL__strspnp @296
+    '_strtime'                               = msvcrt_435 @297
+    '_strupr'                                = msvcrt_436 @298
+    '_swab'                                  = msvcrt_437 @299
+    '_sys_errlist'                           = msvcrt_438 @300
+    '_sys_nerr_dll'                          = msvcrt_439 @301
+    '_tell'                                  = msvcrt_440 @302
+    '_tempnam'                               = msvcrt_442 @303
+    '_tolower'                               = msvcrt_444 @305
+    '_toupper'                               = msvcrt_445 @306
+    '_tzname'                                = _CRTDLL__tzname @307
+    '_tzset'                                 = msvcrt_447 @308
+    '_ultoa'                                 = msvcrt_450 @309
+    '_ultow'                                 = msvcrt_451 @602
+    '_umask'                                 = msvcrt_452 @310
+    '_ungetch'                               = msvcrt_453 @311
+    '_unlink'                                = msvcrt_454 @312
+    '_unloaddll'                             = msvcrt_455 @313
+    '_utime'                                 = msvcrt_457 @314
+    '_vsnprintf'                             = msvcrt_458 @315
+    '_vsnwprintf'                            = msvcrt_459 @316
+    '_wcsdup'                                = msvcrt_466 @317
+    '_wcsicmp'                               = msvcrt_467 @318
+    '_wcsicoll'                              = msvcrt_468 @319
+    '_wcslwr'                                = msvcrt_469 @320
+    '_wcsnicmp'                              = msvcrt_471 @321
+    '_wcsnset'                               = msvcrt_473 @322
+    '_wcsrev'                                = msvcrt_474 @323
+    '_wcsset'                                = msvcrt_475 @324
+    '_wcsupr'                                = msvcrt_476 @325
+    '_winmajor_dll'                          = msvcrt_499 @326
+    '_winminor_dll'                          = msvcrt_500 @327
+    '_winver_dll'                            = msvcrt_501 @328
+    '_write'                                 = msvcrt_512 @329
+    '_wtoi'                                  = msvcrt_533 @330
+    '_wtol'                                  = msvcrt_535 @331
+    '_y0'                                    = msvcrt_538 @332
+    '_y1'                                    = msvcrt_539 @333
+    '_yn'                                    = msvcrt_540 @334
+    'abort'                                  = msvcrt_541 @335
+    'abs'                                    = msvcrt_542 @336
+    'acos'                                   = msvcrt_543 @337
+    'asctime'                                = msvcrt_544 @338
+    'asin'                                   = msvcrt_545 @339
+    'atan'                                   = msvcrt_546 @340
+    'atan2'                                  = msvcrt_547 @341
+    'atexit'                                 = msvcrt_548 @342
+    'atof'                                   = msvcrt_549 @343
+    'atoi'                                   = msvcrt_550 @344
+    'atol'                                   = msvcrt_551 @345
+    'bsearch'                                = msvcrt_552 @346
+    'calloc'                                 = msvcrt_553 @347
+    'ceil'                                   = msvcrt_554 @348
+    'clearerr'                               = msvcrt_555 @349
+    'clock'                                  = msvcrt_556 @350
+    'cos'                                    = msvcrt_557 @351
+    'cosh'                                   = msvcrt_558 @352
+    'ctime'                                  = msvcrt_559 @353
+    'difftime'                               = msvcrt_560 @354
+    'div'                                    = msvcrt_561 @355
+    'exit'                                   = msvcrt_562 @356
+    'exp'                                    = msvcrt_563 @357
+    'fabs'                                   = msvcrt_564 @358
+    'fclose'                                 = msvcrt_565 @359
+    'feof'                                   = msvcrt_566 @360
+    'ferror'                                 = msvcrt_567 @361
+    'fflush'                                 = msvcrt_568 @362
+    'fgetc'                                  = msvcrt_569 @363
+    'fgetpos'                                = msvcrt_570 @364
+    'fgets'                                  = msvcrt_571 @365
+    'fgetwc'                                 = msvcrt_572 @366
+    'floor'                                  = msvcrt_574 @367
+    'fmod'                                   = msvcrt_575 @368
+    'fopen'                                  = msvcrt_576 @369
+    'fprintf'                                = msvcrt_577 @370
+    'fputc'                                  = msvcrt_578 @371
+    'fputs'                                  = msvcrt_579 @372
+    'fputwc'                                 = msvcrt_580 @373
+    'fread'                                  = msvcrt_582 @374
+    'free'                                   = msvcrt_583 @375
+    'freopen'                                = msvcrt_584 @376
+    'frexp'                                  = msvcrt_585 @377
+    'fscanf'                                 = msvcrt_586 @378
+    'fseek'                                  = msvcrt_587 @379
+    'fsetpos'                                = msvcrt_588 @380
+    'ftell'                                  = msvcrt_589 @381
+    'fwprintf'                               = msvcrt_590 @382
+    'fwrite'                                 = msvcrt_591 @383
+    'fwscanf'                                = msvcrt_592 @384
+    'getc'                                   = msvcrt_593 @385
+    'getchar'                                = msvcrt_594 @386
+    'getenv'                                 = msvcrt_595 @387
+    'gets'                                   = msvcrt_596 @388
+    'gmtime'                                 = msvcrt_599 @389
+    'is_wctype'                              = msvcrt_600 @390
+    'isalnum'                                = msvcrt_601 @391
+    'isalpha'                                = msvcrt_602 @392
+    'iscntrl'                                = msvcrt_603 @393
+    'isdigit'                                = msvcrt_604 @394
+    'isgraph'                                = msvcrt_605 @395
+    'isleadbyte'                             = msvcrt_606 @396
+    'islower'                                = msvcrt_607 @397
+    'isprint'                                = msvcrt_608 @398
+    'ispunct'                                = msvcrt_609 @399
+    'isspace'                                = msvcrt_610 @400
+    'isupper'                                = msvcrt_611 @401
+    'iswalnum'                               = msvcrt_612 @402
+    'iswalpha'                               = msvcrt_613 @403
+    'iswascii'                               = msvcrt_614 @404
+    'iswcntrl'                               = msvcrt_615 @405
+    'iswctype'                               = msvcrt_616 @406
+    'iswdigit'                               = msvcrt_617 @407
+    'iswgraph'                               = msvcrt_618 @408
+    'iswlower'                               = msvcrt_619 @409
+    'iswprint'                               = msvcrt_620 @410
+    'iswpunct'                               = msvcrt_621 @411
+    'iswspace'                               = msvcrt_622 @412
+    'iswupper'                               = msvcrt_623 @413
+    'iswxdigit'                              = msvcrt_624 @414
+    'isxdigit'                               = msvcrt_625 @415
+    'labs'                                   = msvcrt_626 @416
+    'ldexp'                                  = msvcrt_627 @417
+    'ldiv'                                   = msvcrt_628 @418
+    'localeconv'                             = _CRTDLL_localeconv @419
+    'localtime'                              = msvcrt_630 @420
+    'log'                                    = msvcrt_631 @421
+    'log10'                                  = msvcrt_632 @422
+    'longjmp'                                = msvcrt_633 @423
+    'malloc'                                 = msvcrt_634 @424
+    'mblen'                                  = msvcrt_635 @425
+    'mbstowcs'                               = msvcrt_636 @426
+    'mbtowc'                                 = msvcrt_637 @427
+    'memchr'                                 = msvcrt_638 @428
+    'memcmp'                                 = msvcrt_639 @429
+    'memcpy'                                 = msvcrt_640 @430
+    'memmove'                                = msvcrt_641 @431
+    'memset'                                 = msvcrt_642 @432
+    'mktime'                                 = msvcrt_643 @433
+    'modf'                                   = msvcrt_644 @434
+    'perror'                                 = msvcrt_645 @435
+    'pow'                                    = msvcrt_646 @436
+    'printf'                                 = msvcrt_647 @437
+    'putc'                                   = msvcrt_648 @438
+    'putchar'                                = msvcrt_649 @439
+    'puts'                                   = msvcrt_650 @440
+    'qsort'                                  = msvcrt_653 @441
+    'raise'                                  = _CRTDLL_raise @442
+    'rand'                                   = msvcrt_655 @443
+    'realloc'                                = msvcrt_656 @444
+    'remove'                                 = msvcrt_657 @445
+    'rename'                                 = msvcrt_658 @446
+    'rewind'                                 = msvcrt_659 @447
+    'scanf'                                  = msvcrt_660 @448
+    'setbuf'                                 = msvcrt_661 @449
+    'setlocale'                              = msvcrt_662 @450
+    'setvbuf'                                = msvcrt_663 @451
+    'signal'                                 = msvcrt_664 @452
+    'sin'                                    = msvcrt_665 @453
+    'sinh'                                   = msvcrt_666 @454
+    'sprintf'                                = msvcrt_667 @455
+    'sqrt'                                   = msvcrt_668 @456
+    'srand'                                  = msvcrt_669 @457
+    'sscanf'                                 = msvcrt_670 @458
+    'strcat'                                 = msvcrt_671 @459
+    'strchr'                                 = msvcrt_672 @460
+    'strcmp'                                 = msvcrt_673 @461
+    'strcoll'                                = msvcrt_674 @462
+    'strcpy'                                 = msvcrt_675 @463
+    'strcspn'                                = msvcrt_676 @464
+    'strerror'                               = msvcrt_677 @465
+    'strftime'                               = msvcrt_678 @466
+    'strlen'                                 = msvcrt_679 @467
+    'strncat'                                = msvcrt_680 @468
+    'strncmp'                                = msvcrt_681 @469
+    'strncpy'                                = msvcrt_682 @470
+    'strpbrk'                                = msvcrt_683 @471
+    'strrchr'                                = msvcrt_684 @472
+    'strspn'                                 = msvcrt_685 @473
+    'strstr'                                 = msvcrt_686 @474
+    'strtod'                                 = msvcrt_687 @475
+    'strtok'                                 = msvcrt_688 @476
+    'strtol'                                 = msvcrt_689 @477
+    'strtoul'                                = msvcrt_690 @478
+    'strxfrm'                                = msvcrt_691 @479
+    'swprintf'                               = msvcrt_692 @480
+    'swscanf'                                = msvcrt_693 @481
+    'system'                                 = msvcrt_694 @482
+    'tan'                                    = msvcrt_695 @483
+    'tanh'                                   = msvcrt_696 @484
+    'time'                                   = msvcrt_697 @485
+    'tmpfile'                                = msvcrt_698 @486
+    'tmpnam'                                 = msvcrt_699 @487
+    'tolower'                                = msvcrt_700 @488
+    'toupper'                                = msvcrt_701 @489
+    'towlower'                               = msvcrt_702 @490
+    'towupper'                               = msvcrt_703 @491
+    'ungetc'                                 = msvcrt_704 @492
+    'ungetwc'                                = msvcrt_705 @493
+    'vfprintf'                               = msvcrt_706 @494
+    'vfwprintf'                              = msvcrt_707 @495
+    'vprintf'                                = msvcrt_708 @496
+    'vsprintf'                               = msvcrt_709 @497
+    'vswprintf'                              = msvcrt_710 @498
+    'vwprintf'                               = msvcrt_711 @499
+    'wcscat'                                 = msvcrt_712 @500
+    'wcschr'                                 = msvcrt_713 @501
+    'wcscmp'                                 = msvcrt_714 @502
+    'wcscoll'                                = msvcrt_715 @503
+    'wcscpy'                                 = msvcrt_716 @504
+    'wcscspn'                                = msvcrt_717 @505
+    'wcslen'                                 = msvcrt_719 @507
+    'wcsncat'                                = msvcrt_720 @508
+    'wcsncmp'                                = msvcrt_721 @509
+    'wcsncpy'                                = msvcrt_722 @510
+    'wcspbrk'                                = msvcrt_723 @511
+    'wcsrchr'                                = msvcrt_724 @512
+    'wcsspn'                                 = msvcrt_725 @513
+    'wcsstr'                                 = msvcrt_726 @514
+    'wcstok'                                 = msvcrt_728 @516
+    'wcstol'                                 = msvcrt_729 @517
+    'wcstombs'                               = msvcrt_730 @518
+    'wcstoul'                                = msvcrt_731 @519
+    'wctomb'                                 = msvcrt_733 @521
+    'wprintf'                                = msvcrt_734 @522
+    'wscanf'                                 = msvcrt_735 @523

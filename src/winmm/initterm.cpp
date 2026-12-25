@@ -15,6 +15,7 @@
 #define  INCL_DOSERRORS
 #define  INCL_OS2MM
 #include <os2wrap.h>   //Odin32 OS/2 api wrappers
+#include <os2sel.h>
 #include <os2mewrap.h> //Odin32 OS/2 MMPM/2 api wrappers
 #include <stdlib.h>
 #include <stdio.h>
@@ -62,6 +63,20 @@ static const char *szBuggyAudio[] =
 
 BOOL fMMPMReal = TRUE;            //MMPM/2 usable?  (only meaningful after MMPMEnsure())
 static BOOL fMMPMInitDone = FALSE;
+static volatile ULONG audio416Owner=0;
+void wmlog(const char *fmt, ...);
+BOOL OdinAudio416Enabled()
+{
+    USHORT sel=RestoreOS2FS();
+    const char *a=getenv("ODIN_AUDIO416");
+    const char *b=getenv("ODIN_NOAUDIO");
+    /* 429: DART is the normal path unless explicitly disabled.
+     * An explicit ODIN_NOAUDIO=1 always wins. */
+    BOOL yes=(!a || !*a || !strcmp(a,"1")) &&
+             (!b || !*b || !strcmp(b,"0"));
+    SetFS(sel);
+    return yes;
+}
 
 DWORD (APIENTRY *pfnmciSendCommand)(WORD   wDeviceID,
                                     WORD   wMessage,
@@ -90,14 +105,36 @@ BOOL MMPMEnsure()
     char   szPDDName[128];
     HKEY   hKey;
 
-    if(fMMPMInitDone) return fMMPMReal;
+    BOOL audio416=OdinAudio416Enabled();
+    ULONG owner416=0;
+    if(audio416) {
+        ULONG tid=GetCurrentThreadId();
+        ULONG owner=__sync_val_compare_and_swap(&audio416Owner,0,tid);
+        if(owner) return owner==tid ? (fMMPMReal && pfnmciSendCommand!=NULL) : FALSE;
+        owner416=tid;
+    }
+    if(fMMPMInitDone) {
+        if(owner416) __sync_lock_release(&audio416Owner);
+        return fMMPMReal;
+    }
     fMMPMInitDone = TRUE;
+    wmlog("AUDIO429 default DART selected %d", audio416);
+
+    //ODIN_NOAUDIO=1: no MMPM/2 at all, sound goes to the silent null device
+    //(for a sound driver that hangs when it is opened)
+    {   unsigned short sel = RestoreOS2FS();
+        const char *p = getenv("ODIN_NOAUDIO");
+        if(p && p[0] == '1' && !p[1]) fMMPMReal = FALSE;
+        SetFS(sel);
+    }
 
         if(fMMPMReal == TRUE)
         {//if audio access wasn't disabled already, check if mmpm2 is installed
             // try to load the MDM library, not MMPM directly!!!
-            if (DosLoadModule(szError, sizeof(szError),
-                              "MDM", &MMPMLibraryHandle) != NO_ERROR)
+            if(audio416) wmlog("AUDIO416 MDM begin");
+            APIRET mdm416=DosLoadModule(szError,sizeof(szError),"MDM",&MMPMLibraryHandle);
+            if(audio416) wmlog("AUDIO416 MDM end rc %lu",mdm416);
+            if (mdm416 != NO_ERROR)
             {
                 // this system has no MMPM :-(
                 fMMPMReal = FALSE;
@@ -152,6 +189,7 @@ BOOL MMPMEnsure()
             }
             RegCloseKey(hKey);
         }
+        if(audio416) wmlog("AUDIO416 PDD begin usable %d",fMMPMReal);
         if(!fMMPMReal || OSLibGetAudioPDDName(szPDDName) == FALSE) {
             fMMPMReal = FALSE;
         }
@@ -167,7 +205,10 @@ BOOL MMPMEnsure()
                 }
             }
         }
+        if(audio416) wmlog("AUDIO416 PDD end usable %d; mixer begin",fMMPMReal);
         mixerInit();
+        if(audio416) wmlog("AUDIO416 mixer end usable %d",fMMPMReal);
+        if(owner416) __sync_lock_release(&audio416Owner);
     return fMMPMReal;
 }
 

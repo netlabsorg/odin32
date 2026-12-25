@@ -316,19 +316,7 @@ BOOL WIN32API AccessCheckAndAuditAlarmW(LPCWSTR              SubsystemName,
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-BOOL WIN32API AddAccessDeniedAce(PACL  pAcl,
-                                    DWORD dwAceRevision,
-                                    DWORD AccessMask,
-                                    PSID  pSid)
-{
-  dprintf(("ADVAPI32: AddAccessDeniedAce(%08xh,%08xh,%08xh,%08xh) not implemented.\n",
-           pAcl,
-           dwAceRevision,
-           AccessMask,
-           pSid));
-
-  return (FALSE);
-}
+/* Patch 674: now in ffcompat.cpp */
 
 /*****************************************************************************
  * Name      : AddAuditAccessAce
@@ -735,19 +723,7 @@ BOOL WIN32API DuplicateToken(HANDLE                       ExistingTokenHandle,
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-BOOL WIN32API GetAclInformation(PACL                  pAcl,
-                                   LPVOID                pAclInformation,
-                                   DWORD                 nAclInformationLength,
-                                   ACL_INFORMATION_CLASS dwAclInformationClass)
-{
-  dprintf(("ADVAPI32: GetAclInformation(%08xh,%08xh,%08xh,%08xh) not implemented.\n",
-           pAcl,
-           pAclInformation,
-           nAclInformationLength,
-           dwAclInformationClass));
-
-  return (FALSE); /* signal failure */
-}
+/* Patch 674: now in ffcompat.cpp */
 
 
 /*****************************************************************************
@@ -1059,25 +1035,7 @@ BOOL WIN32API LogonUserW(LPWSTR  lpszUsername,
  * Author    : Patrick Haller [Tue, 1998/06/16 23:00]
  *****************************************************************************/
 
-BOOL WIN32API LookupAccountNameW(LPCWSTR       lpSystemName,
-                                    LPCWSTR       lpAccountName,
-                                    PSID          Sid,
-                                    LPDWORD       cbSid,
-                                    LPWSTR        ReferencedDomainName,
-                                    LPDWORD       cbReferencedDomainName,
-                                    PSID_NAME_USE peUse)
-{
-  dprintf(("ADVAPI32: LookupAccountNameW(%s,%s,%08xh,%08xh,%s,%08xh,%08xh) not implemented.\n",
-           lpSystemName,
-           lpAccountName,
-           Sid,
-           cbSid,
-           ReferencedDomainName,
-           cbReferencedDomainName,
-           peUse));
-
-  return (FALSE); /* signal failure */
-}
+/* Patch 674: now in ffcompat.cpp */
 
 
 

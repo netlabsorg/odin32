@@ -29,6 +29,29 @@
  * Log the call BEFORE entering Office code and its actual return afterward.
  * Only MSO95 teardown messages are bypassed for this experiment. */
 #include <stdio.h>
+
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
 static int w95_v65_interesting(UINT msg)
 {
     return msg == WM_NCCREATE || msg == WM_CREATE || msg == WM_COMMAND || msg == WM_CLOSE ||
@@ -62,9 +85,10 @@ static void w95_v65_msg(const char *phase, const char *api, WNDPROC func,
                        LRESULT result, int winvalid, int kind)
 {
     FILE *f;
+    if (!w95IsWord()) return;
     if (!w95_v65_interesting(msg) || !w95_v65_style_transition(msg, lp) || !w95_v65_watched(hwnd)) return;
-    f=fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f=fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f=w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f=w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f,"V66 %s %s proc=%08lX hwnd=%08lX msg=%04X wp=%08lX lp=%08lX result=%08lX win=%d kind=%d\n",
             phase, api, (unsigned long)func, (unsigned long)hwnd,
@@ -93,7 +117,7 @@ static void w95_v65_action(const char *phase, WNDPROC proc, HWND hwnd,
     unsigned long base, callback;
     FILE *f;
     int isOffice;
-    if (total >= 2500) return;
+    if (total >= 2500 || !w95IsWord()) return;
     if (msg != WM_COMMAND && msg != WM_CONTEXTMENU && msg != WM_RBUTTONDOWN &&
         msg != WM_RBUTTONUP && msg != WM_NOTIFY && msg != WM_INITMENUPOPUP &&
         msg != WM_DESTROY && msg != WM_NCDESTROY && msg != WM_SYSCOMMAND)
@@ -113,8 +137,8 @@ static void w95_v65_action(const char *phase, WNDPROC proc, HWND hwnd,
     if (!isOffice && msg != WM_CONTEXTMENU && msg != WM_RBUTTONUP &&
         msg != WM_COMMAND && msg != WM_INITMENUPOPUP &&
         !(msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_RESTORE)) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     ++total;
     fprintf(f, "V66 ACTION %s #%lu proc=%08lX mso=%d offset=%08lX hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX\n",
@@ -143,7 +167,8 @@ static void w95_v65_toolbar_trace(const char *phase, const char *api,
         if (GetModuleFileNameA(NULL, exe, sizeof(exe))) {
             name = strrchr(exe, '\\');
             if (!name) name = strrchr(exe, '/');
-            if (!lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE")) active = 1;
+            if (!lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE") &&
+                GetModuleHandleA("MSO95.DLL")) active = 1; /* 324 */
         }
     }
     if (active != 1 || seq >= 12000) return;
@@ -202,8 +227,8 @@ static void w95_v65_toolbar_trace(const char *phase, const char *api,
     /* Keep geometry noise off the main/toolbar window: only Office dialog setup. */
     if ((msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED ||
          msg == WM_SHOWWINDOW) && !officeDialog) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     ++seq;
     fprintf(f, "V66 TOOL %s-%s #%lu class=%s hwnd=%08lX proc=%08lX mso=%d off=%08lX msg=%04X wp=%08lX lp=%08lX ret=%08lX\n",
@@ -232,8 +257,8 @@ static void w95_v69_keytrace(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     GetClassNameA(hwnd, klass, sizeof(klass));
     if (strncmp(klass,"Opus",4) && lstrcmpiA(klass,"OpusApp") &&
         strncmp(klass,"_sdm_",5)) return;
-    f=fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f=fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f=w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f=w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     ++count;
     fprintf(f,"V70 KEY #%u hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX focus=%08lX active=%08lX numlock=%d\n",
@@ -260,8 +285,8 @@ static void w95_v65_thunk_trace(const char *event, const void *slot,
     name = strrchr(exe, '\\');
     if (!name) name = strrchr(exe, '/');
     if (lstrcmpiA(name ? name+1 : exe, "WINWORD.EXE")) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     ++count;
     fprintf(f, "V66 THUNK #%lu %s slot=%08lX proc=%08lX kind=%lu owner=%lu\n",
@@ -310,8 +335,8 @@ static void w95_v65_state(const char *api, WNDPROC func, HWND hwnd, UINT msg)
     if (!name) name = strrchr(exe, '/');
     name = name ? name + 1 : exe;
     if (lstrcmpiA(name, "WINWORD.EXE")) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     klass[0] = 0;
     if (!IsWindow(hwnd)) {
@@ -354,8 +379,8 @@ static void w95_v65_placement(HWND hwnd, UINT msg, WPARAM wp, WNDPROC proc)
     p.length = sizeof(p);
     if (!GetWindowPlacement(hwnd, &p)) return;
     if (!GetWindowRect(hwnd, &r)) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 PLACEMENT hwnd=%08lX sizeType=%lu showCmd=%u flags=%08lX "
                "style=%08lX rect=%ld,%ld,%ld,%ld normal=%ld,%ld,%ld,%ld\n",
@@ -380,8 +405,8 @@ static void w95_v65_maxstate(const char *api, HWND hwnd, UINT msg, WPARAM wp, LP
     if (lstrcmpiA(klass, "OpusApp")) return;
     klass[0] = 0;
     GetClassNameA(hwnd, klass, sizeof(klass));
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 %s hwnd=%08lX class=%s msg=%04X wp=%08lX lp=%08lX style=%08lX maximized=%d\n",
             api, (unsigned long)hwnd, klass, (unsigned)msg, (unsigned long)wp,

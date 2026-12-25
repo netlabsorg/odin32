@@ -103,7 +103,8 @@ static  BOOL  findDll(const char *pszFileName, char *pszFullName,
        tlsCallBackAddr = dwTlsCallBackAddr;
     };
 
-    void  tlsAttachThread();    //setup TLS structures for new thread
+    void  tlsAttachThread(BOOL fCallbacks = TRUE);    //setup TLS structures for new thread
+    void  tlsProcessAttach();   //patch 341: TLS callbacks DLL_PROCESS_ATTACH (after imports)
     void  tlsDetachThread();    //destroy TLS structures
 
 virtual BOOL  insideModule(ULONG address);
@@ -154,6 +155,7 @@ protected:
     ULONG                   tlsTotalSize;       //size of TLS memory block
     PIMAGE_TLS_CALLBACK *   tlsCallBackAddr;    //ptr to TLS callback array
     ULONG                   tlsIndex;           //module TLS index
+    BOOL                    fTlsProcessAttachPending; //patch 341: callbacks not yet run for the main thread
 
     PIMAGE_RESOURCE_DIRECTORY  getResSubDirW(PIMAGE_RESOURCE_DIRECTORY pResDir, LPCWSTR lpszName);
     PIMAGE_RESOURCE_DIRECTORY  getResSubDirA(PIMAGE_RESOURCE_DIRECTORY pResDir, LPCTSTR lpszName);

@@ -26,6 +26,8 @@
 #include "ntddk.h"
 #include "ntdll_misc.h"
 #include "wine/server.h"
+#include "winbase.h"
+#include <stdio.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
 
@@ -36,6 +38,64 @@ typedef void * POBJDIR_INFORMATION;
  *	Generic object functions
  */
  
+/* Patch 529: the type name of a handle, as Windows reports it. Chromium (multi
+ * process) checks it before it shares memory. The old stub returned success
+ * without writing anything, so the caller copied a "name" out of uninitialised
+ * memory and crashed. */
+unsigned WINAPI HMQueryObjectType(HANDLE hObject);   /* kernel32 */
+
+#define OBJTYPE529_HEADER  96   /* size of OBJECT_TYPE_INFORMATION */
+
+static const char *objType529(HANDLE h)
+{
+	if (h == (HANDLE)-1) return "Process";   /* pseudo handles */
+	if (h == (HANDLE)-2) return "Thread";
+
+	switch ((int)HMQueryObjectType(h))
+	{
+	case 1:  return "Section";          /* HMTYPE_MEMMAP */
+	case 2:  return "File";             /* HMTYPE_DEVICE */
+	case 3:                             /* process/thread token */
+	case 4:  return "Token";
+	case 5:  return "Thread";
+	case 6:  return "File";             /* pipe */
+	case 7:  return "Event";
+	case 8:  return "Mutant";
+	case 9:  return "Semaphore";
+	case 10:
+	case 11:
+	case 12: return "File";             /* com, lpt, mailslot */
+	case 0:  return GetFileType(h) ? "File" : NULL;
+	default: return NULL;
+	}
+}
+
+/* the first calls of each process, to see which handles arrive */
+static void objLog529(HANDLE h, const char *type, ULONG len)
+{
+	static int count = 0;
+	char  line[96];
+	DWORD written, err = GetLastError();
+	HANDLE f;
+
+	if (count < 20)
+	{
+		count++;
+		f = CreateFileA("C:\\VAR\\TEMP\\ODINOBJ.LOG", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+		if (f != INVALID_HANDLE_VALUE)
+		{
+			SetFilePointer(f, 0, NULL, FILE_END);
+			sprintf(line, "OBJ529 pid %08X handle %08X len %u type %s\r\n",
+			        (unsigned)GetCurrentProcessId(), (unsigned)h, (unsigned)len,
+			        type ? type : "INVALID");
+			WriteFile(f, line, strlen(line), &written, NULL);
+			CloseHandle(f);
+		}
+	}
+	SetLastError(err);
+}
+
 /******************************************************************************
  * NtQueryObject [NTDLL.@]
  * ZwQueryObject [NTDLL.@]
@@ -47,6 +107,30 @@ NTSTATUS WINAPI NtQueryObject(
 	IN ULONG Length,
 	OUT PULONG ResultLength)
 {
+	if ((int)ObjectInformationClass == 2)   /* ObjectTypeInformation */
+	{
+		const char *type = objType529(ObjectHandle);
+		ULONG chars, need, i;
+		WCHAR *name;
+
+		objLog529(ObjectHandle, type, Length);
+		if (!type) return STATUS_INVALID_HANDLE;
+
+		chars = strlen(type);
+		need  = OBJTYPE529_HEADER + (chars + 1) * sizeof(WCHAR);
+		if (ResultLength) *ResultLength = need;
+		if (!ObjectInformation || Length < need) return STATUS_INFO_LENGTH_MISMATCH;
+
+		memset(ObjectInformation, 0, need);
+		name = (WCHAR *)((char *)ObjectInformation + OBJTYPE529_HEADER);
+		for (i = 0; i < chars; i++) name[i] = (WCHAR)type[i];
+		/* UNICODE_STRING TypeName: Length, MaximumLength, Buffer */
+		((USHORT *)ObjectInformation)[0] = (USHORT)(chars * sizeof(WCHAR));
+		((USHORT *)ObjectInformation)[1] = (USHORT)((chars + 1) * sizeof(WCHAR));
+		((WCHAR **)ObjectInformation)[1] = name;
+		return 0;
+	}
+
 	FIXME("(0x%08x,0x%08x,%p,0x%08lx,%p): stub\n",
 	ObjectHandle, ObjectInformationClass, ObjectInformation, Length, ResultLength);
 	return 0;

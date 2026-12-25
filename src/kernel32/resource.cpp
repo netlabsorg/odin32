@@ -10,12 +10,15 @@
  * Project Odin Software License can be found in LICENSE.TXT
  *
  */
+#include <cstring>
 #include <os2win.h>
 #include <unicode.h>
 #include "winimagebase.h"
 #include "winexebase.h"
 #include "windllbase.h"
+#include "lo398link.h"
 
+#include "odintrace.h"
 #define DBG_LOCALLOG	DBG_resource
 #include "dbglocal.h"
 
@@ -32,9 +35,18 @@ HRSRC WIN32API FindResourceA(HINSTANCE hModule, LPCSTR lpszName, LPCSTR lpszType
     module = Win32ImageBase::findModule(hModule);
     if(module == NULL) {
 	  dprintf(("FindResourceA Module %X not found (%x %d)", hModule, lpszName, lpszType));
+          OdinTrace("RES-find-nomodule", HIWORD(lpszType) ? lpszType : NULL, (DWORD)hModule, (DWORD)lpszName);
           return(NULL);
     }
-    return module->findResourceA(lpszName, (LPSTR)lpszType, wLanguage);
+    HRSRC hr = module->findResourceA(lpszName, (LPSTR)lpszType, wLanguage);
+    {   //resources of own types (Acrobat 5: "ZDCT" = its menu/text dictionary)
+        static int cnt = 0;
+        if((HIWORD(lpszType) || !hr) && cnt++ < 200) {
+            OdinTrace(hr ? "RES-find" : "RES-find-FAIL", HIWORD(lpszType) ? lpszType : NULL,
+                      (DWORD)hModule, HIWORD(lpszType) ? (DWORD)lpszName : (((DWORD)lpszType << 16) | (LOWORD(lpszName))));
+        }
+    }
+    return hr;
 }
 //******************************************************************************
 //******************************************************************************
@@ -145,6 +157,10 @@ HGLOBAL WIN32API LoadResource(HINSTANCE hModule, HRSRC hRes)
         module = (Win32ImageBase *)Win32DllBase::findModule(hModule);
   }
 
+  if(module == NULL) {
+      OdinTrace("RES-load-nomodule", NULL, (DWORD)hModule, (DWORD)hRes);
+      return 0;
+  }
   return (HGLOBAL)module->getResourceAddr(hRes);
 }
 //******************************************************************************
@@ -168,6 +184,10 @@ DWORD WIN32API SizeofResource(HINSTANCE hModule, HRSRC hRes)
         module = (Win32ImageBase *)Win32DllBase::findModule(hModule);
   }
 
+  if(module == NULL) {
+      OdinTrace("RES-size-nomodule", NULL, (DWORD)hModule, (DWORD)hRes);
+      return 0;
+  }
   return module->getResourceSize(hRes);
 }
 //******************************************************************************
@@ -203,6 +223,7 @@ BOOL WIN32API EnumResourceNamesA(HINSTANCE        hModule,
              ));
 
     pModule = Win32ImageBase::findModule(hModule);
+    OdinTrace("RES-enumnames", HIWORD(lpszType) ? lpszType : NULL, (DWORD)hModule, pModule ? 1 : 0);
     if (pModule == NULL)
     {
         SetLastError(ERROR_RESOURCE_DATA_NOT_FOUND); //todo: right error????
@@ -402,3 +423,36 @@ BOOL WIN32API EnumResourceTypesW(HMODULE hModule,
 }
 //******************************************************************************
 //******************************************************************************
+
+// LO397: cache copies of immutable KERNEL32 string blocks only.
+// Published slots never change. A racing reader can always use the slow path.
+extern "C" WCHAR *Odin397LocaleBlock(unsigned int lang, unsigned int block)
+{
+    struct Slot397 { unsigned state, lang, block; WCHAR data[512]; };
+    static Slot397 slots[32];
+    unsigned i;
+    for(i=0;i<32;i++) {
+        Slot397 &s=slots[i];
+        if(__atomic_load_n(&s.state,__ATOMIC_ACQUIRE)==2 &&
+           s.lang==lang && s.block==block) return s.data;
+    }
+    char name[]="KERNEL32.DLL";
+    Win32DllBase *m=Odin398GetKernel();
+    if(!m) m=Win32DllBase::findModule(name, FALSE);
+    if(!m) return 0;
+    HRSRC res=m->findResourceW((LPWSTR)(ULONG)block,(LPWSTR)6,lang);
+    if(!res) return 0;
+    WCHAR *p=(WCHAR *)m->getResourceAddr(res);
+    ULONG bytes=m->getResourceSize(res);
+    if(!p || !bytes || bytes>sizeof(slots[0].data)) return p;
+    for(i=0;i<32;i++) {
+        Slot397 &s=slots[i];
+        if(!__sync_bool_compare_and_swap(&s.state,0,1)) continue;
+        s.lang=lang;
+        s.block=block;
+        std::memcpy(s.data,p,bytes);
+        __atomic_store_n(&s.state,2,__ATOMIC_RELEASE);
+        return s.data;
+    }
+    return p;
+}

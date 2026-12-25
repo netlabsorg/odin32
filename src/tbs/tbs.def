@@ -1,0 +1,17 @@
+LIBRARY TBS INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - tbs'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ Tbsi_GetDeviceInfo               = "_Tbsi_GetDeviceInfo@8" @1
+ Tbsi_Context_Create              = "_Tbsi_Context_Create@8" @2
+ Tbsip_Context_Close              = "_Tbsip_Context_Close@4" @3
+ Tbsip_Submit_Command             = "_Tbsip_Submit_Command@28" @4
+ Tbsip_Cancel_Commands            = "_Tbsip_Cancel_Commands@4" @5
+ Tbsi_Get_TCG_Log                 = "_Tbsi_Get_TCG_Log@12" @6
+ Tbsi_Get_TCG_Log_Ex              = "_Tbsi_Get_TCG_Log_Ex@12" @7
+ Tbsi_Physical_Presence_Command   = "_Tbsi_Physical_Presence_Command@20" @8
+ Tbsi_Revoke_Attestation          = "_Tbsi_Revoke_Attestation@0" @9
+ Tbsi_Get_OwnerAuth               = "_Tbsi_Get_OwnerAuth@16" @10
+ Tbsi_Is_Tpm_Present              = "_Tbsi_Is_Tpm_Present@0" @11

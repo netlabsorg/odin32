@@ -39,7 +39,13 @@ typedef struct {
    LPSTR	lpName;
    HWND		hWnd;
    UINT		uTimer;
+   DWORD	dwMode;         /* mode reported when there is no MCI device */
 } MCIWndInfo;
+
+/* ODIN_TRACE log (kernel32) */
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+#define MCIWND_FAKEDONE   (WM_USER + 0x3F0)     /* private: "playback" without device ends */
 
 static LRESULT WINAPI	MCIWndProc(HWND hWnd, UINT wMsg, WPARAM lParam1, LPARAM lParam2);
 
@@ -95,6 +101,8 @@ HWND VFWAPIV MCIWndCreateA(HWND hwndParent, HINSTANCE hInstance,
    else
      mwi->lpName = NULL;
    mwi->uTimer = 0;
+   mwi->mci = 0;
+   mwi->dwMode = MCI_MODE_NOT_READY;
 
    wndStyle = ((hwndParent) ? (WS_CHILD|WS_BORDER) : WS_OVERLAPPEDWINDOW) |
               WS_VISIBLE | (dwStyle & 0xFFFF0000);
@@ -210,9 +218,16 @@ static void MCIWND_Create(HWND hWnd, LPCREATESTRUCTA cs)
    mdopn.dwStyle = WS_VISIBLE|WS_CHILD;
    mdopn.hWndParent = hWnd;
 
+   mwi->mci = 0;
+   mwi->dwMode = MCI_MODE_STOP;
+   if (!mwi->lpName) return;
    mmr = mciSendCommandA(0,  MCI_OPEN, MCI_OPEN_ELEMENT|MCI_DGV_OPEN_PARENT|MCI_DGV_OPEN_WS, (LPARAM)&mdopn);
+   OdinTraceExt("MCIWND-open", mmr, mdopn.wDeviceID);
    if (mmr) {
-      MessageBoxA(GetTopWindow(hWnd), "Cannot open file", "MciWnd", MB_OK);
+      /* no video player (AVI is not supported here): the window stays, every "play"
+         ends at once, so programs waiting for the end of an intro video go on */
+      if (!(mwi->dwStyle & MCIWNDF_NOERRORDLG) && !(mwi->dwStyle & MCIWNDF_NOTIFYALL))
+         WARN("Cannot open file\n");
       return;
    }
    mwi->mci = mdopn.wDeviceID;
@@ -316,9 +331,126 @@ static void MCIWND_Close(MCIWndInfo* mwi)
    mciSendCommandA(mwi->mci, MCI_CLOSE, 0, (LPARAM)&mgp);
 }
 
+/* the window that gets the MCIWNDM_NOTIFY* messages */
+static HWND MCIWND_Owner(MCIWndInfo* mwi)
+{
+   HWND h = GetParent(mwi->hWnd);
+   if (!h) h = GetWindow(mwi->hWnd, GW_OWNER);
+   return h;
+}
+
+static void MCIWND_NotifyMode(MCIWndInfo* mwi, DWORD mode)
+{
+   HWND owner = MCIWND_Owner(mwi);
+   OdinTraceExt("MCIWND-notifymode", (DWORD)owner, mode);
+   if (owner && (mwi->dwStyle & MCIWNDF_NOTIFYMODE))
+      SendMessageA(owner, MCIWNDM_NOTIFYMODE, (WPARAM)mwi->hWnd, (LPARAM)mode);
+}
+
+static DWORD MCIWND_Mode(MCIWndInfo* mwi)
+{
+   if (!mwi->mci) return mwi->dwMode;
+   return MCIWND_GetStatus(mwi);
+}
+
+static LRESULT MCIWND_ModeString(MCIWndInfo* mwi, WPARAM len, LPARAM str, BOOL unicode)
+{
+   DWORD mode = MCIWND_Mode(mwi);
+   const char *s;
+   int i;
+
+   switch (mode) {
+   case MCI_MODE_NOT_READY: s = "not ready"; break;
+   case MCI_MODE_PAUSE:     s = "paused";    break;
+   case MCI_MODE_PLAY:      s = "playing";   break;
+   case MCI_MODE_STOP:      s = "stopped";   break;
+   case MCI_MODE_OPEN:      s = "open";      break;
+   case MCI_MODE_RECORD:    s = "recording"; break;
+   case MCI_MODE_SEEK:      s = "seeking";   break;
+   default:                 s = "";          break;
+   }
+   if (str && len) {
+      for (i = 0; s[i] && i < (int)len - 1; i++) {
+         if (unicode) ((WCHAR *)str)[i] = s[i]; else ((char *)str)[i] = s[i];
+      }
+      if (unicode) ((WCHAR *)str)[i] = 0; else ((char *)str)[i] = 0;
+   }
+   return mode;
+}
+
+static LRESULT MCIWND_Play(MCIWndInfo* mwi)
+{
+   MCI_DGV_PLAY_PARMS mdply;
+
+   if (mwi->mci) {
+      memset(&mdply, 0, sizeof(mdply));
+      mdply.dwCallback = (DWORD)mwi->hWnd;
+      return mciSendCommandA(mwi->mci, MCI_PLAY, MCI_NOTIFY, (LPARAM)&mdply);
+   }
+   /* no device: the "video" is over at once (reported from the message loop, as the
+      real end of a video would be) */
+   mwi->dwMode = MCI_MODE_PLAY;
+   PostMessageA(mwi->hWnd, MCIWND_FAKEDONE, 0, 0);
+   return 0;
+}
+
 static LRESULT WINAPI	MCIWndProc(HWND hWnd, UINT wMsg, WPARAM lParam1, LPARAM lParam2)
 {
    MCIWndInfo*	mwi = (MCIWndInfo*)GetWindowLongA(hWnd, 0);
+
+   if (mwi && ((wMsg >= WM_USER && wMsg < WM_USER + 0x300) || (wMsg >= 0x0800 && wMsg < 0x0900))) {
+      static int cnt = 0;
+      if (cnt++ < 60) OdinTraceExt("MCIWND-msg", wMsg, (DWORD)lParam2);
+   }
+
+   if (mwi) {
+      switch (wMsg) {
+      case MCI_PLAY:
+      case MCIWNDM_PLAYTO:
+         return MCIWND_Play(mwi);
+      case MCIWND_FAKEDONE:
+         if (!mwi->mci && mwi->dwMode == MCI_MODE_PLAY) {
+            mwi->dwMode = MCI_MODE_STOP;
+            MCIWND_NotifyMode(mwi, MCI_MODE_STOP);
+         }
+         return 0;
+      case MM_MCINOTIFY:
+         MCIWND_NotifyMode(mwi, MCIWND_Mode(mwi));
+         return 0;
+      case MCI_STOP:
+      case MCI_PAUSE:
+      case MCI_RESUME:
+      case MCI_SEEK:
+         if (mwi->mci) {
+            MCI_GENERIC_PARMS mgp;
+            memset(&mgp, 0, sizeof(mgp));
+            return mciSendCommandA(mwi->mci, wMsg, MCI_WAIT, (LPARAM)&mgp);
+         }
+         if (wMsg == MCI_STOP && mwi->dwMode != MCI_MODE_STOP) {
+            mwi->dwMode = MCI_MODE_STOP;
+            MCIWND_NotifyMode(mwi, MCI_MODE_STOP);
+         }
+         return 0;
+      case MCI_CLOSE:
+         if (mwi->mci) MCIWND_Close(mwi);
+         mwi->mci = 0;
+         mwi->dwMode = MCI_MODE_NOT_READY;
+         return 0;
+      case MCIWNDM_GETMODEA:
+         return MCIWND_ModeString(mwi, lParam1, lParam2, FALSE);
+      case MCIWNDM_GETMODEW:
+         return MCIWND_ModeString(mwi, lParam1, lParam2, TRUE);
+      case MCIWNDM_GETDEVICEID:
+         return mwi->mci;
+      case MCIWNDM_GETSTART:
+      case MCIWNDM_GETLENGTH:
+      case MCIWNDM_GETPOSITIONA:
+         if (!mwi->mci) return 0;
+         return MCIWND_Get(mwi, (wMsg == MCIWNDM_GETLENGTH) ? MCI_STATUS_LENGTH : MCI_STATUS_POSITION);
+      case MCIWNDM_CAN_PLAY:
+         return mwi->mci != 0;
+      }
+   }
 
    if (mwi || wMsg == WM_CREATE) {
       switch (wMsg) {
@@ -326,7 +458,7 @@ static LRESULT WINAPI	MCIWndProc(HWND hWnd, UINT wMsg, WPARAM lParam1, LPARAM lP
 	 MCIWND_Create(hWnd, (CREATESTRUCTA*)lParam2);
 	 return 0;
       case WM_DESTROY:
-	 MCIWND_Close(mwi);
+	 if (mwi->mci) MCIWND_Close(mwi);
 	 HeapFree(GetProcessHeap(), 0, mwi->lpName);
 	 HeapFree(GetProcessHeap(), 0, mwi);
 	 break;

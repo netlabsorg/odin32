@@ -64,6 +64,7 @@ static void dprintfRegion(HWND hWnd, HRGN hrgnClip)
 #define dprintfRegion(b,c)
 #endif
 
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 extern "C" {
 
 //******************************************************************************
@@ -300,6 +301,16 @@ int WIN32API SetWindowRgn(HWND hwnd,
         return 0;
     }
     dprintf(("USER32:SetWindowRgn (%x,%x,%d)", hwnd, hRgn, bRedraw));
+    {
+        static int cnt = 0;
+        RECT rb = {0};
+        if(cnt++ < 100) {
+            int t = hRgn ? GetRgnBox(hRgn, &rb) : 0;
+            OdinTraceExt("UI-setrgn", (DWORD)hwnd, (DWORD)hRgn | ((DWORD)t << 28));
+            OdinTraceExt("UI-setrgn-box", ((DWORD)rb.left << 16) | (rb.top & 0xFFFF),
+                         ((DWORD)rb.right << 16) | (rb.bottom & 0xFFFF));
+        }
+    }
     if(window->GetWindowRegion()) {
         DeleteObject(window->GetWindowRegion());
     }

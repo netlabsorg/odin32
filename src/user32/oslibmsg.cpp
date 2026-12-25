@@ -33,6 +33,7 @@
 #define  INCL_WINMESSAGEMGR
 #define  INCL_DOSSEMAPHORES
 #define  INCL_DOSERRORS
+#define  INCL_DOSFILEMGR
 #include <os2wrap.h>
 #include <odinwrap.h>
 #include <string.h>
@@ -55,6 +56,8 @@
 
 #define DBG_LOCALLOG    DBG_oslibmsg
 #include "dbglocal.h"
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 
 
@@ -180,6 +183,7 @@ ULONG TranslateWinMsg(ULONG msg, BOOL fMinFilter, BOOL fExactMatch = FALSE)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 void OSLibWinPostQuitMessage(ULONG nExitCode)
 {
  APIRET rc;
@@ -188,6 +192,7 @@ void OSLibWinPostQuitMessage(ULONG nExitCode)
   //      between the WM_QUIT sent by us and the one sent by the window list!!
   rc = WinPostQueueMsg(NULLHANDLE, WM_QUIT, MPFROMLONG(nExitCode), 0);
   dprintf(("WinPostQueueMsg %d returned %d", nExitCode, rc));
+  OdinTraceExt("CLS205-postquit", nExitCode, (DWORD)rc);
 }
 //******************************************************************************
 //******************************************************************************
@@ -236,6 +241,7 @@ LONG OSLibWinDispatchMsg(MSG *msg, BOOL isUnicode)
 //
 // Check for a queued WM_CHAR message (e.g. inserted by TranslateMessage)
 //******************************************************************************
+extern "C" void KeyDiag(const char *tag, const void *pm, unsigned long extra);
 BOOL ReturnQueuedWMCHAR(LPMSG pMsg, TEB *teb, HWND hwnd, UINT uMsgFilterMin, UINT uMsgFilterMax,
                         BOOL isUnicode, BOOL fRemove)
 {
@@ -252,6 +258,9 @@ BOOL ReturnQueuedWMCHAR(LPMSG pMsg, TEB *teb, HWND hwnd, UINT uMsgFilterMin, UIN
                 return FALSE;
         }
 
+        {
+            KeyDiag("KEY-queuedchar", &teb->o.odin.msgWCHAR, fRemove);
+        }
         if(fRemove & PM_REMOVE_W) {
             teb->o.odin.fTranslated = FALSE;
             teb->o.odin.os2msg.msg  = 0;
@@ -302,6 +311,7 @@ BOOL ReturnQueuedWMCHAR(LPMSG pMsg, TEB *teb, HWND hwnd, UINT uMsgFilterMin, UIN
             charA = pMsg->wParam;
             MultiByteToWideChar(CP_ACP, 0, &charA, 1, &charW, 1);
             pMsg->wParam= charW;
+            if((UCHAR)charA >= 0x80) OdinTraceExt("UML257-queue", (UCHAR)charA, charW);
             dprintf(("ReturnQueuedWMCHAR: Convert to Unicode src=%x res=%x", charA, charW));
         }
         return TRUE;
@@ -378,7 +388,11 @@ continuegetmsg:
             rc = 1;
         }
     }
-    if(OS2ToWinMsgTranslate((PVOID)teb, &os2msg, pMsg, isUnicode, MSG_REMOVE) == FALSE) {
+    BOOL fKeyTr = OS2ToWinMsgTranslate((PVOID)teb, &os2msg, pMsg, isUnicode, MSG_REMOVE);
+    if(fKeyTr && os2msg.msg == WM_CHAR) {
+        KeyDiag("KEY-pmget", pMsg, SHORT1FROMMP(os2msg.mp1));
+    }
+    if(fKeyTr == FALSE) {
         //dispatch untranslated message immediately
         WinDispatchMsg(teb->o.odin.hab, &os2msg);
         //and get the next one
@@ -406,6 +420,14 @@ continuegetmsg:
         memset( &teb->o.odin.winmsg, 0, sizeof( MSG ));
         break;
     }
+    //ODIN 207: WM_QUIT posted with PostThreadMessage or PostMessage(NULL, WM_QUIT)
+    //arrives as WIN32APP_POSTMSG+WM_QUIT, which PM does not treat as WM_QUIT.
+    //GetMessage must return FALSE for it, like Windows does (Papyrus posts
+    //WM_QUIT this way when its window is closed; the process stayed alive).
+    if(os2msg.msg == WIN32APP_POSTMSG + WINWM_QUIT) {
+        OdinTraceExt("CLS207-threadquit", (DWORD)pMsg->wParam, 0);
+        rc = FALSE;
+    }
     return rc;
 }
 
@@ -422,9 +444,78 @@ continuegetmsg:
 //available messages (no range filtering is performed).
 //TODO: Not working as specified right now!
 //******************************************************************************
+/* 437: use GetTickCount only for a traced diagnostic run. The PM and Win32
+ * clocks are reported as raw values so the analysis can verify their epoch.
+ * Only slow individual phases and a bounded set of input events are logged. */
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" DWORD WIN32API GetEnvironmentVariableA(LPCSTR,LPSTR,DWORD);
+static volatile LONG pm437On=-1;
+extern "C" BOOL Pm437Enabled(void)
+{
+    if(pm437On<0) {
+        char value[8]; DWORD err=GetLastError();
+        DWORD n=GetEnvironmentVariableA("ODIN_PM437",value,sizeof(value));
+        BOOL disabled=(n==1 && value[0]=='0');
+        n=GetEnvironmentVariableA("ODIN_TRACE",value,sizeof(value));
+        pm437On=(!disabled && n!=0)?1:0;
+        SetLastError(err);
+    }
+    return pm437On==1;
+}
+static volatile ULONG pm437SlowCount=0, pm437InputCount=0;
+static void pm437Record(const char *tag, DWORD a, DWORD b)
+{
+    DWORD err=GetLastError();
+    OdinTraceExt(tag,a,b);
+    SetLastError(err);
+}
+static void pm437Slow(BOOL on, DWORD start, const char *tag, DWORD detail)
+{
+    if(!on) return;
+    DWORD ms=GetTickCount()-start;
+    if(ms>=20 && ms<0x80000000UL && __sync_add_and_fetch(&pm437SlowCount,1)<=512)
+        pm437Record(tag,ms,detail);
+}
+static BOOL pm437Peek(BOOL on,HAB hab,PQMSG q,HWND hw,ULONG lo,ULONG hi,ULONG flags)
+{
+    DWORD start=on?GetTickCount():0;
+    BOOL rc=WinPeekMsg(hab,q,hw,lo,hi,flags);
+    pm437Slow(on,start,"PM437-NATIVE",lo);
+    return rc;
+}
+static BOOL PeekMsg723(LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgFilterMax,
+                       DWORD fRemove, BOOL isUnicode);
+//Patch 723 (diagnostic): after a right button down log the next 300 peeks with
+//their filter and result (context menus of Office XP)
 BOOL OSLibWinPeekMsg(LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgFilterMax,
                      DWORD fRemove, BOOL isUnicode)
 {
+    static LONG left723 = 0, rounds723 = 0;
+    BOOL ret = PeekMsg723(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, fRemove, isUnicode);
+
+    if(ret && (fRemove & PM_REMOVE_W) && rounds723 < 6 &&
+       (pMsg->message == WINWM_RBUTTONDOWN || pMsg->message == WINWM_NCRBUTTONDOWN)) {
+        rounds723++;
+        left723 = 300;
+    }
+    if(left723 > 0) {
+        DWORD err = GetLastError();
+        left723--;
+        OdinTraceExt("PEEK723-filter", (uMsgFilterMin & 0xFFFF) | (uMsgFilterMax << 16), (DWORD)hwnd);
+        OdinTraceExt(ret ? "PEEK723-got" : "PEEK723-none",
+                     ret ? ((pMsg->message & 0xFFFF) | (fRemove << 16)) : (fRemove << 16),
+                     ret ? (DWORD)pMsg->hwnd : 0);
+        SetLastError(err);
+    }
+    return ret;
+}
+//******************************************************************************
+//******************************************************************************
+static BOOL PeekMsg723(LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgFilterMax,
+                       DWORD fRemove, BOOL isUnicode)
+{
+    BOOL measure437=Pm437Enabled();
+
     BOOL  rc, eaten;
     TEB  *teb;
     QMSG  os2msg;
@@ -464,13 +555,52 @@ continuepeekmsg:
         //to do so, we will translate each win32 message in the filter range and call WinPeekMsg
         ULONG ulPMFilter;
 
+        //Patch 723: a message posted with PostMessage is in the PM queue as
+        //WIN32APP_POSTMSG+message. The loop below only finds PM's own messages and
+        //those from WM_USER up, so a posted WM_SETCURSOR etc. could be seen without
+        //filter, but never be removed with one. Windows also looks at posted
+        //messages before input.
+        rc = FALSE;
+        if(uMsgFilterMin < WINWM_USER)
+        {
+            ULONG lo723 = WIN32APP_POSTMSG + uMsgFilterMin;
+            ULONG hi723 = WIN32APP_POSTMSG + ((uMsgFilterMax < WINWM_USER) ? uMsgFilterMax : (WINWM_USER - 1));
+
+            rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, lo723, hi723, PM_NOREMOVE);
+            if(rc && (os2msg.msg < lo723 || os2msg.msg > hi723))
+                rc = FALSE;
+            if(rc && (fRemove & PM_REMOVE_W)) {
+                ULONG msg723 = os2msg.msg;
+                rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, msg723, msg723, PM_REMOVE);
+            }
+        }
+        if(!rc)
         for(int i=0;i<uMsgFilterMax-uMsgFilterMin+1;i++)
         {
             rc = 0;
 
             ulPMFilter = TranslateWinMsg(uMsgFilterMin+i, TRUE, TRUE);
+            //A filter for WM_CHAR/WM_DEADCHAR/WM_SYSCHAR/WM_SYSDEADCHAR maps to the PM
+            //WM_CHAR message, which also carries the key down/up of every key.
+            //Only a PM WM_CHAR without scan code becomes a Win32 character message;
+            //key strokes must stay in the queue (Chromium peeks for WM_CHAR with
+            //PM_REMOVE after each WM_KEYDOWN and dropped the next key).
+            if(ulPMFilter == WM_CHAR &&
+               ((uMsgFilterMin+i) == WINWM_CHAR || (uMsgFilterMin+i) == WINWM_DEADCHAR ||
+                (uMsgFilterMin+i) == WINWM_SYSCHAR || (uMsgFilterMin+i) == WINWM_SYSDEADCHAR) &&
+               (uMsgFilterMin > WINWM_KEYDOWN || uMsgFilterMax < WINWM_KEYDOWN))
+            {
+                rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, WM_CHAR, WM_CHAR, PM_NOREMOVE);
+                if(rc && (os2msg.msg != WM_CHAR || CHAR4FROMMP(os2msg.mp1) != 0 ||
+                          (SHORT1FROMMP(os2msg.mp1) & KC_KEYUP)))
+                    rc = 0;
+                if(rc && (fRemove & PM_REMOVE_W))
+                    rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, WM_CHAR, WM_CHAR, PM_REMOVE);
+                if(rc) break;
+                continue;
+            }
             if(ulPMFilter) {
-                rc = WinPeekMsg(teb->o.odin.hab, &os2msg, hwndOS2, ulPMFilter, ulPMFilter,
+                rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, ulPMFilter, ulPMFilter,
                                 (fRemove & PM_REMOVE_W) ? PM_REMOVE : PM_NOREMOVE);
                 //Sadly indeed WinPeekMsg sometimes does not filter well!
                 if (rc && (os2msg.msg != ulPMFilter)) {// drop this message
@@ -482,9 +612,39 @@ continuepeekmsg:
                 break;
             }
         }
+        //Patch 725: PM's own messages without an entry in MsgTransTab, for example
+        //WM_CONTEXTMENU, are translated for a peek without filter, but were never
+        //found with one. Word looks at the next message without removing it and
+        //then removes exactly that one with a filter: it got the same message
+        //for ever and the context menu of the document was dead.
+        //Patch 727: this also concerns messages with an entry, because several PM
+        //messages become the same Win32 message: WM_BUTTON1MOTIONSTART/END is
+        //translated to WM_MOUSEMOVE, but the filter only asked PM for its own
+        //WM_MOUSEMOVE (endless loop after a click in Word's Customize dialog).
+        //So always look at the next message the way a peek without filter does.
+        //Not for WM_CHAR, key strokes are handled above.
+        if(!rc && uMsgFilterMin < WINWM_USER)
+        {
+            if(pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, 0, 0, PM_NOREMOVE) &&
+               os2msg.msg < WIN32APP_POSTMSG && os2msg.msg != WM_CHAR)
+            {
+                MSG msg725;
+
+                memset(&msg725, 0, sizeof(msg725));
+                if(OS2ToWinMsgTranslate((PVOID)teb, &os2msg, &msg725, isUnicode, MSG_NOREMOVE) &&
+                   msg725.message >= uMsgFilterMin && msg725.message <= uMsgFilterMax)
+                {
+                    rc = TRUE;
+                    if(fRemove & PM_REMOVE_W) {
+                        ULONG native725 = os2msg.msg;
+                        rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, native725, native725, PM_REMOVE);
+                    }
+                }
+            }
+        }
     }
     else {
-        rc = WinPeekMsg(teb->o.odin.hab, &os2msg, hwndOS2, 0, 0, (fRemove & PM_REMOVE_W) ? PM_REMOVE : PM_NOREMOVE);
+        rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, hwndOS2, 0, 0, (fRemove & PM_REMOVE_W) ? PM_REMOVE : PM_NOREMOVE);
     }
     if(rc == FALSE) {
         return FALSE;
@@ -493,16 +653,32 @@ continuepeekmsg:
     // @@@PH
     // warning - OS2ToWinMsgTranslate might insert additional messages
     // into the queue
-    if(OS2ToWinMsgTranslate((PVOID)teb, &os2msg, pMsg, isUnicode, (fRemove & PM_REMOVE_W) ? MSG_REMOVE : MSG_NOREMOVE) == FALSE)
+    DWORD translate437=measure437?GetTickCount():0;
+    BOOL fKeyTr = OS2ToWinMsgTranslate((PVOID)teb, &os2msg, pMsg, isUnicode, (fRemove & PM_REMOVE_W) ? MSG_REMOVE : MSG_NOREMOVE);
+    pm437Slow(measure437,translate437,"PM437-TRANSLATE",os2msg.msg);
+    if(measure437 && fKeyTr && (fRemove & PM_REMOVE_W) &&
+       (os2msg.msg==WM_CHAR || os2msg.msg==WM_BUTTON1DOWN || os2msg.msg==WM_BUTTON1UP) &&
+       __sync_add_and_fetch(&pm437InputCount,1)<=256)
+    {
+        DWORD done437=GetTickCount();
+        pm437Record("PM437-DEQUEUE",os2msg.time,translate437);
+        pm437Record("PM437-TRANSLATED",pMsg->message,done437);
+    }
+    if(fKeyTr && os2msg.msg == WM_CHAR) {
+        KeyDiag((fRemove & PM_REMOVE_W) ? "KEY-pmpeek-rm" : "KEY-pmpeek-norm", pMsg, SHORT1FROMMP(os2msg.mp1));
+    }
+    if(fKeyTr == FALSE)
     {
          //unused PM message; dispatch immediately and grab next one
         dprintf2(("OSLibWinPeekMsg: Untranslated message; dispatched immediately"));
         if(!(fRemove & PM_REMOVE_W)) {
-            rc = WinPeekMsg(teb->o.odin.hab, &os2msg, os2msg.hwnd, os2msg.msg,
+            rc = pm437Peek(measure437,teb->o.odin.hab, &os2msg, os2msg.hwnd, os2msg.msg,
                             os2msg.msg, PM_REMOVE);
         }
+        DWORD dispatch437=measure437?GetTickCount():0;
         WinDispatchMsg(teb->o.odin.hab, &os2msg);
-        return OSLibWinPeekMsg(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, fRemove, isUnicode);
+        pm437Slow(measure437,dispatch437,"PM437-INTERNAL-DISPATCH",os2msg.msg);
+        return PeekMsg723(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, fRemove, isUnicode);
     }
     //TODO: This is not safe! There's no guarantee this message will be dispatched and it might overwrite a previous message
     if(fRemove & PM_REMOVE_W) {
@@ -521,8 +697,12 @@ continuepeekmsg:
             // only supposed to be called upon WM_KEYDOWN
             // and WM_KEYUP according to docs.
             dprintf(("OSLibWinPeekMsg: ProcessKbdHook call"));
-            if(ProcessKbdHook(pMsg, fRemove))
-                goto continuepeekmsg;
+            {
+                DWORD hook437=measure437?GetTickCount():0;
+                BOOL eaten437=ProcessKbdHook(pMsg, fRemove);
+                pm437Slow(measure437,hook437,"PM437-KBDHOOK",pMsg->message);
+                if(eaten437) goto continuepeekmsg;
+            }
             break;
         case WINWM_IME_CHAR:
             // prevent from calling wrong DispatchMsg() (DBCS generated WM_CHAR)
@@ -541,12 +721,62 @@ ULONG OSLibWinQueryMsgTime()
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+//The queue says it holds something, but PeekMessage hands out nothing for a long
+//time: a PM message Odin does not translate sits at the head of the queue. While
+//it is there, PM's single input queue may stay blocked for every program (WPS
+//hangs). Take it out and give it to PM's own dispatch, as WinGetMsg would, and
+//note it in Z:\ODINMEM.LOG (at most 100 lines).
+//******************************************************************************
+void OSLibWinFlushStuckMsg(void)
+{
+    static int cnt = 0;
+    HAB  hab = GetThreadHAB();
+    QMSG q;
+
+    if(!WinPeekMsg(hab, &q, 0, 0, 0, PM_REMOVE))
+        return;
+    if(cnt < 100) {
+        static const char hx[] = "0123456789ABCDEF";
+        char  buf[80];
+        ULONG v[4], n = 0, act, wr;
+        HFILE hf;
+        int   i, j;
+        const char *t = "STUCK msg hwnd mp1 mp2 ";
+        cnt++;
+        v[0] = q.msg; v[1] = (ULONG)q.hwnd; v[2] = (ULONG)q.mp1; v[3] = (ULONG)q.mp2;
+        while(*t) buf[n++] = *t++;
+        for(i = 0; i < 4; i++) {
+            for(j = 7; j >= 0; j--) buf[n++] = hx[(v[i] >> (j * 4)) & 15];
+            buf[n++] = ' ';
+        }
+        buf[n++] = 13; buf[n++] = 10;
+        if(DosOpen((PSZ)"C:\\VAR\\TEMP\\ODINMEM.LOG", &hf, &act, 0, 0,
+                   OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+                   OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, NULL) == 0) {
+            DosSetFilePtr(hf, 0, FILE_END, &wr);
+            DosWrite(hf, buf, n, &wr);
+            DosClose(hf);
+        }
+    }
+    WinDispatchMsg(hab, &q);
+}
+//******************************************************************************
 BOOL OSLibWinWaitMessage()
 {
     return WinWaitMsg(GetThreadHAB(), 0, 0);
 }
 //******************************************************************************
 //TODO: QS_HOTKEY
+//******************************************************************************
+/* patch 648: is there really a mouse message in the queue? (see GetQueueStatus) */
+BOOL OSLibWinHaveMouseMsg()
+{
+    QMSG qmsg;
+    return WinPeekMsg(GetThreadHAB(), &qmsg, 0, WM_MOUSEMOVE, WM_BUTTON3DBLCLK, PM_NOREMOVE) &&
+           qmsg.msg >= WM_MOUSEMOVE && qmsg.msg <= WM_BUTTON3DBLCLK;
+}
+//******************************************************************************
 //******************************************************************************
 ULONG OSLibWinQueryQueueStatus(ULONG flags)
 {
@@ -562,7 +792,9 @@ ULONG OSLibWinQueryQueueStatus(ULONG flags)
         // fix this by looking up the queue ourselves if the caller actually
         // wants this state to be checked
         QMSG qmsg;
-        BOOL haveKey = WinPeekMsg (0, &qmsg, 0, WM_CHAR, WM_CHAR, PM_NOREMOVE);
+        /* 438: also measure the native lookahead inside GetQueueStatus.
+         * Retain the long-standing false-QS_KEY correction unchanged. */
+        BOOL haveKey = pm437Peek(Pm437Enabled(),0,&qmsg,0,WM_CHAR,WM_CHAR,PM_NOREMOVE);
         if (haveKey)
         {
             // set the proper "summary" status

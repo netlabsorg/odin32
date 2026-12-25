@@ -69,10 +69,12 @@ BOOL WIN32API GetPMQueueName(LPSTR pDeviceName, LPSTR lpszPMQueue, INT cbPMQueue
     DebugInt3();
     return FALSE;
 }
+extern "C" VOID WIN32API OdinTraceExt(const char *, DWORD, DWORD);   /* 379: kernel32 trace (ODIN_TRACE) */
 //******************************************************************************
 //******************************************************************************
 HDC WIN32API CreateDCA(LPCSTR lpszDriver, LPCSTR lpszDevice, LPCSTR lpszOutput, const DEVMODEA *lpInitData)
 {
+    OdinTraceExt("PRN379-CreateDCA", (lpszDevice ? *(DWORD *)lpszDevice : 0), (DWORD)lpszDriver);
     HDC  hdc;
     char szDevice[256];
 
@@ -107,6 +109,7 @@ HDC WIN32API CreateDCA(LPCSTR lpszDriver, LPCSTR lpszDevice, LPCSTR lpszOutput, 
     }
 
     hdc = O32_CreateDC(lpszDriver, lpszDevice, lpszOutput, lpInitData);
+    OdinTraceExt("PRN379-CreateDCA-ret", (DWORD)hdc, (lpszDevice ? *(DWORD *)lpszDevice : 0));
     if(hdc) {
         OSLibGpiSetCp(hdc, GetDisplayCodepage());
         STATS_CreateDCA(hdc, lpszDriver, lpszDevice, lpszOutput, lpInitData);
@@ -198,6 +201,7 @@ HDC WIN32API CreateDCW( LPCWSTR arg1, LPCWSTR arg2, LPCWSTR arg3, const DEVMODEW
 HDC WIN32API CreateICA(LPCSTR lpszDriver, LPCSTR lpszDevice, LPCSTR lpszOutput,
                        const DEVMODEA *lpdvmInit)
 {
+    OdinTraceExt("PRN379-CreateICA", (lpszDevice ? *(DWORD *)lpszDevice : 0), (DWORD)lpszDriver);
     HDC  hdc;
     char szDevice[256];
 
@@ -223,6 +227,7 @@ HDC WIN32API CreateICA(LPCSTR lpszDriver, LPCSTR lpszDevice, LPCSTR lpszOutput,
         lpszDriver = lpszDevice;
     }
     hdc = O32_CreateIC(lpszDriver, lpszDevice, lpszOutput, lpdvmInit);
+    OdinTraceExt("PRN379-CreateICA-ret", (DWORD)hdc, (lpszDevice ? *(DWORD *)lpszDevice : 0));
 
     dprintf(("GDI32: CreateICA %s %s %s %x returned %x", lpszDriver, lpszDevice, lpszOutput, lpdvmInit, hdc));
 

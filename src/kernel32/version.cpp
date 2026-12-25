@@ -35,6 +35,7 @@
 #include "oslibdos.h"
 #include <versionos2.h>
 #include "profile.h"
+#include "odintrace.h"
 
 #define DBG_LOCALLOG	DBG_version
 #include "dbglocal.h"
@@ -124,6 +125,8 @@ static VERSION_DATA VersionData[WINVERSION_MAX] =
 class Win32ExeBase;
 extern Win32ExeBase *WinExe;
 
+extern BOOL fIsOS2Image;        //the program is an OS/2 executable (initterm.cpp)
+
 static BOOL fCheckVersion = FALSE;
 static int  winversion    = WINVERSION_WINXPSP3;
 
@@ -152,8 +155,11 @@ void WIN32API OdinSetVersion(ULONG version)
 void CheckVersion()
 {
     char szVersion[16];
+    const char *e636 = getenv("ODIN_WINVERSION");   //patch 636: per program (ODINCFG.INI), wins over ODIN.INI
 
-    if(PROFILE_GetOdinIniString(PROFILE_WINVERSION_SECTION, PROFILE_WINVERSION_KEY, 
+    szVersion[0] = szVersion[sizeof(szVersion)-1] = 0;
+    if(e636) strncpy(szVersion, e636, sizeof(szVersion)-1);
+    if(szVersion[0] || PROFILE_GetOdinIniString(PROFILE_WINVERSION_SECTION, PROFILE_WINVERSION_KEY, 
                                 "", szVersion, sizeof(szVersion)-1) > 1) 
     {
     	if(!stricmp(szVersion, PROFILE_WINVERSION_WIN98)) {
@@ -190,6 +196,12 @@ void CheckVersion()
         // for Windows 95/98 and some refuse to run on NT ("Dieses Spiel
         // laeuft nur unter Windows 95 oder 98", Need for Speed 3 setup).
         // Decide by the link time stamp of the EXE; wait until it is loaded.
+        //Patch 713: not for Odin's own programs (msiexec, regsvr32 ...). They are OS/2 executables, the time stamp
+        //of their made-up PE header means nothing. msiexec was on Windows 98 while the setup program was on XP.
+        if(fIsOS2Image) {
+            fCheckVersion = TRUE;
+            return;
+        }
         HMODULE hExe = GetModuleHandleA(NULL);
         IMAGE_DOS_HEADER *pDos = (IMAGE_DOS_HEADER *)hExe;
 
@@ -251,6 +263,13 @@ BOOL WIN32API GetVersionExA(OSVERSIONINFOA *lpVersionInformation)
     lpVersionInformation->dwPlatformId   = VersionData[CurWinVersion()].getVersionEx.dwPlatformId;
     strcpy(lpVersionInformation->szCSDVersion, VersionData[CurWinVersion()].getVersionEx.szCSDVersion );
 
+    {
+        static int nVerTrace = 0;
+        if(nVerTrace++ < 5)
+            OdinTrace("GetVersionEx", lpVersionInformation->szCSDVersion,
+                      (lpVersionInformation->dwMajorVersion << 16) | lpVersionInformation->dwMinorVersion,
+                      lpVersionInformation->dwPlatformId);
+    }
     dprintf(("version      %x.%x", lpVersionInformation->dwMajorVersion, lpVersionInformation->dwMinorVersion));
     dprintf(("build nr     %x", lpVersionInformation->dwBuildNumber));
     dprintf(("Platform Id  %x", lpVersionInformation->dwPlatformId));

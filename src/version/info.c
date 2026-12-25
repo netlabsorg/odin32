@@ -231,6 +231,19 @@ void ConvertVersionInfo32To16( VS_VERSION_INFO_STRUCT32 *info32,
     LPBYTE lpValue = VersionInfo32_Value( info32 );
     VS_VERSION_INFO_STRUCT32 *child32 = VersionInfo32_Children( info32 );
     VS_VERSION_INFO_STRUCT16 *child16;
+    /* patch 272: never read past this structure (a child with wType 0 but a text value,
+       like in EPSIMP32.FLT, sent the child pointer into garbage: wValueLength 0xBBA8) */
+    LPBYTE lpEnd = (LPBYTE)info32 + wLength;
+
+    if ( lpValue > lpEnd )
+        wValueLength = 0;
+    else
+    {
+        DWORD cbMax = (DWORD)(lpEnd - lpValue);
+        DWORD cbVal = (DWORD)wValueLength * ( bText ? 2 : 1 );
+        if ( cbVal > cbMax )
+            wValueLength = (WORD)( bText ? cbMax / 2 : cbMax );
+    }
 
     dprintf(("Converting %p to %p\n", info32, info16 ));
     dprintf(("wLength %d, wValueLength %d, bText %d, value %p, child %p\n",
@@ -269,7 +282,8 @@ void ConvertVersionInfo32To16( VS_VERSION_INFO_STRUCT32 *info32,
 
     /* Convert children */
     child16 = VersionInfo16_Children( info16 );
-    while ( (DWORD)child32 < (DWORD)info32 + wLength && child32->wLength != 0 )
+    while ( (DWORD)child32 + 6 <= (DWORD)lpEnd && child32->wLength != 0 &&
+            (DWORD)child32 + child32->wLength <= (DWORD)lpEnd )
     {
         VS_VERSION_INFO_STRUCT32 *nextChild = VersionInfo32_Next( child32 );
 
@@ -554,8 +568,25 @@ DO_CONVERT:
          && !VersionInfoIs16( data ) )
     {
         /* convert resource from PE format to NE format */
-        ConvertVersionInfo32To16( (VS_VERSION_INFO_STRUCT32 *)data,
-                                  (VS_VERSION_INFO_STRUCT16 *)data );
+        /* patch 271: convert from the untouched original into a scratch buffer.
+           In place the 16 bit output overwrote child structures that had not been
+           read yet, wValueLength then held garbage (0xBBA8) and memmove ran far
+           past the caller's buffer (EPSIMP32.FLT, Office 2000 setup). */
+        DWORD cbTmp = datasize * 2 + 256;
+        LPBYTE tmp = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, cbTmp );
+        if ( tmp )
+        {
+            DWORD len16;
+            ConvertVersionInfo32To16( (VS_VERSION_INFO_STRUCT32 *)data,
+                                      (VS_VERSION_INFO_STRUCT16 *)tmp );
+            len16 = ((VS_VERSION_INFO_STRUCT16 *)tmp)->wLength;
+            if ( len16 > datasize ) len16 = datasize;
+            memcpy( data, tmp, len16 );
+            HeapFree( GetProcessHeap(), 0, tmp );
+        }
+        else
+            ConvertVersionInfo32To16( (VS_VERSION_INFO_STRUCT32 *)data,
+                                      (VS_VERSION_INFO_STRUCT16 *)data );
     }
 
     return TRUE;

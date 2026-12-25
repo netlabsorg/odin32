@@ -26,3 +26,4 @@ EXPORTS
  NotifyAddrChange = "_NotifyAddrChange@8"  @93
  NotifyRouteChange = "_NotifyRouteChange@8"  @94
  CancelIPChangeNotify = "_CancelIPChangeNotify@4"  @95
+ GetAdaptersAddresses = "_GetAdaptersAddresses@20"  @96

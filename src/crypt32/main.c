@@ -587,3 +587,68 @@ int crypt32_snprintf (char *buf, int n, const char *fmt, ...)
     
     return rc;
 }
+
+/******************************************************************************
+ * Patch 345: entry points imported by LibreOffice libxmlsec-mscng.dll.
+ * PKCS#12 import and the CNG key conversions need a CNG provider, which Odin
+ * does not have; they fail with ERROR_NOT_SUPPORTED.
+ */
+HCERTSTORE WINAPI PFXImportCertStore(CRYPT_DATA_BLOB *pPFX, LPCWSTR szPassword, DWORD dwFlags)
+{
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return NULL;
+}
+
+BOOL WINAPI PFXIsPFXBlob(CRYPT_DATA_BLOB *pPFX)
+{
+    /* a PKCS#12 PFX is a DER SEQUENCE */
+    return (pPFX && pPFX->pbData && pPFX->cbData > 2 && pPFX->pbData[0] == 0x30) ? TRUE : FALSE;
+}
+
+BOOL WINAPI PFXVerifyPassword(CRYPT_DATA_BLOB *pPFX, LPCWSTR szPassword, DWORD dwFlags)
+{
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+BOOL WINAPI CryptImportPublicKeyInfoEx2(DWORD dwCertEncodingType, PCERT_PUBLIC_KEY_INFO pInfo,
+                                        DWORD dwFlags, void *pvAuxInfo, void **phKey)
+{
+    if (phKey) *phKey = NULL;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+BOOL WINAPI CryptExportPublicKeyInfoFromBCryptKeyHandle(void *hBCryptKey, LPSTR pszObjId,
+                                        DWORD dwFlags, void *pvAuxInfo,
+                                        PCERT_PUBLIC_KEY_INFO pInfo, DWORD *pcbInfo)
+{
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+/* Patch 346: RFC 3161 time stamps (imported by LibreOffice mergedlo.dll);
+ * no time stamp support. */
+BOOL WINAPI CryptRetrieveTimeStamp(LPCWSTR wszUrl, DWORD dwRetrievalFlags, DWORD dwTimeout,
+                                   LPCSTR pszHashId, const void *pPara, const BYTE *pbData,
+                                   DWORD cbData, void **ppTsContext, PCCERT_CONTEXT *ppTsSigner,
+                                   HCERTSTORE *phStore)
+{
+    if (ppTsContext) *ppTsContext = NULL;
+    if (ppTsSigner) *ppTsSigner = NULL;
+    if (phStore) *phStore = NULL;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+BOOL WINAPI CryptVerifyTimeStampSignature(const BYTE *pbTSContentInfo, DWORD cbTSContentInfo,
+                                          const BYTE *pbData, DWORD cbData,
+                                          HCERTSTORE hAdditionalStore, void **ppTsContext,
+                                          PCCERT_CONTEXT *ppTsSigner, HCERTSTORE *phStore)
+{
+    if (ppTsContext) *ppTsContext = NULL;
+    if (ppTsSigner) *ppTsSigner = NULL;
+    if (phStore) *phStore = NULL;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}

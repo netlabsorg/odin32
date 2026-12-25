@@ -105,13 +105,22 @@ BOOL WIN32API SetHandleInformation(HANDLE hObject,
  *
  * Author    : Patrick Haller [Fri, 1998/06/12 03:44]
  *****************************************************************************/
+extern "C" int OdinForgetOpenProcess(HANDLE h);      // process.cpp
 BOOL WIN32API CloseHandle(HANDLE hHandle)
 {
+    int  isProc = OdinForgetOpenProcess(hHandle);
+    BOOL rc;
     OdinTrace("CloseHandle", NULL, (DWORD)hHandle, (DWORD)__builtin_return_address(0));
   dprintf(("KERNEL32: CloseHandle(%08xh)\n",
            hHandle));
 
-  return HMCloseHandle(hHandle);
+  rc = HMCloseHandle(hHandle);
+  if(!rc && isProc) {           /* OpenProcess handle Open32 refuses to close */
+      SetLastError(ERROR_SUCCESS);
+      rc = TRUE;
+  }
+  OdinTrace("CloseHandle", NULL, (DWORD)hHandle, rc | (isProc << 4));
+  return rc;
 }
 
 
@@ -143,8 +152,24 @@ BOOL WIN32API SetStdHandle(DWORD  IDStdHandle,
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" BOOL OdinIsMapViewRange295(ULONG addr, ULONG cb, BOOL fWrite);   //mmapview.cpp
+
+//295: MSI (Win9x path) maps a fresh WinInit.Ini and checks the view with
+//     IsBadWritePtr; Open32 said "bad" -> file truncated, error 1907 per font.
+//     ODIN_ISBADMAP=0 switches this off.
+static BOOL IsMapView295(LPCVOID p, UINT cb, BOOL fWrite)
+{
+    static int fOn = -1;
+    if(fOn == -1) {
+        const char *e = getenv("ODIN_ISBADMAP");
+        fOn = !(e && *e == '0');
+    }
+    return fOn && OdinIsMapViewRange295((ULONG)p, cb, fWrite);
+}
+
 BOOL WIN32API IsBadWritePtr(LPVOID lpvPtr, UINT cbBytes)
 {
+  if(IsMapView295(lpvPtr, cbBytes, TRUE)) return FALSE;
 #ifdef DEBUG
  BOOL rc;
 
@@ -159,6 +184,7 @@ BOOL WIN32API IsBadWritePtr(LPVOID lpvPtr, UINT cbBytes)
 //******************************************************************************
 BOOL WIN32API IsBadReadPtr(CONST VOID *lpvPtr, UINT cbBytes)
 {
+  if(IsMapView295(lpvPtr, cbBytes, FALSE)) return FALSE;
 #ifdef DEBUG
  BOOL rc;
 
@@ -216,11 +242,19 @@ VOID WIN32API SetLastError( DWORD dwError)
         DWORD ra = (DWORD)__builtin_return_address(0);
         if(dwError == lastErr && ra == lastRa) cSame++;
         else { lastErr = dwError; lastRa = ra; cSame = 0; }
-        if(cSame < 50 || (cSame % 1000) == 0) {
+        // only with ODIN_TRACE_SLE=1: these two lines were half of every log
+        static int fSleTrace = -1;
+        if(fSleTrace < 0) {
+            USHORT selSle = RestoreOS2FS();
+            const char *e = getenv("ODIN_TRACE_SLE");
+            fSleTrace = (e && *e == '1');
+            SetFS(selSle);
+        }
+        if(fSleTrace && (cSame < 50 || (cSame % 1000) == 0)) {
             OdinTrace("SetLastError", NULL, dwError, ra);
             OdinTraceModule("SetLastError-mod", ra);
         }
-        if(cSame == 300) {
+        if(fSleTrace && cSame == 300) {
             DWORD *sp = (DWORD *)__builtin_frame_address(0);
             TEB   *tebS = GetThreadTEB();
             DWORD *top = tebS ? (DWORD *)tebS->stack_top : sp + 64;
@@ -243,6 +277,8 @@ VOID WIN32API SetLastError( DWORD dwError)
  * PH 2000/09/25 This is an experiment to overcome some problems
  * with Open32's GMS variant.
  */
+extern "C" unsigned long OdinLowMemAdjust(unsigned long maxpr, unsigned long maxsh,
+                                          unsigned long avail, unsigned long *load); //hangdump.cpp
 void _GlobalMemoryStatus(MEMORYSTATUS *lpMemStat)
 {
   ULONG  sys[5];
@@ -276,6 +312,13 @@ void _GlobalMemoryStatus(MEMORYSTATUS *lpMemStat)
     // user bytes of address space
     lpMemStat->dwTotalVirtual = max(lpMemStat->dwTotalPageFile, sys[3]);
     lpMemStat->dwAvailVirtual = min(lpMemStat->dwAvailPageFile, sys[3]);
+
+    // The real shortage under Odin is the space below 512 MB (thread stacks, aliases), not RAM.
+    // Report it as low free RAM so programs with a memory pressure monitor (Chrome polls
+    // GlobalMemoryStatusEx every few seconds: moderate below 1000 MB, critical below 400 MB
+    // free) drop caches and unused pages before that space runs out.
+    lpMemStat->dwAvailPhys = OdinLowMemAdjust(sys[3], sys[4], lpMemStat->dwAvailPhys,
+                                              &lpMemStat->dwMemoryLoad);
   }
 }
 
@@ -286,6 +329,14 @@ VOID WIN32API GlobalMemoryStatus(MEMORYSTATUS *arg1)
     dprintf(("KERNEL32:  GlobalMemoryStatus\n"));
     //O32_GlobalMemoryStatus(arg1);
     _GlobalMemoryStatus(arg1);
+    /* ODIN_HLMEM_TEST_01 */
+    if (getenv("ODIN_HLMEM_TEST") && !strcmp(getenv("ODIN_HLMEM_TEST"), "1")) {
+        OdinTrace("HLMEM-before", NULL, arg1->dwTotalPhys, arg1->dwAvailPhys);
+        if (arg1->dwTotalPhys > 0x20000000UL) arg1->dwTotalPhys = 0x20000000UL;
+        if (arg1->dwAvailPhys > arg1->dwTotalPhys) arg1->dwAvailPhys = arg1->dwTotalPhys;
+        OdinTrace("HLMEM-after", NULL, arg1->dwTotalPhys, arg1->dwAvailPhys);
+    }
+
     dprintf(("dwMemoryLoad    %X\n", arg1->dwMemoryLoad));
     dprintf(("dwTotalPhys     %X\n", arg1->dwTotalPhys));
     dprintf(("dwAvailPhys     %X\n", arg1->dwAvailPhys));

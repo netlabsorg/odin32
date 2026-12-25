@@ -471,6 +471,46 @@ const char *DbgGetGDITypeName(DWORD handleType)
 #endif
 //******************************************************************************
 //******************************************************************************
+//Patch 738: O32_SelectObject returned 0. Windows does that only if the object could
+//not be selected. Here it also happens when there is no previous object to return
+//(any more). Excel XP takes the 0 for a failure, stops drawing and says "Not enough
+//system resources to display completely". So look whether the object is selected
+//now; if it is, return the stock object of this kind as the previous one.
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+static HGDIOBJ SelectNoPrev738(HDC hdc, HGDIOBJ hObj, DWORD handleType)
+{
+    static int nTrace = 0;
+    HGDIOBJ hCur, hPrev = 0;
+    DWORD   type = handleType;
+    int     stock;
+
+    if(handleType == 0) return 0;         //no valid object at all
+
+    switch(handleType) {
+    case OBJ_FONT:   stock = SYSTEM_FONT; break;
+    case OBJ_BRUSH:  stock = WHITE_BRUSH; break;
+    case OBJ_EXTPEN: type  = OBJ_PEN;     //GetCurrentObject knows only one kind of pen
+    case OBJ_PEN:    stock = BLACK_PEN;   break;
+    default:         stock = -1;          break;
+    }
+    if(stock != -1) {
+        hCur = (HGDIOBJ)O32_GetCurrentObject(hdc, type);
+        if(hCur != 0 && ((DWORD)hCur & 0xFFFF) == ((DWORD)hObj & 0xFFFF))
+            hPrev = GetStockObject(stock);
+    }
+    else hCur = 0;
+
+    if(nTrace < 40) {
+        nTrace++;
+        OdinTraceExt("SEL738", (DWORD)hdc, (DWORD)hObj);
+        OdinTraceExt("SEL738-type-cur", handleType, (DWORD)hCur);
+        OdinTraceExt("SEL738-ret-err", (DWORD)hPrev, O32_GetLastError());
+    }
+    return hPrev;
+}
+//******************************************************************************
+//******************************************************************************
 HGDIOBJ WIN32API SelectObject(HDC hdc, HGDIOBJ hObj)
 {
     HGDIOBJ rc;
@@ -505,6 +545,7 @@ HGDIOBJ WIN32API SelectObject(HDC hdc, HGDIOBJ hObj)
         }
     }
     rc = O32_SelectObject(hdc, hObj);
+    if(rc == 0) rc = SelectNoPrev738(hdc, hObj, handleType);
     if(rc != 0 && GetObjectType(rc) == OBJ_BITMAP && DIBSection::getSection != NULL)
     {
         DIBSection *dsect = DIBSection::findObj(rc);
@@ -586,9 +627,12 @@ DWORD WIN32API GetObjectType( HGDIOBJ hObj)
 //******************************************************************************
 //TODO: System objects can't be deleted (TODO: any others?? (fonts?))!!!!)
 //******************************************************************************
+void BigPatternDelete694(HANDLE hObj);          //blit.cpp
 BOOL WIN32API DeleteObject(HANDLE hObj)
 {
     DWORD objflags;
+
+    BigPatternDelete694(hObj);
 
 //hack alert
     if(HIWORD(hObj) == 0x100)

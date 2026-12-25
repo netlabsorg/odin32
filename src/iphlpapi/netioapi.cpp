@@ -342,3 +342,11 @@ BOOL WINAPI CancelIPChangeNotify(LPOVERLAPPED overlapped)
 }
 
 } // extern "C"
+
+/* Patch 686: XP and later; the installer of Java 8 asks for the hardware address of the network card.
+ * Odin does not list adapters this way yet: "no addresses found". */
+extern "C" ULONG WINAPI GetAdaptersAddresses(ULONG family, ULONG flags, PVOID reserved, PVOID addresses, PULONG size)
+{
+    if(!size) return ERROR_INVALID_PARAMETER;
+    return 232;                                 /* ERROR_NO_DATA */
+}

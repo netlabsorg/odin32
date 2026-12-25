@@ -79,5 +79,5 @@ IMPORTS
 
 CredFree = ADVAPI32.509
 "_CredReadW@16" = ADVAPI32.510
-"_NetWkstaUserGetInfo@12" = NETAPI32.202
+"_NetWkstaUserGetInfo@12" = WNETAP32.202
 

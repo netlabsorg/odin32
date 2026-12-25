@@ -33,8 +33,97 @@
 #include "ft2supp.h"
 
 CFT2Module FT2Module;
+extern "C" UINT WIN32API GetACP(void);   //patch 369: GetACP is not declared through the headers used here
 
 static BOOL fFT2LIBIntegration = FALSE;
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+//******************************************************************************
+//Patch 364: FT2LIB integration on by default for LibreOffice.
+//
+//Without it every FT2Module function falls back: GetFontData returns GDI_ERROR
+//for all system fonts and ExtTextOut(ETO_GLYPH_INDEX) passes the glyph numbers
+//as characters to GPI. LibreOffice (HarfBuzz) needs both and shows boxes
+//(soff23-soff25.log). Until now only an application that calls
+//SetFreeTypeIntegration(TRUE) itself got FT2LIB.
+//
+//Done once, before the first font is created or enumerated.
+//  ODIN_FT2=1  on for every application
+//  ODIN_FT2=0  off (old behaviour)
+//  not set     on for soffice.bin / soffice.exe only
+//******************************************************************************
+void Ft2AutoEnable364(void)
+{
+    static LONG done = 0, busy = 0, tries = 0;
+    char path[CCHMAXPATH];
+    char tag[CCHMAXPATH + 16];
+    const char *base, *e;
+    int want, n;
+
+    if(done) return;
+    if(InterlockedExchange(&busy, 1)) return;
+    if(done) { busy = 0; return; }
+    if(fFT2LIBIntegration) { done = 1; busy = 0; return; }   //the application has decided itself
+
+    e = getenv("ODIN_FT2");
+    if(e && e[0] == '0') want = 0;
+    else if(e && e[0] == '1') want = 1;
+    else if(e && e[0] == '2') want = 2;
+    else {
+        //patch 365: user32 creates its own fonts while the PE loader starts, before
+        //the Windows program is known (soff26.log: FT364-want 0 at the first menu).
+        //Decide only once GetModuleFileName names the program, not the loader.
+        path[0] = 0;
+        GetModuleFileNameA(NULL, path, sizeof(path));
+        base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        if((!base[0] || !stricmp(base, "pec.exe") || !stricmp(base, "pe.exe")) && tries < 5000) {
+            tries++;
+            busy = 0;
+            return;
+        }
+        //patch 367: LibreOffice gets FT2LIB for the font tables only (see dataOnly367)
+        want = (!stricmp(base, "soffice.bin") || !stricmp(base, "soffice.exe")) ? 2 : 0;
+        n = 0;
+        for(const char *t = "FT365-exe "; *t; t++) tag[n++] = *t;
+        for(int i = 0; path[i] && n < (int)sizeof(tag) - 1; i++) tag[n++] = path[i];
+        tag[n] = 0;
+        OdinTraceExt(tag, (DWORD)want, (DWORD)tries);
+    }
+    done = 1;
+    busy = 0;
+    OdinTraceExt("FT364-want", (DWORD)want, 0);
+    if(!want) return;
+
+    fFT2LIBIntegration = TRUE;
+    FT2Module.init();
+    OdinTraceExt("FT364-init", (DWORD)FT2Module.isEnabled(), (DWORD)want);
+    if(want == 2 && FT2Module.isEnabled())
+        FT2Module.dataOnly367();
+}
+
+//******************************************************************************
+//Patch 367: with FT2LIB's font engine and text output LibreOffice showed black
+//blocks instead of text (soff27/soff28, also with patch 366 turning glyph ids
+//into characters). Without FT2LIB GPI drew readable characters (boxes only
+//because the glyph ids were wrong). So FT2LIB stays loaded for GetFontData and
+//the font type only; its engine is switched off and text output, extents,
+//glyph indices and outlines use the GPI fallbacks again.
+//ODIN_FT2=1 restores the full FT2LIB integration, ODIN_FT2=0 none at all.
+//******************************************************************************
+void CFT2Module::dataOnly367()
+{
+    if(pfnFt2EnableFontEngine)
+        pfnFt2EnableFontEngine(FALSE);
+    pfnGetGlyphIndices           = NULL;
+    pfnFt2GetTextExtentW         = NULL;
+    pfnFt2CharStringPosAtA       = NULL;
+    pfnFt2CharStringPosAtW       = NULL;
+    pfnFt2GetGlyphOutline        = NULL;
+    pfnFt2QueryStringWidthW      = NULL;
+    pfnFt2GetCharacterPlacementW = NULL;
+    OdinTraceExt("FT367-dataonly", (DWORD)(pfnFt2GetFontData != NULL), (DWORD)(pfnFt2QueryFontType != NULL));
+}
 
 //******************************************************************************
 //******************************************************************************
@@ -74,6 +163,7 @@ void CFT2Module::init()
         dprintf(("Freetype2 library load error: return code = %u\n", rc));
     else
        bEnabled = TRUE;
+    OdinTraceExt("FT364-load", rc, 0);
 
     if(bEnabled) {
        pfnFt2GetVersion = (PFN_FT2GETVERSION)QueryProcAddress("Ft2GetVersion");
@@ -82,6 +172,7 @@ void CFT2Module::init()
            goto failure;
        }
        pfnFt2GetVersion(&major, &minor, &buildnr);
+       OdinTraceExt("FT364-ver", ((DWORD)major << 16) | ((DWORD)minor & 0xFFFF), (DWORD)buildnr);
        if(major != FT2LIB_MAJOR_VERSION) {
            dprintf(("Incorrect major version %d; expected %d!!", major, FT2LIB_MAJOR_VERSION));
            goto failure;
@@ -353,9 +444,36 @@ BOOL CFT2Module::Ft2CharStringPosAtW(HPS hps, PPOINTLOS2 ptl,PRECTLOS2 rct,ULONG
 
     pDCData pHps = (pDCData)OSLibGpiQueryDCData(hps);
 
-    len = WideCharToMultiByte( CP_ACP, 0, pchString, lCount, 0, 0, NULL, NULL );
-    astring = (char *)malloc( len + 1 );
-    lstrcpynWtoA(astring, pchString, len + 1 );
+    //patch 369: convert to the code page of the presentation space, not to the
+    //Windows ANSI code page: a PS in code page 850 drew "fuer" with u-umlaut as
+    //"f(cube)r" (0xFC is u-umlaut in 1252 and the cube sign in 850, soff29).
+    //ODIN_TEXTCP=0 restores the old conversion.
+    {
+        const char *e369 = getenv("ODIN_TEXTCP");
+        ULONG cp369 = (e369 && e369[0] == '0') ? 0 : OSLibGpiQueryCp((HDC)hps);
+        static LONG t369 = 0;
+        len = 0;
+        astring = NULL;
+        if(t369 < 10) { t369++; OdinTraceExt("TXT369-q", cp369, GetACP()); }
+        if(cp369 && cp369 != GetACP()) {
+            len = WideCharToMultiByte(cp369, 0, pchString, lCount, 0, 0, NULL, NULL);
+            if(len > 0) {
+                astring = (char *)malloc(len + 1);
+                if(astring) {
+                    len = WideCharToMultiByte(cp369, 0, pchString, lCount, astring, len, NULL, NULL);
+                    astring[len] = 0;
+                }
+            }
+            if(t369 < 10) { t369++; OdinTraceExt("TXT369-cp", cp369, (DWORD)len); }
+        }
+        if(!astring || len <= 0) {
+            if(astring) free(astring);
+            len = WideCharToMultiByte( CP_ACP, 0, pchString, lCount, 0, 0, NULL, NULL );
+            //patch 703: lstrcpynWtoA stops at a character 0, what followed was drawn from uninitialized memory
+            astring = (char *)calloc( len + 1, 1 );
+            WideCharToMultiByte( CP_ACP, 0, pchString, lCount, astring, len, NULL, NULL );
+        }
+    }
 
     if( IsDBCSEnv() && alAdx )
     {
@@ -497,6 +615,8 @@ BOOL CFT2Module::Ft2GetStringWidthW(HDC hdc, LPWSTR lpszString, UINT cbString, P
  *
  * Author    : Borrowed Rewind Code
  *****************************************************************************/
+extern "C" int OdinCharsToGlyphs703(HDC hdc, const unsigned short *chars, int n, unsigned short *glyphs);   //text.cpp
+
 DWORD CFT2Module::Ft2GetCharacterPlacementW(HDC           hdc,
                                             LPCWSTR       lpString,
                                             int           uCount,
@@ -592,7 +712,12 @@ DWORD CFT2Module::Ft2GetCharacterPlacementW(HDC           hdc,
     }
 
     if(lpResults->lpGlyphs)
-    GetGlyphIndicesW(hdc, lpString, nSet, lpResults->lpGlyphs, 0);
+    {
+        //patch 703: without FT2LIB there are no glyph indices, the array stayed 0 and the text drawn from it (tabs of
+        //Eclipse) was garbage
+        if(GetGlyphIndicesW(hdc, lpString, nSet, lpResults->lpGlyphs, 0) == GDI_ERROR)
+            OdinCharsToGlyphs703(hdc, (const unsigned short *)lpString, nSet, (unsigned short *)lpResults->lpGlyphs);
+    }
 
     if (GetTextExtentPoint32W(hdc, lpString, uCount, &size))
          ret = MAKELONG(size.cx, size.cy);

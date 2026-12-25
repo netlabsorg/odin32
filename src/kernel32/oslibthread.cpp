@@ -40,6 +40,7 @@
 
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 DWORD OSLibDosSetPriority(ULONG tid, int priority)
 {
     DWORD  ret, os2priorityclass;
@@ -52,40 +53,63 @@ DWORD OSLibDosSetPriority(ULONG tid, int priority)
         os2priorityclass = PRTYC_IDLETIME;
         os2prioritydelta = 0;
         break;
+    //os2prioritydelta is the absolute level inside the class (see below).
+    //Normal Win32 threads stay at the level of normal OS/2 programs (regular 0)
+    //so that busy program threads cannot starve the Workplace Shell.
     case THREAD_PRIORITY_LOWEST_W:
-        os2priorityclass = PRTYC_REGULAR;
-        os2prioritydelta = PRTYD_MINIMUM;
-        break;
     case THREAD_PRIORITY_BELOW_NORMAL_W:
-        os2priorityclass = PRTYC_REGULAR;
-        os2prioritydelta = -15;
-        break;
     case THREAD_PRIORITY_NORMAL_W:
         os2priorityclass = PRTYC_REGULAR;
         os2prioritydelta = 0;
         break;
     case THREAD_PRIORITY_ABOVE_NORMAL_W:
         os2priorityclass = PRTYC_REGULAR;
-        os2prioritydelta = 15;
+        os2prioritydelta = 8;
         break;
     case THREAD_PRIORITY_HIGHEST_W:
         os2priorityclass = PRTYC_REGULAR;
-        os2prioritydelta = PRTYD_MAXIMUM;
+        os2prioritydelta = 16;
         break;
     case THREAD_PRIORITY_TIME_CRITICAL_W:
         //NOTE: There is code relying on the fact that win32 threads can never
         //      have the maximum priority available in OS/2!!
         //      (e.g. SetThreadContext)
-        dprintf(("PRTYC_TIMECRITICAL!!"));
-        os2priorityclass = PRTYC_TIMECRITICAL;
-        os2prioritydelta = 0;
+        //Patch 325: the top of the regular class instead of the time critical class.
+        //Chromium runs its audio thread (and others) TIME_CRITICAL; a time critical
+        //thread that keeps the CPU (e.g. while the audio device does not answer)
+        //starves every regular thread of the system, PM and the WPS included
+        //(hangs on YouTube). ODIN_TIMECRITICAL=1: old behaviour.
+        {
+            const char *e = getenv("ODIN_TIMECRITICAL");
+            if(e && *e == '1') {
+                os2priorityclass = PRTYC_TIMECRITICAL;
+                os2prioritydelta = 0;
+            }
+            else {
+                os2priorityclass = PRTYC_REGULAR;
+                os2prioritydelta = 31;
+            }
+        }
         break;
     default:
         dprintf(("!WARNING!: Invalid priority!!"));
         SetLastError(ERROR_INVALID_PARAMETER_W);
         return ERROR_INVALID_PARAMETER_W;
     }
-    rc = DosSetPriority(PRTYS_THREAD, os2priorityclass, os2prioritydelta, tid);
+    //DosSetPriority adds the delta to the current level, so repeated calls
+    //(Chromium sets the priority again for every task) used to drift up to
+    //regular 31 or down to 0.  Set the class at its lowest level first, then
+    //raise it to the wanted absolute level.
+    rc = DosSetPriority(PRTYS_THREAD, os2priorityclass, PRTYD_MINIMUM, tid);
+    if(rc == NO_ERROR && os2prioritydelta > 0)
+        rc = DosSetPriority(PRTYS_THREAD, PRTYC_NOCHANGE, os2prioritydelta, tid);
+    {
+        static int nPrioTrace = 60;
+        if(nPrioTrace > 0) {
+            nPrioTrace--;
+            OdinTraceExt("PRIO-set", tid, (priority & 0xFFFF) | (rc << 16));
+        }
+    }
     ret = error2WinError(rc, ERROR_INVALID_PARAMETER);
     SetLastError(ret);
     return ret;

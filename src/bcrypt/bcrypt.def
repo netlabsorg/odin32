@@ -11,3 +11,16 @@ EXPORTS
  BCryptHashData                 = "_BCryptHashData@16"   @5
  BCryptFinishHash               = "_BCryptFinishHash@16"   @6
  BCryptDestroyHash              = "_BCryptDestroyHash@4"   @7
+ BCryptGenRandom                = "_BCryptGenRandom@16"   @8
+ BCryptSetProperty              = "_BCryptSetProperty@20"   @9
+ BCryptGenerateSymmetricKey     = "_BCryptGenerateSymmetricKey@28"   @10
+ BCryptGenerateKeyPair          = "_BCryptGenerateKeyPair@16"   @11
+ BCryptFinalizeKeyPair          = "_BCryptFinalizeKeyPair@8"   @12
+ BCryptImportKey                = "_BCryptImportKey@36"   @13
+ BCryptImportKeyPair            = "_BCryptImportKeyPair@28"   @14
+ BCryptExportKey                = "_BCryptExportKey@28"   @15
+ BCryptDestroyKey               = "_BCryptDestroyKey@4"   @16
+ BCryptEncrypt                  = "_BCryptEncrypt@40"   @17
+ BCryptDecrypt                  = "_BCryptDecrypt@40"   @18
+ BCryptVerifySignature          = "_BCryptVerifySignature@28"   @19
+ BCryptKeyDerivation            = "_BCryptKeyDerivation@24"   @20

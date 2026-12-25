@@ -1,0 +1,8 @@
+LIBRARY D3D9 INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - d3d9'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ Direct3DCreate9                    = "_Direct3DCreate9@4"   @1
+ Direct3DCreate9Ex                  = "_Direct3DCreate9Ex@8"   @2

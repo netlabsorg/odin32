@@ -204,4 +204,24 @@ EXPORTS
 ; ODIN-specific
     ODIN_IsFlashAudioEnabled   = "_ODIN_IsFlashAudioEnabled@0" @186
     ODIN_EnableFlashAudio      = "_ODIN_EnableFlashAudio@4"  @187
+; patch 628: MFPLAT, MFREADWRITE, MFPLAY and PROPSYS (mfstub628.cpp, kernel32/windllbase.cpp)
+    MFStartup                  = "_MFStartup@8"              @188
+    MFShutdown                 = "_MFShutdown@0"             @189
+    MFCreateAttributes         = "_MFCreateAttributes@8"     @190
+    MFCreateMediaType          = "_MFCreateMediaType@4"      @191
+    MFCreateSourceReaderFromURL = "_MFCreateSourceReaderFromURL@12" @192
+    MFPCreateMediaPlayer       = "_MFPCreateMediaPlayer@24"  @193
+    PropVariantToDouble        = "_PropVariantToDouble@8"    @194
+; patch 629: HTTPAPI (httpstub629.cpp, kernel32/windllbase.cpp)
+    HttpInitialize             = "_HttpInitialize@12" @195
+    HttpTerminate              = "_HttpTerminate@8" @196
+    HttpCreateServerSession    = "_HttpCreateServerSession@12" @197
+    HttpCreateUrlGroup         = "_HttpCreateUrlGroup@16" @198
+    HttpCreateRequestQueue     = "_HttpCreateRequestQueue@20" @199
+    HttpSetUrlGroupProperty    = "_HttpSetUrlGroupProperty@20" @200
+    HttpAddUrlToUrlGroup       = "_HttpAddUrlToUrlGroup@24" @201
+    HttpRemoveUrlFromUrlGroup  = "_HttpRemoveUrlFromUrlGroup@16" @202
+    HttpShutdownRequestQueue   = "_HttpShutdownRequestQueue@4" @203
+    HttpReceiveHttpRequest     = "_HttpReceiveHttpRequest@32" @204
+    HttpSendHttpResponse       = "_HttpSendHttpResponse@44" @205
 

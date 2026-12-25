@@ -1,0 +1,29 @@
+## @file
+# RICHED20 library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,riched20)
+
+DLLS               += riched20
+riched20_TEMPLATE   = OdinDLL
+
+riched20_DEFS       = WIN32 STDARG THINK_C
+
+riched20_SOURCES    = \
+    reader.c \
+    charlist.c \
+    textwriter.c \
+    richedit.c \
+    riched20rsrc.orc \
+    initterm.cpp \
+    riched20.def
+
+riched20_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/gdi32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

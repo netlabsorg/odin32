@@ -46,6 +46,8 @@
 
 #define DBG_LOCALLOG    DBG_region
 #include "dbglocal.h"
+#include "paint741.h"
+int WIN32API GetRgnBox(HRGN hrgn, PRECT pRect);
 
 //GPI and Windows use the same values
 #define GPI_TO_WIN_COMPLEXITY(a)	a
@@ -755,6 +757,7 @@ BOOL GdiDestroyRgn(pDCData pHps, HRGN hrgn)
 //******************************************************************************
 int WIN32API ExtSelectClipRgn(HDC hdc, HRGN hrgn, int mode)
 {
+    if(fPaint741) { RECT r741 = {0,0,0,0}; if(hrgn) GetRgnBox(hrgn, (PRECT)&r741); PAINT741("GP741-selclip", hdc, r741.left, r741.top, r741.right, r741.bottom, hrgn ? mode : 0); }
 #ifdef DEBUG_LOGGING
    HRGN hrgn1 = hrgn;
 #endif
@@ -832,8 +835,24 @@ int WIN32API ExtSelectClipRgn(HDC hdc, HRGN hrgn, int mode)
 
    if(hrgnCurrent == NULLHANDLE)
    {//if none, then create one
-        lMode = CRGN_COPY;
         RECTL rectl = {0, 0, 1, 1};
+
+        //Patch 744: no clip region means that the whole DC can be drawn. "All but
+        //this region" (RGN_DIFF) was treated like RGN_COPY, so only the excluded
+        //part was left (PowerPoint XP: background of the slide thumbnails).
+        //RGN_OR and RGN_XOR need the whole area as well.
+        if(lMode == CRGN_AND) lMode = CRGN_COPY;
+        else
+        if(lMode != CRGN_COPY)
+        {//same coordinates as in convertDeviceRect
+            LONG width  = hdcWidth(0, pHps);
+            LONG height = hdcHeight(0, pHps);
+
+            if(width  > 0) rectl.xRight = width;
+            if(height > 0) rectl.yTop   = height;
+            rectl.yBottom += pHps->HPStoHDCInversionHeight;
+            rectl.yTop    += pHps->HPStoHDCInversionHeight;
+        }
         hrgnCurrent = GpiCreateRegion(pHps->hps, 1, &rectl);
    }
 
@@ -1030,6 +1049,7 @@ INT WIN32API GetRandomRgn(HDC hdc, HRGN hrgn, INT iNum)
 //******************************************************************************
 int WIN32API ExcludeClipRect(HDC  hdc, int  left, int  top, int  right, int bottom)
 {
+    PAINT741("GP741-exclude", hdc, left, top, right, bottom, 0);
     pDCData  pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     if(!pHps)
     {
@@ -1096,6 +1116,7 @@ int WIN32API ExcludeClipRect(HDC  hdc, int  left, int  top, int  right, int bott
 //******************************************************************************
 int WIN32API IntersectClipRect(HDC hdc, int left, int top, int right, int bottom)
 {
+    PAINT741("GP741-intersect", hdc, left, top, right, bottom, 0);
     pDCData  pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     LONG      lComplexity;
     BOOL      success;
@@ -1752,6 +1773,7 @@ BOOL WIN32API InvertRgn( HDC  hdc, HRGN  hrgn)
     //todo metafile recording
 
     dprintf(("InvertRgn %x %x", hdc, hrgn1));
+    DIBSECTION_CHECK_IF_DIRTY(hdc);     //patch 644: see SetDIBitsToDevice_ (blit.cpp)
 
     interpretRegionAs(pHps, NULL, hrgn, AS_WORLD);
 
@@ -1865,6 +1887,7 @@ BOOL WIN32API FrameRgn(HDC hdc, HRGN hrgn, HBRUSH hBrush, int width, int height)
         }
     }
     dprintf(("FrameRgn %x %x %x (%d,%d)", hdc, hrgn1, hBrush, width, height));
+    DIBSECTION_CHECK_IF_DIRTY(hdc);     //patch 644: see SetDIBitsToDevice_ (blit.cpp)
     interpretRegionAs(pHps, NULL, hrgn, AS_WORLD);
 
     SIZEL  thickness = { width, height };
@@ -1886,6 +1909,7 @@ BOOL WIN32API FrameRgn(HDC hdc, HRGN hrgn, HBRUSH hBrush, int width, int height)
 //******************************************************************************
 BOOL WIN32API FillRgn(HDC hdc, HRGN hrgn, HBRUSH hBrush)
 {
+    if(fPaint741) { RECT r741 = {0,0,0,0}; GetRgnBox(hrgn, (PRECT)&r741); PAINT741("GP741-fillrgn", hdc, r741.left, r741.top, r741.right, r741.bottom, hBrush); }
  BOOL   success;
  HBRUSH hbrushRestore = 0;
 #ifdef DEBUG_LOGGING

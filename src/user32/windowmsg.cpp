@@ -42,9 +42,122 @@ extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 
 ODINDEBUGCHANNEL(USER32-WINDOWMSG)
 
+static LONG DispatchMessageA_Inner(const MSG * msg);
+//******************************************************************************
+// Timing diagnostics (with logs only): per second of activity, how long the
+// thread waited in GetMessage/PeekMessage and how long DispatchMessage (the
+// program's own work for the message) took. PERF-msg lines.
+//******************************************************************************
+static long long msgPerfLI(const LARGE_INTEGER &x) { return ((long long)x.HighPart << 32) | x.LowPart; }
+static long long msgPerfFreq = 0, msgPerfWin = 0;
+static DWORD msgPerfGetUs = 0, msgPerfGetN = 0, msgPerfDispUs = 0, msgPerfDispN = 0, msgPerfDispMax = 0;
+static DWORD msgPerfMouseN = 0, msgPerfPaintN = 0;
+// Patch 328: opt-in, aggregated UI latency diagnostics. No changes to waits.
+static volatile LONG ui328Enabled = -1;
+static BOOL ui328On(void)
+{
+    if(ui328Enabled < 0) {
+        char value[8];
+        DWORD err = GetLastError();
+        DWORD len = GetEnvironmentVariableA("ODIN_UISTAT", value, sizeof(value));
+        ui328Enabled = ((len == 0 && GetLastError() == 203 /* ERROR_ENVVAR_NOT_FOUND */) || (len == 1 && value[0] == '1')) ? 1 : 0;
+        SetLastError(err);
+    }
+    return ui328Enabled == 1;
+}
+static BOOL ui328Begin(LARGE_INTEGER *t)
+{
+    if(!ui328On()) return FALSE;
+    DWORD err = GetLastError();
+    BOOL ok = QueryPerformanceCounter(t);
+    SetLastError(err);
+    return ok;
+}
+static void ui328End(const char *tag, const LARGE_INTEGER &t, DWORD requested)
+{
+    LARGE_INTEGER end, freq;
+    DWORD err = GetLastError();
+    if(QueryPerformanceCounter(&end) && QueryPerformanceFrequency(&freq)) {
+        long long delta = msgPerfLI(end) - msgPerfLI(t);
+        long long f = msgPerfLI(freq);
+        if(delta >= 0 && f > 0) {
+            // Divide before multiplying for long waits; cap at DWORD milliseconds.
+            unsigned long long ms = (unsigned long long)(delta / f) * 1000ULL
+                                  + (unsigned long long)(delta % f) * 1000ULL / f;
+            if(!strcmp(tag, "KEY333")) { if(ms >= 50 && ms <= 0xffffffffULL) OdinTraceExt(tag, (DWORD)ms, requested); }
+            else OdinTraceExt(tag, ms > 0xffffffffULL ? 0xffffffffUL : (DWORD)ms, requested);
+        }
+    }
+    SetLastError(err);
+}
+static void MsgPerfAdd(int kind, LARGE_INTEGER t0, UINT msgId)
+{
+    LARGE_INTEGER li;
+    long long t1;
+    DWORD us;
+    if(!msgPerfFreq) { QueryPerformanceFrequency(&li); msgPerfFreq = msgPerfLI(li); }
+    if(msgPerfFreq <= 0) return;
+    QueryPerformanceCounter(&li);
+    t1 = msgPerfLI(li);
+    us = (DWORD)((t1 - msgPerfLI(t0)) * 1000000 / msgPerfFreq);
+    if(kind == 0) { msgPerfGetUs += us; msgPerfGetN++; }
+    else {
+        msgPerfDispUs += us; msgPerfDispN++;
+        if(us > msgPerfDispMax) msgPerfDispMax = us;
+        if(msgId == WM_MOUSEMOVE) msgPerfMouseN++;
+        if(msgId == WM_PAINT) msgPerfPaintN++;
+    }
+    if(!msgPerfWin) msgPerfWin = t1;
+    if(t1 - msgPerfWin >= msgPerfFreq) {
+        OdinTraceExt("PERF-msg-wait", msgPerfGetN, msgPerfGetUs);
+        OdinTraceExt("PERF-msg-disp", msgPerfDispN, msgPerfDispUs);
+        OdinTraceExt("PERF-msg-dispmax", msgPerfDispMax, (msgPerfMouseN << 16) | (msgPerfPaintN & 0xFFFF));
+        msgPerfGetUs = msgPerfGetN = msgPerfDispUs = msgPerfDispN = msgPerfDispMax = 0;
+        msgPerfMouseN = msgPerfPaintN = 0;
+        msgPerfWin = t1;
+    }
+}
 //******************************************************************************
 //******************************************************************************
+extern "C" void KeyDiag(const char *tag, const void *pm, DWORD extra);
+extern "C" BOOL Pm437Enabled(void);
+static volatile ULONG pm437DispatchInput=0, pm437DispatchPaint=0;
+static BOOL pm437DispatchSample(UINT message)
+{
+    if(!Pm437Enabled()) return FALSE;
+    if(ISKEYMSG(message) || message==WM_LBUTTONDOWN || message==WM_LBUTTONUP)
+        return __sync_add_and_fetch(&pm437DispatchInput,1)<=256;
+    if(message==WM_PAINT) return __sync_add_and_fetch(&pm437DispatchPaint,1)<=128;
+    return FALSE;
+}
+static void pm437DispatchEnd(BOOL on,UINT message,DWORD start,DWORD end)
+{
+    if(!on) return;
+    DWORD err=GetLastError();
+    OdinTraceExt("PM437-DISPATCH-BEGIN",message,start);
+    OdinTraceExt("PM437-DISPATCH-END",message,end);
+    SetLastError(err);
+}
 LONG WIN32API DispatchMessageA(const MSG * msg)
+{
+    KeyDiag("KEY-dispA", msg, 0);
+    LARGE_INTEGER perfT0;
+    LONG perfRet;
+    BOOL uiClock = QueryPerformanceCounter(&perfT0);
+    BOOL key334 = uiClock && ui328On() && ISKEYMSG(msg->message);
+    if(key334) OdinTraceExt("KEY334SCOPE", 1, 0);
+    UINT message437=msg->message;
+    BOOL measure437=pm437DispatchSample(message437);
+    DWORD start437=measure437?GetTickCount():0;
+    perfRet = DispatchMessageA_Inner(msg);
+    DWORD end437=measure437?GetTickCount():0;
+    if(key334) { DWORD e = GetLastError(); OdinTraceExt("KEY334SCOPE", 0, 0); SetLastError(e); }
+    if(uiClock && ui328On()) { ui328End(ISKEYMSG(msg->message) ? "UI3285" : "UI3286", perfT0, 0); if(ISKEYMSG(msg->message)) ui328End("KEY333", perfT0, msg->message); }
+    MsgPerfAdd(1, perfT0, msg->message);
+    pm437DispatchEnd(measure437,message437,start437,end437);
+    return perfRet;
+}
+static LONG DispatchMessageA_Inner(const MSG * msg)
 {
     dprintf2(("DispatchMessageA %x %x %x %x %x", msg->hwnd, msg->message, msg->wParam, msg->lParam, msg->time));
 
@@ -61,17 +174,114 @@ LONG WIN32API DispatchMessageA(const MSG * msg)
             if (!TIMER_IsTimerValid(msg->hwnd, (UINT) msg->wParam, msg->lParam))
                 return 0; /* invalid winproc */
 
-        return CallWindowProcA( (WNDPROC)msg->lParam, msg->hwnd,
+        LARGE_INTEGER stage;
+        BOOL stageOn = ui328Begin(&stage);
+        LONG result = CallWindowProcA( (WNDPROC)msg->lParam, msg->hwnd,
                                    msg->message, msg->wParam, GetTickCount() );
+        if(stageOn) ui328End("UI3316", stage, 0);
+        return result;
         }
     }
 
-    return OSLibWinDispatchMsg((MSG *)msg);
+    LARGE_INTEGER stage;
+    BOOL stageOn = ui328Begin(&stage);
+    BOOL key = ISKEYMSG(msg->message);
+    LONG result = OSLibWinDispatchMsg((MSG *)msg);
+    if(stageOn) ui328End(key ? "UI3314" : "UI3315", stage, 0);
+    return result;
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+//Keyboard diagnostics: the first 300 key/char messages that are dispatched or translated
+int keyDiagBudget = 300;
+extern "C" void KeyDiag(const char *tag, const void *pm, DWORD extra)
+{
+    const MSG *m = (const MSG *)pm;
+    if(m->message < WM_KEYDOWN || m->message > WM_SYSDEADCHAR) return;
+    if(keyDiagBudget <= 0) return;
+    keyDiagBudget--;
+    OdinTraceExt(tag, (m->message & 0xFFFF) | (m->wParam << 16), (m->lParam & 0xFFFF0000) | (extra & 0xFFFF));
+}
+static LONG DispatchMessageW_Inner(const MSG *msg);
+// Patch 329: Chromium normally uses the Unicode message pump. Measure both
+// the timer callback and ordinary window dispatch, without changing either.
+#include "nav592.h"
+extern volatile HWND  g_focusWnd610;            /* 610: window.cpp */
+extern volatile ULONG g_focusInput610;
+extern volatile ULONG g_focusDone619;
+extern volatile ULONG g_holdUntil625;
+/* TRUE: the message is done */
+static BOOL focus610(const MSG *msg)
+{
+    if(msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN || msg->message == WM_LBUTTONDOWN ||
+       msg->message == WM_RBUTTONDOWN || msg->message == WM_NCLBUTTONDOWN) {
+        g_focusInput610 = 1;
+        if(g_holdUntil625) {                    /* 627: somebody types already: show it at once */
+            g_holdUntil625 = 0;
+            InvalidateRect(msg->hwnd, NULL, FALSE);
+        }
+        return FALSE;
+    }
+    if(!g_focusWnd610 || msg->hwnd != g_focusWnd610 || msg->message != WM_COMMAND || msg->wParam != 39001) return FALSE;
+    if(msg->lParam == 3) {                      /* 625: show the window again, all of it */
+        g_holdUntil625 = 0;
+        InvalidateRect(msg->hwnd, NULL, FALSE);
+        return TRUE;
+    }
+    if(g_focusInput610) return TRUE;
+    if(msg->lParam == 2) {                      /* 618: close the list of suggestions */
+        SendMessageW(msg->hwnd, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+        SendMessageW(msg->hwnd, WM_KEYUP,   VK_ESCAPE, 0xC0010001);
+        g_focusDone619 = 2;
+        if(OdinNav592On()) OdinNav592("LISTESC", 0, 0);
+        return TRUE;
+    }
+    HWND before = GetForegroundWindow();
+    if(msg->lParam && before != msg->hwnd) {    /* the first one only: make the window active */
+        SetForegroundWindow(msg->hwnd);
+        if(GetForegroundWindow() != msg->hwnd) SetFocus(msg->hwnd);
+    }
+    /* 614: Chromium does the command only if it takes itself for the active window, and for that it has
+     * a note of its own, set by WM_ACTIVATE. PM activates the window before Chromium shows it; then
+     * the note stays unset until the first click. So tell it again, now that the window is there. */
+    if(GetForegroundWindow() == msg->hwnd) {
+        SendMessageW(msg->hwnd, WM_NCACTIVATE, TRUE, 0);
+        SendMessageW(msg->hwnd, WM_ACTIVATE, MAKELONG(WA_ACTIVE, 0), 0);
+        if(GetFocus() != msg->hwnd) SetFocus(msg->hwnd);
+    }
+    /* 613: Chromium does not look at WM_COMMAND at all. Its commands come as WM_SYSCOMMAND (they
+     * can be in the system menu); from there on it is the same way as for a key. */
+    g_holdUntil625 = (GetTickCount() + 900) | 1;        /* 625: window.cpp */
+    SendMessageW(msg->hwnd, WM_SYSCOMMAND, 39001, 0);
+    g_focusDone619 = 1;
+    if(OdinNav592On()) OdinNav592("FOCUS", (before == msg->hwnd) | ((GetForegroundWindow() == msg->hwnd) << 1) |
+                                                 ((GetFocus() == msg->hwnd) << 2), (ULONG)msg->hwnd);
+    return TRUE;
+}
 LONG WIN32API DispatchMessageW( const MSG * msg)
 {
+    if(focus610(msg)) return 0;
+    LARGE_INTEGER t;
+    BOOL measure = ui328Begin(&t);
+    UINT message = msg->message;
+    BOOL key334 = measure && ISKEYMSG(message);
+    if(key334) OdinTraceExt("KEY334SCOPE", 1, 0);
+    BOOL measure437=pm437DispatchSample(message);
+    DWORD start437=measure437?GetTickCount():0;
+    BOOL  nav592 = (message == WM_LBUTTONUP || (message == WM_KEYDOWN && msg->wParam == VK_RETURN)) && OdinNav592On();
+    ULONG wait592 = nav592 ? GetTickCount() - msg->time : 0, t592 = nav592 ? OdinNav592Ms() : 0;
+    LONG ret = DispatchMessageW_Inner(msg);
+    if(nav592) OdinNav592(message == WM_LBUTTONUP ? "CLICK" : "ENTER", wait592, OdinNav592Ms() - t592);
+    DWORD end437=measure437?GetTickCount():0;
+    if(key334) { DWORD e = GetLastError(); OdinTraceExt("KEY334SCOPE", 0, 0); SetLastError(e); }
+    if(measure) { ui328End(ISKEYMSG(message) ? "UI3285" : "UI3286", t, 0); if(ISKEYMSG(message)) ui328End("KEY333", t, message); }
+    pm437DispatchEnd(measure437,message,start437,end437);
+    return ret;
+}
+static LONG DispatchMessageW_Inner(const MSG *msg)
+{
+    KeyDiag("KEY-dispW", msg, 0);
     dprintf2(("DispatchMessageW %x %x %x %x %x", msg->hwnd, msg->message, msg->wParam, msg->lParam, msg->time));
 
     /* Process timer messages */
@@ -87,11 +297,19 @@ LONG WIN32API DispatchMessageW( const MSG * msg)
             if (!TIMER_IsTimerValid(msg->hwnd, (UINT) msg->wParam, msg->lParam))
                 return 0; /* invalid winproc */
 
-        return CallWindowProcW( (WNDPROC)msg->lParam, msg->hwnd,
+        LARGE_INTEGER stage;
+        BOOL stageOn = ui328Begin(&stage);
+        LONG result = CallWindowProcW( (WNDPROC)msg->lParam, msg->hwnd,
                                    msg->message, msg->wParam, GetTickCount() );
+        if(stageOn) ui328End("UI3316", stage, 0);
+        return result;
         }
     }
+    LARGE_INTEGER stage;
+    BOOL stageOn = ui328Begin(&stage);
+    BOOL key = ISKEYMSG(msg->message);
     LONG lrDisp = OSLibWinDispatchMsg((MSG *)msg, TRUE);
+    if(stageOn) ui328End(key ? "UI3314" : "UI3315", stage, 0);
     return lrDisp;
 }
 //******************************************************************************
@@ -118,7 +336,95 @@ BOOL WIN32API TranslateMessage(const MSG *msg)
     // can go into TranslateMessage
 
     BOOL fTrRet = OSLibWinTranslateMessage((MSG *)msg);
+    KeyDiag("KEY-translate", msg, fTrRet);
     return fTrRet;
+}
+//******************************************************************************
+//******************************************************************************
+//******************************************************************************
+// Life signs for the run watchdog in kernel32 (hangdump.cpp): a thread that
+// fetches messages or waits for them is not hung.
+//******************************************************************************
+extern "C" VOID WIN32API OdinAlive(DWORD kind);
+struct OdinMsgWaitMark
+{
+    OdinMsgWaitMark()  { OdinAlive(3); }
+    ~OdinMsgWaitMark() { OdinAlive(4); }
+};
+//******************************************************************************
+// Message flow diagnostics: after the first WM_LBUTTONDOWN, log the messages
+// GetMessage/PeekMessage hand to the program (at most 4000 lines). Empty
+// PeekMessage polls are counted and logged with the next message.
+//******************************************************************************
+int  msgDiagOn = 0;
+static int msgDiagBudget = 4000;
+static DWORD msgDiagEmpty = 0;
+static void MsgDiag(const char *tag, const MSG *m, UINT fuRemove)
+{
+    if(!msgDiagOn) {
+        if(m->message != WM_LBUTTONDOWN) return;
+        msgDiagOn = 1;
+    }
+    if(msgDiagBudget <= 0) return;
+    if(msgDiagEmpty) {
+        msgDiagBudget--;
+        OdinTraceExt("MSG-peek-empty", msgDiagEmpty, 0);
+        msgDiagEmpty = 0;
+    }
+    msgDiagBudget--;
+    OdinTraceExt(tag, (m->message & 0xFFFF) | (fuRemove << 16), (DWORD)m->hwnd);
+}
+//******************************************************************************
+// Timer-before-paint emulation.
+// On Windows NT an expired timer is turned into an ordinary posted WM_TIMER as
+// soon as any Get/PeekMessage looks at the queue, so it is fetched before a
+// pending WM_PAINT.  PM always prefers WM_PAINT over WM_TIMER.  Programs that
+// render progressively (Paint Shop Pro) peek for WM_TIMER with PM_NOREMOVE,
+// stop rendering, invalidate the rest and wait for the next WM_PAINT; under PM
+// the timer was never delivered and they repainted thousands of times per
+// second.  Remember when a PM_NOREMOVE peek saw a WM_TIMER and hand that timer
+// out before the next WM_PAINT.
+//******************************************************************************
+#define TIMERFIRST_SLOTS 8
+static DWORD timerFirstTid[TIMERFIRST_SLOTS];
+static int   timerFirstTrace = 40;
+static void TimerFirstMark(BOOL fSet)
+{
+    DWORD tid = GetCurrentThreadId();
+    int   i, freeSlot = -1;
+    for(i = 0; i < TIMERFIRST_SLOTS; i++) {
+        if(timerFirstTid[i] == tid) {
+            if(!fSet) timerFirstTid[i] = 0;
+            return;
+        }
+        if(!timerFirstTid[i] && freeSlot < 0) freeSlot = i;
+    }
+    if(fSet && freeSlot >= 0) timerFirstTid[freeSlot] = tid;
+}
+static BOOL TimerFirstIsMarked()
+{
+    DWORD tid = GetCurrentThreadId();
+    for(int i = 0; i < TIMERFIRST_SLOTS; i++)
+        if(timerFirstTid[i] == tid) return TRUE;
+    return FALSE;
+}
+// Returns TRUE and fills msg with the WM_TIMER (removed from the queue) when a
+// remembered timer is still pending and nothing but WM_PAINT is ahead of it.
+static BOOL TimerFirstTake(LPMSG msg, HWND hwnd, UINT uMin, UINT uMax, BOOL isUnicode)
+{
+    MSG peek;
+    if(!TimerFirstIsMarked()) return FALSE;
+    TimerFirstMark(FALSE);
+    if((uMin || uMax) && (uMin > WM_TIMER || uMax < WM_TIMER)) return FALSE;
+    if(!OSLibWinPeekMsg(&peek, hwnd, 0, 0, PM_NOREMOVE, isUnicode)) return FALSE;
+    if(peek.message != WM_PAINT) return FALSE;
+    if(!OSLibWinPeekMsg(msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE, isUnicode)) return FALSE;
+    if(msg->message != WM_TIMER) return FALSE;
+    if(timerFirstTrace > 0) {
+        timerFirstTrace--;
+        OdinTraceExt("MSG-timerfirst", (DWORD)msg->hwnd, msg->wParam);
+    }
+    return TRUE;
 }
 //******************************************************************************
 //******************************************************************************
@@ -126,8 +432,13 @@ BOOL WIN32API GetMessageA( LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgF
 {
     BOOL ret;
     TEB *pTeb = GetThreadTEB();
+    OdinMsgWaitMark waitMark;
 
+    LARGE_INTEGER perfT0;
+    QueryPerformanceCounter(&perfT0);
     dprintf2(("GetMessageA %x %x-%x", hwnd, uMsgFilterMin, uMsgFilterMax));
+    if(TimerFirstTake(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, FALSE)) ret = TRUE;
+    else
     do
     {
         ret = OSLibWinGetMsg(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax);
@@ -135,6 +446,8 @@ BOOL WIN32API GetMessageA( LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgF
     } while (   pTeb->o.odin.tidAttachedInputThread
              && OSLibForwardMessageToAttachedThread(pTeb, pMsg, NULL));
     HOOK_CallHooksA(WH_GETMESSAGE, HC_ACTION, PM_REMOVE, (LPARAM)pMsg);
+    MsgDiag("MSG-get", pMsg, 1);
+    MsgPerfAdd(0, perfT0, 0);
     return ret;
 }
 //******************************************************************************
@@ -143,8 +456,11 @@ BOOL WIN32API GetMessageW( LPMSG pMsg, HWND hwnd, UINT uMsgFilterMin, UINT uMsgF
 {
     BOOL ret;
     TEB *pTeb = GetThreadTEB();
+    OdinMsgWaitMark waitMark;
 
     dprintf2(("GetMessageW %x %x-%x", hwnd, uMsgFilterMin, uMsgFilterMax));
+    if(TimerFirstTake(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, TRUE)) ret = TRUE;
+    else
     do
     {
         ret = OSLibWinGetMsg(pMsg, hwnd, uMsgFilterMin, uMsgFilterMax, TRUE);
@@ -194,9 +510,19 @@ BOOL WIN32API PeekMessageA(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
     TEB *pTeb = GetThreadTEB();
 
     dprintf2(("PeekMessageA %x %d-%d %d", hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg));
+    OdinAlive(2);
+    LARGE_INTEGER stage;
+    BOOL stageOn = ui328Begin(&stage);
+    BOOL timerFound = (fuRemoveMsg & PM_REMOVE) && TimerFirstTake(msg, hwndOwner, uMsgFilterMin, uMsgFilterMax, FALSE);
+    if(stageOn) ui328End("UI3311", stage, 0);
+    if(timerFound)
+        fFoundMsg = TRUE;
+    else
     do
     {
+        stageOn = ui328Begin(&stage);
         fFoundMsg = OSLibWinPeekMsg(msg, hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg, FALSE);
+        if(stageOn) ui328End("UI3310", stage, 0);
         if (   fFoundMsg
             && pTeb->o.odin.tidAttachedInputThread
             && OSLibForwardMessageToAttachedThread(pTeb, msg, NULL))
@@ -209,27 +535,75 @@ BOOL WIN32API PeekMessageA(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
 
     if (fFoundMsg) {
         dprintf2(("PeekMessageA %x %d-%d %d found message %x %d %x %x", hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg, msg->hwnd, msg->message, msg->wParam, msg->lParam));
+        if(msg->message == WM_TIMER) TimerFirstMark(!(fuRemoveMsg & PM_REMOVE));
+        stageOn = ui328Begin(&stage);
         HOOK_CallHooksA(WH_GETMESSAGE, HC_ACTION, fuRemoveMsg & PM_REMOVE, (LPARAM)msg );
+        if(stageOn) ui328End("UI3312", stage, 0);
+        MsgDiag("MSG-peek", msg, fuRemoveMsg & 0xFF);
         if (msg->message == WM_QUIT && (fuRemoveMsg & PM_REMOVE)) {
             //TODO: Post WM_QUERYENDSESSION message when WM_QUIT received and system is shutting down
         }
     }
-    else
+    else {
+        if(msgDiagOn) msgDiagEmpty++;
+        stageOn = ui328Begin(&stage);
         PeekIdleThrottle(FALSE);
+        if(stageOn) ui328End("UI3313", stage, 0);
+    }
     return fFoundMsg;
 }
 //******************************************************************************
 //******************************************************************************
+static BOOL PeekMessageW_Inner(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
+                               UINT uMsgFilterMax, UINT fuRemoveMsg);
+/* 438: log gaps between consecutive main-thread PeekMessageW entries.
+ * Do not interpret a gap as a wait: Chromium may be doing an ordinary task.
+ * No additional sampling when ODIN_TRACE is absent. */
+static DWORD pump438Last=0;
+static ULONG pump438Budget=256;
+static void pump438Mark(void)
+{
+    if(!Pm437Enabled() || (GetCurrentThreadId()&0xffffUL)!=1) return;
+    DWORD now=GetTickCount(),last=pump438Last;
+    pump438Last=now;
+    DWORD gap=now-last;
+    if(last && gap>=100 && gap<0x80000000UL && pump438Budget) {
+        --pump438Budget;
+        DWORD e=GetLastError();
+        OdinTraceExt("WAIT438-PUMP-GAP",gap,last);
+        SetLastError(e);
+    }
+}
 BOOL WIN32API PeekMessageW(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
                            UINT uMsgFilterMax, UINT fuRemoveMsg)
+{
+    pump438Mark();
+    LARGE_INTEGER t;
+    BOOL measure = ui328Begin(&t);
+    BOOL ret = PeekMessageW_Inner(msg, hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg);
+    if(measure) ui328End(ret ? "UI3287" : "UI3288", t, 0);
+    return ret;
+}
+static BOOL PeekMessageW_Inner(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
+                               UINT uMsgFilterMax, UINT fuRemoveMsg)
 {
     BOOL fFoundMsg;
     TEB *pTeb = GetThreadTEB();
 
     dprintf2(("PeekMessageW %x %d-%d %d", hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg));
+    OdinAlive(2);
+    LARGE_INTEGER stage;
+    BOOL stageOn = ui328Begin(&stage);
+    BOOL timerFound = (fuRemoveMsg & PM_REMOVE) && TimerFirstTake(msg, hwndOwner, uMsgFilterMin, uMsgFilterMax, TRUE);
+    if(stageOn) ui328End("UI3311", stage, 0);
+    if(timerFound)
+        fFoundMsg = TRUE;
+    else
     do
     {
+        stageOn = ui328Begin(&stage);
         fFoundMsg = OSLibWinPeekMsg(msg, hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg, TRUE);
+        if(stageOn) ui328End("UI3310", stage, 0);
         if (   fFoundMsg
             && pTeb->o.odin.tidAttachedInputThread
             && OSLibForwardMessageToAttachedThread(pTeb, msg, NULL))
@@ -242,13 +616,19 @@ BOOL WIN32API PeekMessageW(LPMSG msg, HWND hwndOwner, UINT uMsgFilterMin,
 
     if(fFoundMsg) {
         dprintf2(("PeekMessageW %x %d-%d %d found message %x %d %x %x", hwndOwner, uMsgFilterMin, uMsgFilterMax, fuRemoveMsg, msg->hwnd, msg->message, msg->wParam, msg->lParam));
+        if(msg->message == WM_TIMER) TimerFirstMark(!(fuRemoveMsg & PM_REMOVE));
+        stageOn = ui328Begin(&stage);
         HOOK_CallHooksW(WH_GETMESSAGE, HC_ACTION, fuRemoveMsg & PM_REMOVE, (LPARAM)msg );
+        if(stageOn) ui328End("UI3312", stage, 0);
         if (msg->message == WM_QUIT && (fuRemoveMsg & (PM_REMOVE))) {
             //TODO: Post WM_QUERYENDSESSION message when WM_QUIT received and system is shutting down
         }
     }
-    else
+    else {
+        stageOn = ui328Begin(&stage);
         PeekIdleThrottle(FALSE);
+        if(stageOn) ui328End("UI3313", stage, 0);
+    }
     return fFoundMsg;
 }
 //******************************************************************************
@@ -287,6 +667,7 @@ LONG WIN32API GetMessageTime(void)
 //******************************************************************************
 BOOL WIN32API WaitMessage(void)
 {
+    OdinMsgWaitMark waitMark;
 #ifdef DEBUG
     MSG msg;
 
@@ -320,9 +701,13 @@ BOOL WIN32API ReplyMessage(LRESULT result)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinExitWatchdog(DWORD reason);    //kernel32 (hangdump.cpp)
+
 VOID WIN32API PostQuitMessage( int nExitCode)
 {
     dprintf(("USER32:  PostQuitMessage\n"));
+    // a DirectX program that wants to end: kernel32 asks the user if it hangs while ending
+    OdinExitWatchdog(1);
     OSLibWinPostQuitMessage(nExitCode);
 }
 //******************************************************************************
@@ -514,6 +899,14 @@ INT WINPROC_MapMsg32ATo32W( HWND hwnd, UINT msg, WPARAM *pwparam, LPARAM *plpara
             if (HIWORD(cs->lpszClass))
                 cs->lpszClass = HEAP_strdupAtoW( GetProcessHeap(), 0,
                                                  (LPCSTR)cs->lpszClass );
+            if ((HIWORD(((CREATESTRUCTW *)*plparam)->lpszName) && !cs->lpszName) ||
+                (HIWORD(((CREATESTRUCTW *)*plparam)->lpszClass) && !cs->lpszClass)) {
+                if (HIWORD(cs->lpszName)) HeapFree(GetProcessHeap(), 0, (LPVOID)cs->lpszName);
+                if (HIWORD(cs->lpszClass)) HeapFree(GetProcessHeap(), 0, (LPVOID)cs->lpszClass);
+                HeapFree(GetProcessHeap(), 0, cs);
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return -1;
+            }
             *plparam = (LPARAM)cs;
         }
         return 1;
@@ -797,6 +1190,14 @@ INT WINPROC_MapMsg32WTo32A( HWND hwnd, UINT msg, WPARAM *pwparam, LPARAM *plpara
             if (HIWORD(cs->lpszClass))
                 cs->lpszClass = HEAP_strdupWtoA( GetProcessHeap(), 0,
                                                  (LPCWSTR)cs->lpszClass);
+            if ((HIWORD(((CREATESTRUCTA *)*plparam)->lpszName) && !cs->lpszName) ||
+                (HIWORD(((CREATESTRUCTA *)*plparam)->lpszClass) && !cs->lpszClass)) {
+                if (HIWORD(cs->lpszName)) HeapFree(GetProcessHeap(), 0, (LPVOID)cs->lpszName);
+                if (HIWORD(cs->lpszClass)) HeapFree(GetProcessHeap(), 0, (LPVOID)cs->lpszClass);
+                HeapFree(GetProcessHeap(), 0, cs);
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return -1;
+            }
             *plparam = (LPARAM)cs;
         }
         return 1;
@@ -1044,7 +1445,8 @@ LRESULT WINPROC_CallProc32ATo32W( WNDPROC func, HWND hwnd,
 {
     LRESULT result;
 
-    if (WINPROC_MapMsg32ATo32W( hwnd, msg, &wParam, &lParam ) == -1) return 0;
+    if (WINPROC_MapMsg32ATo32W( hwnd, msg, &wParam, &lParam ) == -1)
+        return (msg == WM_CREATE) ? -1 : 0;   // a failed WM_CREATE must fail the creation
 
     result = WrapCallback4(func,  hwnd, msg, wParam, lParam );
     WINPROC_UnmapMsg32ATo32W( hwnd, msg, wParam, lParam );
@@ -1102,7 +1504,8 @@ LRESULT WINPROC_CallProc32WTo32A( WNDPROC func, HWND hwnd,
 {
     LRESULT result;
 
-    if (WINPROC_MapMsg32WTo32A( hwnd, msg, &wParam, &lParam ) == -1) return 0;
+    if (WINPROC_MapMsg32WTo32A( hwnd, msg, &wParam, &lParam ) == -1)
+        return (msg == WM_CREATE) ? -1 : 0;   // a failed WM_CREATE must fail the creation
 
     result = WrapCallback4(func,  hwnd, msg, wParam, lParam );
     WINPROC_UnmapMsg32WTo32A( hwnd, msg, wParam, lParam );
@@ -1154,15 +1557,43 @@ LRESULT WINPROC_CallProc32WTo32A( WNDPROC func, HWND hwnd,
 //low word  = messages that have been added to the queue and are still in the
 //            queue since the last call to GetQueueStatus
 //******************************************************************************
-DWORD WIN32API GetQueueStatus(UINT flags)
+static DWORD rawQueueStatus(UINT flags)
 {
  DWORD queueStatus;
 
+    BOOL measure438=Pm437Enabled();
+    DWORD start438=measure438?GetTickCount():0;
     queueStatus = OSLibWinQueryQueueStatus(flags);
+    if(measure438) {
+        static volatile ULONG budget438=0;
+        DWORD ms=GetTickCount()-start438;
+        if(ms>=20 && ms<0x80000000UL && __sync_add_and_fetch(&budget438,1)<=256) {
+            DWORD e=GetLastError();
+            OdinTraceExt("WAIT438-QUEUESTATUS",ms,flags);
+            SetLastError(e);
+        }
+    }
 
     dprintf(("USER32: GetQueueStatus %x returned %x", flags, queueStatus & MAKELONG(flags, flags)));
 
     return queueStatus & MAKELONG(flags, flags);
+}
+/* patch 648: PM can go on reporting mouse input after the last mouse message was taken out of the queue (the
+ * same as with the keyboard, see OSLibWinQueryQueueStatus). Qt 4 holds back all repaints and deferred calls
+ * as long as input is reported and does not ask again before the next message comes: windows froze after the
+ * first mouse move. So the queue is looked at before the program is told. The waiting functions of this file
+ * go on with the plain status. */
+extern BOOL OSLibWinHaveMouseMsg();     /* oslibmsg.cpp */
+DWORD WIN32API GetQueueStatus(UINT flags)
+{
+    DWORD status = rawQueueStatus(flags);
+
+    if((HIWORD(status) & QS_MOUSE) && !OSLibWinHaveMouseMsg()) {
+        static int budget = 20;
+        if(budget > 0) { budget--; OdinTraceExt("QST648-nomouse", status, flags); }
+        status &= ~((DWORD)QS_MOUSE << 16);
+    }
+    return status;
 }
 /*****************************************************************************
  * Name      : BOOL WIN32API GetInputState
@@ -1192,11 +1623,79 @@ BOOL WIN32API GetInputState(VOID)
 //******************************************************************************
 /* Synchronization Functions */
 //******************************************************************************
-DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL fWaitAll,
+//******************************************************************************
+//GetQueueStatus can report messages that PeekMessage does not return (PM keeps
+//state in its queue that Odin does not hand out as a Win32 message). Returning at
+//once then made Chromium's UI thread spin: its message pump peeks, finds nothing,
+//waits again, returns at once ... (two threads at full load, pages never loaded).
+//If the queue looks busy but has no message for us, wait in short slices instead.
+//******************************************************************************
+static BOOL odinQueueHasMsg(void)
+{
+    MSG m;
+    return PeekMessageA(&m, 0, 0, 0, PM_NOREMOVE);
+}
+
+static DWORD odinMsgWaitPoll(DWORD nCount, LPHANDLE pHandles, BOOL fWaitAll, DWORD dwMilliseconds)
+{
+    DWORD start = GetTickCount();
+    static DWORD stuckSince = 0;        //GUI thread: queue busy, nothing for us, since
+    //Patch 311: a message posted to this thread (PostMessage/PostThreadMessage set
+    //hPostMsgEvent of a thread that waits with QS_POSTMESSAGE) ends the wait at once.
+    //Before, it was only seen at the end of a slice, and OS/2 rounds the 10 ms slice
+    //up to its 32 ms clock tick: every task Chromium hands to its UI thread waited
+    //16-32 ms (requests did this several times: about 3 s each in the net log).
+    TEB    *teb   = fWaitAll ? NULL : GetTEBFromThreadId(GetCurrentThreadId());
+    HANDLE  hPost = (teb && nCount < 63) ? teb->o.odin.hPostMsgEvent : 0;
+    HANDLE *h     = pHandles;
+    DWORD   n     = nCount;
+    if(hPost) {
+        h = (HANDLE *)alloca((nCount + 1) * sizeof(HANDLE));
+        if(nCount) memcpy(h, pHandles, nCount * sizeof(HANDLE));
+        h[nCount] = hPost;
+        n = nCount + 1;
+        ResetEvent(hPost);
+        teb->o.odin.dwWakeMask = QS_POSTMESSAGE;
+        //posted before we marked the thread: it is already in the queue
+        if(odinQueueHasMsg()) { teb->o.odin.dwWakeMask = 0; return WAIT_OBJECT_0 + nCount; }
+    }
+    for(;;) {
+        DWORD slice = 10, ret;
+        if(dwMilliseconds != INFINITE) {
+            DWORD elapsed = GetTickCount() - start;
+            if(elapsed >= dwMilliseconds) { if(hPost) teb->o.odin.dwWakeMask = 0; return WAIT_TIMEOUT; }
+            if(dwMilliseconds - elapsed < slice) slice = dwMilliseconds - elapsed;
+        }
+        LARGE_INTEGER uiSlice;
+        BOOL uiMeasure = ui328Begin(&uiSlice);
+        if(n) {
+            ret = WaitForMultipleObjects(n, h, fWaitAll, slice);
+            if(uiMeasure) ui328End("UI3284", uiSlice, slice);
+            if(ret < WAIT_OBJECT_0 + nCount) { if(hPost) teb->o.odin.dwWakeMask = 0; return ret; }
+        }
+        else {
+            Sleep(slice);
+            if(uiMeasure) ui328End("UI3284", uiSlice, slice);
+        }
+        LARGE_INTEGER queueStart;
+        BOOL queueMeasure = ui328Begin(&queueStart);
+        BOOL queueHasMsg = odinQueueHasMsg();
+        if(queueMeasure) ui328End("UI3317", queueStart, 0);
+        if(queueHasMsg) { stuckSince = 0; if(hPost) teb->o.odin.dwWakeMask = 0; return WAIT_OBJECT_0 + nCount; }
+        if(rawQueueStatus(QS_ALLINPUT) == 0) stuckSince = 0;
+        else if(!stuckSince) stuckSince = GetTickCount() | 1;
+        else if(GetTickCount() - stuckSince > 2000) {
+            OSLibWinFlushStuckMsg();
+            stuckSince = 0;
+        }
+    }
+}
+static DWORD MsgWaitForMultipleObjects328Inner(DWORD nCount, LPHANDLE pHandles, BOOL fWaitAll,
                                          DWORD dwMilliseconds, DWORD dwWakeMask)
 {
  DWORD curtime, endtime, ret;
  MSG msg;
+ OdinMsgWaitMark waitMark;
 
     //TODO: Functions such as GetMessage, PeekMessage and WaitMessage can mark messages as old
     //      MsgWaitForMultipleObjects shouldn't return until new input has arrived (MSDN)
@@ -1220,7 +1719,7 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
                       dprintf(("OSLibWinWaitMessage returned FALSE!"));
                       return WAIT_ABANDONED;
               }
-              if(GetQueueStatus(dwWakeMask) != 0) {
+              if(rawQueueStatus(dwWakeMask) != 0) {
                       break;
               }
               //TODO: Ignoring all messages could be dangerous. But processing them,
@@ -1257,7 +1756,7 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
                 return ret;
             }
         }
-        if(GetQueueStatus(dwWakeMask) == 0) {
+        if(rawQueueStatus(dwWakeMask) == 0) {
             return WAIT_TIMEOUT;
         }
         return WAIT_OBJECT_0 + nCount;  //right message has arrived
@@ -1268,9 +1767,17 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
         //     we have to return
         //TODO: Timeout isn't handled correctly (can return too late)
         //don't block in WinWaitMsg if a matching message is already queued
-        if(GetQueueStatus(dwWakeMask) != 0) {
-                return WAIT_OBJECT_0;
+        if(rawQueueStatus(dwWakeMask) != 0) {
+                if(odinQueueHasMsg()) return WAIT_OBJECT_0;
+                return odinMsgWaitPoll(0, NULL, FALSE, dwMilliseconds);
         }
+        //WinWaitMsg has no timeout: with a finite timeout the thread slept until the next
+        //message arrived. Chromium's UI thread waits here for its next delayed task
+        //(MsgWaitForMultipleObjectsEx(0, NULL, delay, QS_ALLINPUT, ...)); its timers then
+        //only ran when some message came in: sluggish UI, and when nothing came in at all,
+        //a hang with every thread idle. Wait in short slices instead.
+        if(dwMilliseconds != INFINITE)
+                return odinMsgWaitPoll(0, NULL, FALSE, dwMilliseconds);
         curtime = GetCurrentTime();
         endtime = curtime + dwMilliseconds;
         while(curtime < endtime || dwMilliseconds == INFINITE) {
@@ -1278,7 +1785,7 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
                         dprintf(("OSLibWinWaitMessage returned FALSE!"));
                         return WAIT_ABANDONED;
                 }
-                if(GetQueueStatus(dwWakeMask) != 0) {
+                if(rawQueueStatus(dwWakeMask) != 0) {
                         return WAIT_OBJECT_0;
                 }
                 //TODO: Ignoring all messages could be dangerous. But processing them,
@@ -1314,10 +1821,11 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
     }
     //if the msg queue already contains the messages defined by dwWakeMask,
     //then return immediately
-    if(GetQueueStatus(dwWakeMask) != 0) {
-        return WAIT_OBJECT_0+nCount;
+    if(rawQueueStatus(dwWakeMask) != 0) {
+        if(odinQueueHasMsg()) return WAIT_OBJECT_0+nCount;
+        return odinMsgWaitPoll(nCount, pHandles, fWaitAll, dwMilliseconds);
     }
-    if(dwWakeMask & QS_POSTMESSAGE) {
+    if((dwWakeMask & QS_POSTMESSAGE) && nCount < 63) {
         HANDLE *pHandlesTmp = (HANDLE *)alloca((nCount+1)*sizeof(HANDLE));
         if(pHandlesTmp == NULL || !teb->o.odin.hPostMsgEvent) {
             DebugInt3();
@@ -1326,17 +1834,24 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
         memcpy(pHandlesTmp, pHandles, nCount*sizeof(HANDLE));
         pHandlesTmp[nCount] = teb->o.odin.hPostMsgEvent;
 
-        //mark this thread as waiting for window messages
-        teb->o.odin.dwWakeMask = dwWakeMask;
-
+        // Patch 330: reset BEFORE publishing the wake mask. Recheck the
+        // queue after publication to cover a post between reset and arm.
         ResetEvent(teb->o.odin.hPostMsgEvent);
+        teb->o.odin.dwWakeMask = dwWakeMask;
+        if(rawQueueStatus(dwWakeMask) != 0 && odinQueueHasMsg()) {
+            teb->o.odin.dwWakeMask = 0;
+            return WAIT_OBJECT_0 + nCount;
+        }
         ret = HMMsgWaitForMultipleObjects(nCount+1,pHandlesTmp,fWaitAll,dwMilliseconds,dwWakeMask);
 
         //unmark thread
         teb->o.odin.dwWakeMask = 0;
 
-        //nCount + 2 -> message event -> return nCount + 1
-        return (ret == nCount + 2) ? (nCount + 1) : ret;
+        // Patch 330: both the appended event (index nCount) and
+        // Open32's queue result (index nCount+1) denote message input.
+        if(ret == WAIT_OBJECT_0 + nCount + 1)
+            return WAIT_OBJECT_0 + nCount;
+        return ret;
     }
     //Call handlemanager function as we need to translate handles (KERNEL32)
     ret = HMMsgWaitForMultipleObjects(nCount,pHandles,fWaitAll,dwMilliseconds,dwWakeMask);
@@ -1348,7 +1863,7 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
     endtime = curtime + dwMilliseconds;
     while(curtime < endtime || dwMilliseconds == INFINITE) {
         //check queue status for presence of requested message types
-        if(GetQueueStatus(dwWakeMask) != 0) {
+        if(rawQueueStatus(dwWakeMask) != 0) {
             dprintf(("Found message(s) we were looking for. Return success"));
             return WAIT_OBJECT_0 + nCount;  //present, return success
         }
@@ -1385,13 +1900,273 @@ DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL f
 //******************************************************************************
 /* Synchronization Functions */
 //******************************************************************************
+DWORD WIN32API MsgWaitForMultipleObjects(DWORD nCount, LPHANDLE pHandles, BOOL fWaitAll,
+                                         DWORD dwMilliseconds, DWORD dwWakeMask)
+{
+    LARGE_INTEGER t;
+    BOOL measure = ui328Begin(&t);
+    DWORD ret = MsgWaitForMultipleObjects328Inner(nCount, pHandles, fWaitAll, dwMilliseconds, dwWakeMask);
+    if(measure) {
+        const char *tag = ret == WAIT_TIMEOUT ? "UI3280" :
+                          ret == WAIT_OBJECT_0 + nCount ? "UI3281" :
+                          ret < WAIT_OBJECT_0 + nCount ? "UI3282" : "UI3283";
+        ui328End(tag, t, dwMilliseconds);
+    }
+    return ret;
+}
+/* 438: bounded rescue for the UI pump's one-handle INPUTAVAILABLE wait.
+ * The original ODIN wait still determines results. If a slice times out,
+ * check the actual event and the native queue again before the next slice.
+ * This catches an input which Open32 did not wake for. Nothing is removed
+ * from the queue, no synthetic event is posted, and the original deadline
+ * is preserved. The event has priority over the queue, as on Win32.
+ * A native wait may itself overrun a slice; the cap is not a hard deadline.
+ * The experiment is restricted to this exact INPUTAVAILABLE wait shape. */
+static volatile LONG queue438On=-1;
+static BOOL queue438Enabled(void)
+{
+    if(queue438On<0) {
+        char value[8]; DWORD err=GetLastError();
+        DWORD len=GetEnvironmentVariableA("ODIN_QUEUE438",value,sizeof(value));
+        queue438On=(len==1 && value[0]=='0')?0:1;
+        SetLastError(err);
+    }
+    return queue438On==1;
+}
+static volatile ULONG queue438LogCount=0;
+static void queue438Trace(const char *tag,DWORD a,DWORD b)
+{
+    if(!Pm437Enabled()) return;
+    if(__sync_add_and_fetch(&queue438LogCount,1)>512) return;
+    DWORD err=GetLastError();
+    OdinTraceExt(tag,a,b);
+    SetLastError(err);
+}
+static DWORD queue438WaitOne(LPHANDLE pHandles,DWORD timeout,DWORD mask)
+{
+    const DWORD start=GetTickCount();
+    DWORD slices=0;
+    for(;;) {
+        DWORD elapsed=GetTickCount()-start;
+        if(timeout!=INFINITE && elapsed>=timeout && slices) return WAIT_TIMEOUT;
+        DWORD slice=40; /* no busy loop; bound an unreported native wake */
+        if(timeout!=INFINITE) {
+            DWORD remaining=elapsed>=timeout?0:timeout-elapsed;
+            if(remaining<slice) slice=remaining;
+        }
+        DWORD before=GetTickCount();
+        DWORD ret=MsgWaitForMultipleObjects(1,pHandles,FALSE,slice,mask);
+        ++slices;
+        if(ret!=WAIT_TIMEOUT) {
+            if(slices>1) queue438Trace("WAIT438-WAKE",GetTickCount()-start,ret);
+            return ret;
+        }
+        /* An auto-reset event is consumed only if we return its result.
+         * Preserve abandoned/failed results. Do not select input over a
+         * simultaneously ready application event. */
+        ret=WaitForSingleObject(pHandles[0],0);
+        if(ret!=WAIT_TIMEOUT) {
+            queue438Trace("WAIT438-RESCUE-EVENT",GetTickCount()-start,ret);
+            return ret;
+        }
+        /* INPUTAVAILABLE explicitly allows old queued input. A no-remove
+         * probe follows the existing ODIN message path. PM may dispatch
+         * its internal/sent messages, as with ordinary PeekMessage. */
+        DWORD status=rawQueueStatus(QS_SENDMESSAGE);
+        if(HIWORD(status)&QS_SENDMESSAGE) {
+            queue438Trace("WAIT438-RESCUE-SENT",GetTickCount()-start,status);
+            return WAIT_OBJECT_0+1;
+        }
+        MSG m;
+        if(PeekMessageW(&m,0,0,0,PM_NOREMOVE)) {
+            queue438Trace("WAIT438-RESCUE-QUEUE",GetTickCount()-start,m.message);
+            return WAIT_OBJECT_0+1;
+        }
+        if(timeout!=INFINITE && GetTickCount()-start>=timeout) return WAIT_TIMEOUT;
+        /* Guard against a broken native wait returning instantly with no
+         * work. On normal waits this is never taken. */
+        if(slice && GetTickCount()==before) Sleep(1);
+    }
+}
+/* 439: direct one-handle INPUTAVAILABLE path. PostMessage already signals
+ * an auto-reset event in the receiving TEB. Arm it once per wait, and do
+ * not enter the legacy rawQueueStatus(QS_ALLINPUT)/odinMsgWaitPoll loop.
+ * Open32 can wake for native PM input; verify the wake with a no-remove
+ * probe. After a false native wake, block on the two events for a bounded
+ * slice before trying Open32 again. This avoids the historical busy loop.
+ * Other masks, wait-all, alertable, zero-time and new-only waits remain
+ * exactly on the legacy route. ODIN_QUEUE439=0 selects 438 unchanged. */
+static volatile LONG queue439On=-1;
+static BOOL queue439Enabled(void)
+{
+    if(queue439On<0) {
+        char value[8]; DWORD err=GetLastError();
+        DWORD len=GetEnvironmentVariableA("ODIN_QUEUE439",value,sizeof(value));
+        queue439On=(len==1 && value[0]=='0')?0:1;
+        SetLastError(err);
+    }
+    return queue439On==1;
+}
+static volatile ULONG queue439Over=0,queue439ProbeLog=0,queue439Ready=0;
+static volatile ULONG queue439False=0,queue439NewOnly=0,queue439Fallback=0;
+static void queue439Trace(volatile ULONG *budget,ULONG limit,const char *tag,DWORD a,DWORD b)
+{
+    if(!Pm437Enabled()) return;
+    if(__sync_add_and_fetch(budget,1)>limit) return;
+    DWORD err=GetLastError();
+    OdinTraceExt(tag,a,b);
+    SetLastError(err);
+}
+/* The initial reset must precede publication; a real queued message is
+ * probed after publication. Subsequent posts are not reset: the PostMessage
+ * event is auto-reset. The scope restores the wake mask even on errors.
+ * A reentrant legacy wait may have altered the mask; re-arm before blocking
+ * and retain the independent bounded PM probe as a recovery path. */
+struct Queue439Arm {
+    TEB *teb; DWORD saved,mask;
+    Queue439Arm(TEB *t,DWORD m):teb(t),saved(t->o.odin.dwWakeMask),mask(m) { arm(); }
+    void arm() { teb->o.odin.dwWakeMask=mask; __sync_synchronize(); }
+    ~Queue439Arm() { teb->o.odin.dwWakeMask=saved; }
+};
+static BOOL queue439Probe(BOOL allowSent,DWORD *reason)
+{
+    BOOL log=Pm437Enabled();
+    DWORD before=log?GetTickCount():0;
+    MSG m;
+    BOOL found=PeekMessageW(&m,0,0,0,PM_NOREMOVE);
+    DWORD why=found?m.message:0;
+    /* Do not turn a stale PM send bit into an immediate spin. The 438
+     * status-only rescue remains available following an actual wait. */
+    if(!found && allowSent) {
+        DWORD status=rawQueueStatus(QS_SENDMESSAGE);
+        if(HIWORD(status)&QS_SENDMESSAGE) { found=TRUE; why=0x80000000UL|status; }
+    }
+    *reason=why;
+    if(log) {
+        DWORD elapsed=GetTickCount()-before;
+        if(elapsed>=16 && elapsed<0x80000000UL)
+            queue439Trace(&queue439ProbeLog,256,"WAIT439-PROBE-SLOW",elapsed,why);
+    }
+    return found;
+}
+static DWORD queue439WaitOne(LPHANDLE pHandles,DWORD timeout,DWORD mask)
+{
+    const DWORD start=GetTickCount();
+    TEB *teb=GetThreadTEB();
+    /* Do not touch the event of a reentrant/unsupported caller. */
+    if(!teb || !teb->o.odin.hPostMsgEvent || teb->o.odin.dwWakeMask ||
+       pHandles[0]==teb->o.odin.hPostMsgEvent) {
+        queue439Trace(&queue439Fallback,32,"WAIT439-FALLBACK",1,mask);
+        return queue438WaitOne(pHandles,timeout,mask);
+    }
+    HANDLE h[2]={pHandles[0],teb->o.odin.hPostMsgEvent};
+    if(!ResetEvent(h[1])) {
+        queue439Trace(&queue439Fallback,32,"WAIT439-FALLBACK",2,mask);
+        return queue438WaitOne(pHandles,timeout,mask);
+    }
+    OdinMsgWaitMark waitMark;
+    Queue439Arm armed(teb,mask);
+    /* Application tasks retain priority, including auto-reset events. */
+    DWORD ret=WaitForSingleObject(h[0],0);
+    if(ret!=WAIT_TIMEOUT) return ret;
+    BOOL allowSent=FALSE,plainNext=FALSE,guardNext=FALSE;
+    DWORD source=0;
+    for(;;) {
+        DWORD reason=0;
+        BOOL ready=queue439Probe(allowSent,&reason);
+        DWORD elapsed=GetTickCount()-start;
+        if(ready || (timeout!=INFINITE && elapsed>=timeout)) {
+            /* PeekMessage can dispatch PM/sent messages and take time.
+             * Recheck priority and deadline before handing control back. */
+            ret=WaitForSingleObject(h[0],0);
+            if(ret!=WAIT_TIMEOUT) return ret;
+            if(ready) {
+                queue439Trace(&queue439Ready,256,"WAIT439-READY",elapsed,reason);
+                return WAIT_OBJECT_0+1;
+            }
+            return WAIT_TIMEOUT;
+        }
+        if(guardNext) {
+            /* Only back off after a failed verification. A real post which
+             * woke the pair immediately must not incur an extra sleep. */
+            guardNext=FALSE;
+            Sleep(1);
+            continue;
+        }
+        /* Probe after arming closes the pre-arm post race. Subsequent
+         * native false/timeout results are also verified before sleeping. */
+        armed.arm();
+        BOOL plain=plainNext;
+        DWORD slice=plain?16:24;
+        if(timeout!=INFINITE && timeout-elapsed<slice) slice=timeout-elapsed;
+        DWORD before=GetTickCount();
+        ret=plain?WaitForMultipleObjects(2,h,FALSE,slice):
+                  HMMsgWaitForMultipleObjects(2,h,FALSE,slice,mask);
+        DWORD took=GetTickCount()-before;
+        BOOL overrun=took>slice && took-slice>=16 && took<0x80000000UL;
+        if(overrun)
+            queue439Trace(&queue439Over,256,plain?"WAIT439-PAIR-OVER":"WAIT439-NATIVE-OVER",took,slice);
+        if(ret==WAIT_OBJECT_0 || ret==WAIT_ABANDONED || ret==WAIT_FAILED) return ret;
+        if(ret!=WAIT_TIMEOUT && ret!=WAIT_OBJECT_0+1 && (plain || ret!=WAIT_OBJECT_0+2)) return ret;
+        /* Any app-event result from the zero wait is consumed only if
+         * returned to Chromium; never swallow it on a PM wake. */
+        DWORD eventRet=WaitForSingleObject(h[0],0);
+        if(eventRet!=WAIT_TIMEOUT) return eventRet;
+        source=ret;
+        /* 440: after a false Open32 wake or substantial native overrun,
+         * use at most ONE pair wait. Always retry native PM notification
+         * afterwards. Never latch a long/INFINITE call into event-only mode. */
+        plainNext=(!plain && (source==WAIT_OBJECT_0+1 || source==WAIT_OBJECT_0+2 || !took || overrun));
+        /* A status-only sent wake is allowed after a blocking interval,
+         * not immediately following a potentially stale native queue bit. */
+        allowSent=(took>=8 || (took && source==WAIT_TIMEOUT));
+        if(plainNext)
+            queue439Trace(&queue439False,128,"WAIT439-NATIVE-CANDIDATE",took,source);
+        /* Defer anti-spin backoff until after probing for a real message. */
+        guardNext=(!took && plain);
+    }
+}
 DWORD WIN32API MsgWaitForMultipleObjectsEx(DWORD nCount, LPHANDLE pHandles,
                                            DWORD dwMilliseconds, DWORD dwWakeMask,
                                            DWORD dwFlags)
 {
+    if(nCount==1 && pHandles && dwMilliseconds &&
+       (dwWakeMask&QS_ALLINPUT)==QS_ALLINPUT && dwFlags==0x0004 /*MWMO_INPUTAVAILABLE*/ && queue438Enabled()) {
+        /* 440: Chromium's CrBrowserMain runs as native TID 1. Restrict
+         * the direct path to the process's primary thread; other PM/UI
+         * threads (including Chrome_InProcGpuThread) retain 438 semantics.
+         * Additional wake masks and ODIN_QUEUE439=0 also retain 438. */
+        if((dwWakeMask==QS_ALLINPUT || dwWakeMask==0x1CFFUL) && queue439Enabled() &&
+           (GetCurrentThreadId()&0xffffUL)==1) {
+            static volatile ULONG once439=0;
+            if(!once439 && __sync_bool_compare_and_swap(&once439,0,1)) {
+                DWORD e=GetLastError();
+                if(Pm437Enabled()) {
+                    OdinTraceExt("WAIT439-ACTIVE",24,dwWakeMask);
+                    OdinTraceExt("WAIT440-MAIN-ACTIVE",24,dwWakeMask);
+                }
+                SetLastError(e);
+            }
+            return queue439WaitOne(pHandles,dwMilliseconds,dwWakeMask);
+        }
+        static volatile ULONG once438=0;
+        if(!once438 && __sync_bool_compare_and_swap(&once438,0,1))
+            queue438Trace("WAIT438-ACTIVE",40,dwWakeMask);
+        DWORD start438=GetTickCount();
+        DWORD ret438=queue438WaitOne(pHandles,dwMilliseconds,dwWakeMask);
+        DWORD elapsed438=GetTickCount()-start438;
+        if(elapsed438>=100 && elapsed438<0x80000000UL)
+            queue438Trace("WAIT438-EX-LONG",elapsed438,ret438);
+        return ret438;
+    }
+    /* Chromium switches to flags=0 after a spurious native wake. Measure
+     * that path separately but do not pretend PM already implements Win32
+     * new-vs-old queue semantics. Leave its existing behavior untouched. */
+    if(nCount==1 && pHandles && dwMilliseconds && (dwWakeMask==QS_ALLINPUT || dwWakeMask==0x1CFFUL) && dwFlags==0 && queue439Enabled())
+        queue439Trace(&queue439NewOnly,64,"WAIT439-NEWONLY-LEGACY",dwMilliseconds,dwWakeMask);
     /* MWMO_ALERTABLE (2) and MWMO_INPUTAVAILABLE (4) are accepted and
-     * approximated by the plain wait (Firefox's nsAppShell uses INPUTAVAILABLE) */
+     * approximated by the plain wait for all other cases. */
     return MsgWaitForMultipleObjects(nCount, pHandles,
                                      (dwFlags & 0x0001 /*MWMO_WAITALL*/) ? TRUE : FALSE,
                                      dwMilliseconds, dwWakeMask);
-}
+}

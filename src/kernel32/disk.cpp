@@ -982,5 +982,12 @@ BOOL WIN32API GetVolumeInformationA(LPCSTR  lpRootPathName,
             (rc && lpVolumeNameBuffer) ? lpVolumeNameBuffer : "-",
             (rc && lpFileSystemNameBuffer) ? lpFileSystemNameBuffer : "-");
     OdinTrace("GetVolumeInfo", tmp, rc, rc ? 0 : GetLastError());
+    /* 320 (diagnostic): which fields are asked for and what they return (Word 2000 rejects
+       the user templates folder right after this call) */
+    OdinTrace("GVI320-ser", NULL, lpVolumeSerialNumber ? *lpVolumeSerialNumber : 0xFFFFFFFF,
+              (lpVolumeNameBuffer ? 1 : 0) | (lpVolumeSerialNumber ? 2 : 0) | (lpMaximumComponentLength ? 4 : 0) |
+              (lpFileSystemFlags ? 8 : 0) | (lpFileSystemNameBuffer ? 16 : 0));
+    OdinTrace("GVI320-len", NULL, lpMaximumComponentLength ? *lpMaximumComponentLength : 0xFFFFFFFF,
+              lpFileSystemFlags ? *lpFileSystemFlags : 0xFFFFFFFF);
     return rc;
 }

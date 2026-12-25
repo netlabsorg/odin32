@@ -33,6 +33,7 @@
 #include "hmdevio.h"
 #include "hmcomm.h"
 #include "windllbase.h"
+#include "lo398link.h"
 #include "winexepe2lx.h"
 #include <exitlist.h>
 #include "oslibdos.h"
@@ -49,6 +50,7 @@
 
 #define DBG_LOCALLOG    DBG_initterm
 #include "dbglocal.h"
+extern "C" void OdinXprocChild533(void);   // kobjects.cpp
 
 PVOID   SYSTEM _O32_GetEnvironmentStrings( VOID );
 
@@ -70,6 +72,20 @@ BOOL    fWin32k   = FALSE;
 HMODULE imHandle = 0;
 char    szModName[ 256 ] = "";
 
+extern void OdinRawTrace(const char *tag, const char *str, unsigned long a, unsigned long b);
+/* 301: which init step failed ("Can't load/find kernel32.dll (rc=87)" when Word
+ * starts AGENTSVR.EXE; the child wrote no trace at all) */
+static ULONG g_kinitStep = 0;
+/* 541: when (ms) each step was reached, written by kobjects.cpp */
+extern "C" ULONG OdinKinit541[12];
+ULONG OdinKinit541[12] = {0};
+static void kstep541(int n)
+{
+    g_kinitStep = n;
+    DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &OdinKinit541[n], sizeof(ULONG));
+}
+#define KSTEP(n) kstep541(n)
+
 static ULONG DLL_InitKernel32_internal(ULONG hModule)
 {
     size_t i;
@@ -78,6 +94,7 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
 
     if (fInit)
         return EXITLIST_KERNEL32; // already initialized
+    KSTEP(0);
 
     rc = DosQuerySysInfo(QSV_VERSION_MAJOR, QSV_VERSION_MINOR,
                          version, sizeof(version));
@@ -111,6 +128,7 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
         else fWin32k = TRUE;
     }
 
+    KSTEP(1);
     char *kernel32Name = OSLibGetDllName(hModule);
     if (!kernel32Name)
         return -1; // failure
@@ -138,12 +156,14 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
 
     //SvL: Do it here instead of during the exe object creation
     //(std handles can be used in win32 dll initialization routines
+    KSTEP(2);
     if (HMInitialize() != NO_ERROR)
         return -1;
 
     // VP: Shared heap should be initialized before call to PROFILE_*
     // because they use a critical section which in turn uses smalloc
     // in debug build
+    KSTEP(3);
     if (!InitializeSharedHeap())
         return -1;
 
@@ -162,6 +182,7 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
         }
     }
 
+    KSTEP(4);
     if (!InitializeCodeHeap())
         return -1;
 
@@ -169,6 +190,7 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
 
     PROFILE_LoadOdinIni();
     dllHandle = RegisterLxDll(hModule, 0, (PVOID)&kernel32_PEResTab);
+    KSTEP(5);
     if (dllHandle == 0)
         return -1;
 
@@ -179,6 +201,7 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
     {
         module->AddRef();
         module->DisableUnload();
+        Odin398SetKernel(module);
     }
 
     OSLibDosSetInitialMaxFileHandles(ODIN_DEFAULT_MAX_FILEHANDLES);
@@ -200,9 +223,11 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
     InitDirectories();
 
     // Must be done after HMInitialize!
+    KSTEP(6);
     if (InitializeMainThread() == NULL)
         return -1;
 
+    KSTEP(8);
     RegisterDevices();
     Win32DllBase::setDefaultRenaming();
 
@@ -225,7 +250,9 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
 
     // InitDynamicRegistry creates/changes keys that may change (i.e.
     // odin.ini keys that affect windows version)
+    KSTEP(9);
     InitDynamicRegistry();
+    KSTEP(10);
 
     // Set the process affinity mask to the system affinity mask
     DWORD dwProcessAffinityMask, dwSystemAffinityMask;
@@ -234,28 +261,34 @@ static ULONG DLL_InitKernel32_internal(ULONG hModule)
     SetProcessAffinityMask(GetCurrentProcess(), dwSystemAffinityMask);
 
     // Set default paths for PE & NE loaders
+    KSTEP(7);
     if (!InitLoaders())
         return -1;
 
     RasEntry(RAS_EVENT_Kernel32InitComplete,
              &dllHandle, sizeof (dllHandle));
 
+    OdinXprocChild533();        /* patch 533, kobjects.cpp */
+
     fInit = TRUE;
 
     return EXITLIST_KERNEL32;
 }
 
+void OdinProgramSettings636(ULONG hModule);     /* progcfg636.cpp */
+
 ULONG SYSTEM DLL_InitKernel32(ULONG hModule)
 {
+    if (!fInit) OdinProgramSettings636(hModule);    /* patch 636: ODINCFG.INI, before the first getenv */
+    OdinRawTrace("KINIT301-start", NULL, hModule, 0);
     ULONG code = DLL_InitKernel32_internal(hModule);
+    OdinRawTrace("KINIT301-end", NULL, code, g_kinitStep);
 
     if (code == -1)
         ReportFatalDllInitError("KERNEL32");
 
     return code;
 }
-
-extern void OdinRawTrace(const char *tag, const char *str, unsigned long a, unsigned long b);
 
 void SYSTEM DLL_TermKernel32(ULONG hModule)
 {
@@ -267,6 +300,7 @@ void SYSTEM DLL_TermKernel32(ULONG hModule)
         return;
     }
 
+    Odin398SetKernel(NULL);
     OdinRawTrace("TERM-1-start", NULL, 0, 0);
     dprintf(("kernel32 exit"));
 
@@ -324,23 +358,29 @@ void SYSTEM DLL_TermKernel32(ULONG hModule)
 
     //NOTE: Must be done after DestroyTIB
     ClosePrivateLogFiles();
+    OdinRawTrace("TERM-8-privlogs", NULL, 0, 0);
 
 #ifndef DEBUG
     //if we do a dump of the shared heap, then we'll need the logging facility
     //for a little while longer
     CloseLogFile();
 #endif
+    OdinRawTrace("TERM-9-closelog", NULL, 0, 0);
 
     /*
      * Terminate win32k library.
      */
     libWin32kSetEnvironment(NULL, 0, 0);
+    OdinRawTrace("TERM-10-win32k-env", NULL, 0, 0);
     libWin32kTerm();
+    OdinRawTrace("TERM-11-win32k-term", NULL, 0, 0);
 
     RasUninitialize ();
+    OdinRawTrace("TERM-12-ras", NULL, 0, 0);
 
     if (dllHandle)
         UnregisterLxDll(dllHandle);
+    OdinRawTrace("TERM-13-lxdll", NULL, 0, 0);
 }
 
 ULONG SYSTEM DLL_Init(ULONG hModule)

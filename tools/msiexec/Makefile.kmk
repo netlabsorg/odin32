@@ -1,0 +1,19 @@
+## @file
+# msiexec.exe: Windows Installer front end (Wine 1.0 programs/msiexec) as a
+# native Odin executable in BIN, so setups and users can start any .msi
+# ("msiexec /i file.msi") without PE.EXE.
+#
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+PROGRAMS           += msiexec
+msiexec_TEMPLATE    = OdinApp
+msiexec_SOURCES     = odinmain.c service.c msiexec.def
+msiexec_LIBS        = \
+    $(PATH_STAGE_LIB)/msi.lib \
+    $(PATH_STAGE_LIB)/ole32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/minivcrt.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

@@ -102,6 +102,27 @@ static int DOSFS_ValidDOSName( const char *name, int ignore_case )
  */
 
 static void DOSFS_Hash( LPCSTR name, LPSTR buffer, BOOL dir_format,
+                        BOOL ignore_case );
+/* 323: short (8.3) alias of a long name, as GetShortPathName builds it; used by
+ * FindFirst/NextFile (cAlternateFileName) and by oslibdos to map such an alias
+ * back to the real name. Empty for names that are valid 8.3 names already. */
+extern "C" void OdinShortAlias323(LPCSTR name, LPSTR alias)
+{
+    static int fOff = -1;
+    alias[0] = 0;
+    if(fOff < 0) {
+        const char *e = getenv("ODIN_SHORTALIAS");
+        fOff = (e && e[0] == '0'); /* default on, ODIN_SHORTALIAS=0 switches it off */
+    }
+    if(!fOff && name && name[0] && !DOSFS_ValidDOSName(name, TRUE))
+        DOSFS_Hash(name, alias, FALSE, TRUE);
+}
+static void Alias323(WIN32_FIND_DATAA *fd)
+{
+    if(fd && !fd->cAlternateFileName[0])
+        OdinShortAlias323(fd->cFileName, fd->cAlternateFileName);
+}
+static void DOSFS_Hash( LPCSTR name, LPSTR buffer, BOOL dir_format,
                         BOOL ignore_case )
 {
     static const char invalid_chars[] = INVALID_DOS_CHARS "~.";
@@ -188,7 +209,172 @@ static void DOSFS_Hash( LPCSTR name, LPSTR buffer, BOOL dir_format,
 
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// Patch 361: the LibreOffice online update check is off by default.
+//
+// Cause (soff24.log): LibreOffice's UpdateCheckThread calls
+// WININET.DLL->InternetGetConnectedStateExW, which the PE WININET.DLL in the
+// Odin system directory does not export (error dialog, then a crash in
+// UPDCHKLO.DLL). The 32-bit 25.8 branch gets no further updates anyway.
+//
+// When LibreOffice opens its profile file registrymodifications.xcu (in the
+// folder user of its profile) for reading, an item is added once that sets
+// AutoCheckEnabled and AutoDownloadEnabled of the job UpdateCheck to false.
+// A missing file is created. If the file already has an UpdateCheck entry
+// (the user changed it under Tools > Options > Online Update, LibreOffice
+// writes that itself) it is left alone. ODIN_LOUPDATE=0 switches this off.
+//******************************************************************************
+static const char lo361Head[] =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\""
+  " xmlns:xs=\"http://www.w3.org/2001/XMLSchema\""
+  " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n";
+static const char lo361End[] = "</oor:items>";
+static const char lo361Items[] =
+  "<item oor:path=\"/org.openoffice.Office.Jobs/Jobs/org.openoffice.Office.Jobs:Job['UpdateCheck']/Arguments\">"
+  "<prop oor:name=\"AutoCheckEnabled\" oor:op=\"fuse\" oor:type=\"xs:boolean\"><value>false</value></prop></item>\n"
+  "<item oor:path=\"/org.openoffice.Office.Jobs/Jobs/org.openoffice.Office.Jobs:Job['UpdateCheck']/Arguments\">"
+  "<prop oor:name=\"AutoDownloadEnabled\" oor:op=\"fuse\" oor:type=\"xs:boolean\"><value>false</value></prop></item>\n";
+
+// old == NULL: the file does not exist yet. Otherwise old is NUL-terminated and
+// has oldLen bytes. Returns a malloc'ed new content, or NULL when nothing is to be done.
+static char *lo361Build(const char *old, DWORD oldLen, DWORD *outLen)
+{
+  const char *last = NULL, *p;
+  char *out;
+  DWORD pre, items = (DWORD)sizeof(lo361Items) - 1;
+
+  if (!old) {
+    DWORD hl = (DWORD)sizeof(lo361Head) - 1, el = (DWORD)sizeof(lo361End) - 1;
+    out = (char *)malloc(hl + items + el + 2);
+    if (!out) return NULL;
+    memcpy(out, lo361Head, hl);
+    memcpy(out + hl, lo361Items, items);
+    memcpy(out + hl + items, lo361End, el);
+    out[hl + items + el] = '\n';
+    *outLen = hl + items + el + 1;
+    return out;
+  }
+  if (strstr(old, "UpdateCheck")) return NULL;
+  for (p = old; (p = strstr(p, lo361End)) != NULL; p += sizeof(lo361End) - 1) last = p;
+  if (!last) return NULL;
+  pre = (DWORD)(last - old);
+  out = (char *)malloc(oldLen + items + 1);
+  if (!out) return NULL;
+  memcpy(out, old, pre);
+  memcpy(out + pre, lo361Items, items);
+  memcpy(out + pre + items, last, oldLen - pre);
+  *outLen = oldLen + items;
+  return out;
+}
+
+static int lo361Write(LPCSTR path, const char *buf, DWORD len)
+{
+  DWORD done = 0;
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  if (!WriteFile(h, buf, len, &done, NULL)) done = 0;
+  CloseHandle(h);
+  return done == len;
+}
+
+static void Lo361Defaults(LPCSTR name)
+{
+  static volatile int busy = 0, done = 0;
+  static const char tail[] = "\\user\\registrymodifications.xcu";
+  char norm[1024], tmp[1100];
+  size_t n, i;
+  const char *env;
+  HANDLE h;
+  char *buf = NULL, *out = NULL;
+  DWORD size = 0, got = 0, outLen = 0;
+  int isNew = 0;
+
+  if (done || busy) return;
+  n = strlen(name);
+  if (n <= sizeof(tail) - 1 || n >= sizeof(norm)) return;
+  for (i = 0; i <= n; i++) {
+    char c = name[i];
+    if (c == '/') c = '\\';
+    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    norm[i] = c;
+  }
+  if (strcmp(norm + n - (sizeof(tail) - 1), tail) != 0) return;
+  if (!strstr(norm, "\\libreoffice")) return;
+
+  busy = 1;
+  done = 1;
+  env = getenv("ODIN_LOUPDATE");
+  if (env && env[0] == '0') { OdinTrace("LOU361-off", name, 0, 0); busy = 0; return; }
+
+  h = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+      OdinTrace("LOU361-open-err", name, err, 0);
+      busy = 0;
+      return;
+    }
+    isNew = 1;
+  } else {
+    size = GetFileSize(h, NULL);
+    if (size == (DWORD)-1 || size > 16UL * 1024 * 1024) {
+      OdinTrace("LOU361-size", name, size, 0);
+      CloseHandle(h);
+      busy = 0;
+      return;
+    }
+    buf = (char *)malloc(size + 1);
+    if (!buf || !ReadFile(h, buf, size, &got, NULL)) got = 0xFFFFFFFFUL;
+    CloseHandle(h);
+    if (got != size) {
+      OdinTrace("LOU361-read-err", name, size, got);
+      free(buf);
+      busy = 0;
+      return;
+    }
+    buf[size] = 0;
+  }
+
+  out = lo361Build(isNew ? NULL : buf, size, &outLen);
+  if (!out) {
+    OdinTrace("LOU361-has", name, size, 0);   // entry exists, or not a profile file we know
+  } else {
+    if (isNew) {
+      // create the folders of the profile (the drive part "X:\" is skipped)
+      strcpy(tmp, name);
+      for (i = 3; tmp[i]; i++) {
+        if (tmp[i] == '\\' || tmp[i] == '/') {
+          char c = tmp[i];
+          tmp[i] = 0;
+          CreateDirectoryA(tmp, NULL);
+          tmp[i] = c;
+        }
+      }
+      if (lo361Write(name, out, outLen)) OdinTrace("LOU361-new", name, outLen, 0);
+      else OdinTrace("LOU361-new-err", name, GetLastError(), 0);
+    } else {
+      if (strlen(name) + 12 < sizeof(tmp)) {
+        strcpy(tmp, name);
+        strcat(tmp, ".odin361");
+        if (lo361Write(tmp, out, outLen) &&
+            MoveFileExA(tmp, name, MOVEFILE_REPLACE_EXISTING))
+          OdinTrace("LOU361-add", name, size, outLen);
+        else {
+          OdinTrace("LOU361-add-err", name, GetLastError(), 0);
+          DeleteFileA(tmp);
+        }
+      }
+    }
+    free(out);
+  }
+  free(buf);
+  busy = 0;
+}
+
 extern "C" BOOL WIN32API OdinInstallerCompat(void);   // directory.cpp
+extern "C" { char odin389Name[4][260]; unsigned long odin389Err[4], odin389Acc[4]; unsigned odin389Idx; }
 HANDLE WIN32API CreateFileA(LPCSTR lpszName, DWORD fdwAccess, DWORD fdwShareMode,
                             LPSECURITY_ATTRIBUTES lpsa, DWORD fdwCreate,
                             DWORD  fdwAttrsAndFlags, HANDLE hTemplateFile)
@@ -197,6 +383,11 @@ HANDLE WIN32API CreateFileA(LPCSTR lpszName, DWORD fdwAccess, DWORD fdwShareMode
   const char *pszCompat = OdinInstallerCompat() ? "1" : NULL;   // setup programs only
   const char *pszBase = lpszName;
   const char *pszSlash;
+
+  /* patch 361: LibreOffice's profile file is opened for reading -> update check off by default */
+  if (lpszName && (fdwAccess & GENERIC_READ) && !(fdwAccess & GENERIC_WRITE) &&
+      fdwCreate != CREATE_NEW && fdwCreate != CREATE_ALWAYS && fdwCreate != TRUNCATE_EXISTING)
+    Lo361Defaults(lpszName);
 
   /*
    * Office 95 setup's MSCREATE.DIR file-system probe uses CREATE_ALWAYS
@@ -256,6 +447,13 @@ HANDLE WIN32API CreateFileA(LPCSTR lpszName, DWORD fdwAccess, DWORD fdwShareMode
                       effectiveAttrs,
                       hTemplateFile);
   OdinTrace("CreateFile", lpszName, (DWORD)hRes, (hRes == INVALID_HANDLE_VALUE) ? GetLastError() : fdwAccess);
+  if(hRes == INVALID_HANDLE_VALUE && lpszName) {   /* patch 389: last failed opens, for the abort log */
+    DWORD err389 = GetLastError();
+    unsigned i = (odin389Idx++) & 3, k;
+    for(k = 0; k < 259 && lpszName[k]; k++) odin389Name[i][k] = lpszName[k];
+    odin389Name[i][k] = 0; odin389Err[i] = err389; odin389Acc[i] = fdwAccess;
+    SetLastError(err389);
+  }
   /* Retain diagnostics for Office 95 probe. */
   if (lpszName && strstr(lpszName, "MSCREATE.DIR")) {
     OdinTrace("O95-CreateAccessShare", lpszName, fdwAccess, fdwShareMode);
@@ -317,6 +515,13 @@ HANDLE WIN32API FindFirstFileExA(LPCSTR lpFileName, FINDEX_INFO_LEVELS fInfoLeve
 {
   HANDLE hFind;
 
+    //FindExInfoBasic (1, Windows 7) is FindExInfoStandard without the short
+    //name; FIND_FIRST_EX_CASE_SENSITIVE (1) and FIND_FIRST_EX_LARGE_FETCH (2)
+    //are hints. Chromium lists directories this way; refusing it made every
+    //LevelDB database fail ("Could not open/read directory": IndexedDB, GCM).
+    if((DWORD)fInfoLevelId == 1) fInfoLevelId = FindExInfoStandard;
+    dwAdditionalFlags &= ~3;
+
     if(lpFileName == NULL || lpFindFileData == NULL || lpSearchFilter != NULL)
     {
         dprintf(("!ERROR!: invalid parameter(s)"));
@@ -362,7 +567,17 @@ HANDLE WIN32API FindFirstFileExA(LPCSTR lpFileName, FINDEX_INFO_LEVELS fInfoLeve
         else
             filename = (char *)lpFileName;
 
-        return (HANDLE)OSLibDosFindFirst(filename, (WIN32_FIND_DATAA *)lpFindFileData);
+        hFind = (HANDLE)OSLibDosFindFirst(filename, (WIN32_FIND_DATAA *)lpFindFileData);
+        if(hFind != INVALID_HANDLE_VALUE) Alias323((WIN32_FIND_DATAA *)lpFindFileData);
+        OdinTrace(hFind == INVALID_HANDLE_VALUE ? "FindFirst-FAIL" : "FindFirst", filename,
+                  (DWORD)hFind, (hFind == INVALID_HANDLE_VALUE) ? GetLastError() : 0);
+        if(hFind != INVALID_HANDLE_VALUE) { /* 320 (diagnostic): what the caller gets back */
+            WIN32_FIND_DATAA *fd320 = (WIN32_FIND_DATAA *)lpFindFileData;
+            OdinTrace("FF320-name", fd320->cFileName, fd320->dwFileAttributes, fd320->nFileSizeLow);
+            OdinTrace("FF320-alt", fd320->cAlternateFileName, fd320->ftLastWriteTime.dwHighDateTime,
+                      fd320->ftLastWriteTime.dwLowDateTime);
+        }
+        return hFind;
     }
 
     default: //should never happen
@@ -413,6 +628,8 @@ HANDLE WIN32API FindFirstFileExW(LPCWSTR lpFileName,
     LPVOID _lpFindFileData;
     LPSTR pathA;
 
+    if((DWORD)fInfoLevelId == 1) fInfoLevelId = FindExInfoStandard;   //FindExInfoBasic
+    dwAdditionalFlags &= ~3;
     switch(fInfoLevelId)
     {
       case FindExInfoStandard:
@@ -423,7 +640,7 @@ HANDLE WIN32API FindFirstFileExW(LPCWSTR lpFileName,
       default:
         dprintf(("!ERROR! unsupported fInfoLevelId"));
         SetLastError(ERROR_INVALID_PARAMETER);
-        break;
+        return INVALID_HANDLE_VALUE;
     }
 
     pathA = HEAP_strdupWtoA( GetProcessHeap(), 0, lpFileName );
@@ -466,7 +683,9 @@ HANDLE WIN32API FindFirstFileMultiA(LPCSTR lpFileName,
 //******************************************************************************
 BOOL WIN32API FindNextFileA(HANDLE hFindFile, WIN32_FIND_DATAA * lpFindFileData)
 {
-    return OSLibDosFindNext(hFindFile,lpFindFileData);
+    BOOL rc = OSLibDosFindNext(hFindFile,lpFindFileData);
+    if(rc) Alias323(lpFindFileData);
+    return rc;
 }
 //******************************************************************************
 // internal function for faster access (SHELL32)
@@ -485,6 +704,7 @@ BOOL WIN32API FindNextFileW(HANDLE hFindFile, WIN32_FIND_DATAW * lpFindFileData)
   BOOL             rc;
 
   rc = OSLibDosFindNext(hFindFile,&wfda);
+  if(rc) Alias323(&wfda);
 
   if(rc == 0) {
         memset(lpFindFileData, 0, sizeof(WIN32_FIND_DATAW));
@@ -539,11 +759,15 @@ INT WIN32API CompareFileTime(FILETIME * lpft1, FILETIME * lpft2)
 BOOL WIN32API CopyFileA(LPCSTR arg1, LPCSTR arg2, BOOL arg3)
 {
     dprintf(("CopyFileA %s %s %d", arg1, arg2, arg3));
-  {   BOOL rcc = OSLibDosCopyFile(arg1, arg2, arg3);
-      OdinTrace("COPYFILE-from", arg1, rcc, rcc ? 0 : GetLastError());
-      OdinTrace("COPYFILE-to", arg2, arg3, 0);
-      return rcc;
+  BOOL rc277 = OSLibDosCopyFile(arg1, arg2, arg3);
+  DWORD err722 = GetLastError();
+  OdinTrace("CPY277", arg2, rc277, err722);
+  if(!rc277) {
+      //Patch 722: flag of the caller and attributes of the existing target
+      OdinTrace("CPY722-fail", arg2, arg3, GetFileAttributesA(arg2));
+      SetLastError(err722);
   }
+  return rc277;
 }
 //******************************************************************************
 //******************************************************************************
@@ -709,10 +933,63 @@ BOOL WIN32API DeleteFileW(LPCWSTR arg1)
 UINT WIN32API GetTempFileNameA(LPCSTR lpPathName, LPCSTR lpPrefixString,
                                UINT uUnique, LPSTR lpTempFileName)
 {
+    // Own implementation (as in Wine): Open32's version failed for "C:\\"
+    // and made Paint Shop Pro report every folder as read-only.
+    char  szName[MAX_PATH + 16];
+    char *p;
+    UINT  unique, num, len, tries;
+
     dprintf(("GetTempFileNameA %s %s", lpPathName, lpPrefixString));
-    UINT rc = O32_GetTempFileName(lpPathName, lpPrefixString, uUnique, lpTempFileName);
-    dprintf(("GetTempFileNameA: returns %d (%s)\n", rc, rc > 0 && lpTempFileName ? lpTempFileName : "<nothing>"));
-    return rc;
+    if(!lpPathName || !lpTempFileName) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    len = strlen(lpPathName);
+    if(len > MAX_PATH - 14) {
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return 0;
+    }
+    strcpy(szName, lpPathName);
+    if(len == 0 || (szName[len-1] != '\\' && szName[len-1] != '/')) {
+        szName[len++] = '\\';
+        szName[len]   = 0;
+    }
+    if(lpPrefixString) {
+        strncat(szName, lpPrefixString, 3);
+    }
+    p = szName + strlen(szName);
+
+    unique = uUnique & 0xFFFF;
+    if(unique) {
+        sprintf(p, "%X.TMP", unique);
+    }
+    else {
+        num = GetTickCount() & 0xFFFF;
+        if(!num) num = 1;
+        unique = 0;
+        for(tries = 0; tries < 0x10000; tries++) {
+            HANDLE h;
+            sprintf(p, "%X.TMP", num);
+            h = CreateFileA(szName, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, 0);
+            if(h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                unique = num;
+                break;
+            }
+            DWORD err = GetLastError();
+            if(err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS &&
+               err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
+                break;
+            if(err == ERROR_ACCESS_DENIED && tries > 16) break;  /* really not writable */
+            if(++num > 0xFFFF) num = 1;
+        }
+    }
+    OdinTrace("TempFileName", szName, unique, unique ? 0 : GetLastError());
+    if(!unique) return 0;
+    strcpy(lpTempFileName, szName);
+    dprintf(("GetTempFileNameA: returns %d (%s)\n", unique, lpTempFileName));
+    return unique;
 }
 //******************************************************************************
 //******************************************************************************
@@ -785,6 +1062,33 @@ BOOL WIN32API WriteFile(HANDLE hFile, LPCVOID buffer, DWORD nrbytes,
                         LPDWORD nrbyteswritten, LPOVERLAPPED lpOverlapped)
 {
     OdinTrace("WriteFile", NULL, (DWORD)hFile, nrbytes);
+  {   //patch 370 (diagnostic): text written to stdout/stderr goes into the trace line by line
+      //(LibreOffice's Python writes its fatal error there one byte at a time)
+      static char  line370[256];
+      static int   len370 = 0, lines370 = 0;
+      static HANDLE h370 = 0;
+      if(buffer && nrbytes && lines370 < 300 &&
+         (hFile == GetStdHandle(STD_ERROR_HANDLE) || hFile == GetStdHandle(STD_OUTPUT_HANDLE)))
+      {
+          const char *b = (const char *)buffer;
+          DWORD i;
+          if(h370 != hFile && len370) {
+              line370[len370] = 0; OdinTrace("STDIO370", line370, (DWORD)h370, len370); lines370++; len370 = 0;
+          }
+          h370 = hFile;
+          for(i = 0; i < nrbytes && i < 4096; i++) {
+              char c = b[i];
+              if(c == '\n' || len370 >= (int)sizeof(line370) - 1) {
+                  line370[len370] = 0;
+                  OdinTrace("STDIO370", line370, (DWORD)hFile, len370);
+                  lines370++;
+                  len370 = 0;
+                  if(c == '\n') continue;
+              }
+              if(c != '\r') line370[len370++] = c ? c : '.';
+          }
+      }
+  }
   if(nrbyteswritten) *nrbyteswritten = 0;
   if(nrbytes == 0) {
       dprintf(("!WARNING!: Nothing to do"));
@@ -906,6 +1210,26 @@ BOOL WIN32API SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes)
     const char *compat = OdinInstallerCompat() ? "1" : NULL;     // setup programs only
 
     dprintf(("KERNEL32: SetFileAttributes of %s", lpFileName));
+
+    /* 281: Windows ignores attribute bits it does not know (MSI passes 0x8000);
+       the OS/2 layer fails with ERROR_INVALID_PARAMETER. Keep READONLY, HIDDEN,
+       SYSTEM and ARCHIVE; if nothing is left use NORMAL. */
+    DWORD origAttrs281 = dwFileAttributes;
+    dwFileAttributes &= (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                         FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+    if (!dwFileAttributes) dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+
+    /* 281: a trailing backslash ("C:\\Config.Msi\\") is accepted by Windows */
+    char pathBuf281[MAX_PATH];
+    if (lpFileName) {
+        size_t l281 = strlen(lpFileName);
+        if (l281 > 3 && l281 < sizeof(pathBuf281) && lpFileName[l281-1] == '\\') {
+            memcpy(pathBuf281, lpFileName, l281 - 1);
+            pathBuf281[l281 - 1] = 0;
+            lpFileName = pathBuf281;
+        }
+    }
+
     rc = O32_SetFileAttributes(lpFileName, dwFileAttributes);
     savedError = GetLastError();
 
@@ -913,7 +1237,7 @@ BOOL WIN32API SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes)
        success: retry the real API only for an existing path failure, only
        in the private Office compatibility mode and only when a character
        from the Windows-1252 German umlaut set is actually present. */
-    if (!rc && savedError == ERROR_PATH_NOT_FOUND && compat && *compat && lpFileName) {
+    if (!rc && (savedError == ERROR_PATH_NOT_FOUND || savedError == ERROR_FILE_NOT_FOUND) && lpFileName) {   /* 281/285: no compat guard, only reached on failure; 285: umlaut file name (error 2) too */
         size_t pathLen = strlen(lpFileName);
         char *cp850Path = (char *)malloc(pathLen + 1);
         int converted = 0;
@@ -943,6 +1267,7 @@ BOOL WIN32API SetFileAttributesA(LPCSTR lpFileName, DWORD dwFileAttributes)
             free(cp850Path);
         }
     }
+    if (!rc) OdinTrace("ATTR280-FAIL", lpFileName, savedError, origAttrs281);
     if (compat && *compat) {
         OdinTrace("O95-SetAttrA", lpFileName, dwFileAttributes, (DWORD)rc);
         if (!rc) OdinTrace("O95-SetAttrA-FAIL", lpFileName, savedError, 0);

@@ -1,0 +1,23 @@
+## @file
+# GDIPLUS library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,gdiplus)
+
+DLLS               += gdiplus
+gdiplus_TEMPLATE   = OdinSimpleDLL
+
+gdiplus_SOURCES    = \
+    gdiplus.cpp \
+    gdiplusrsrc.orc \
+    gdiplus.def
+
+gdiplus_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/gdi32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

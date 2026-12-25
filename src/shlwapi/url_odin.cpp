@@ -61,31 +61,9 @@ ODINDEBUGCHANNEL(SHLWAPI-URL)
  * Author    : Patrick Haller [Tue, 2000/04/25 02:02]
  *****************************************************************************/
 
-ODINFUNCTION4(HRESULT,UrlCreateFromPathA,
-              LPCSTR, pszPath,
-              LPSTR,  pszUrl,
-              LPDWORD,pcchUrl,
-              DWORD,  dwReserved)
-{
-  dprintf(("not implemented."));
-
-  return S_FALSE;
-}
+/* Patch 669: UrlCreateFromPathA/W now in url.c */
 
 
-/**
- * @status      stub
- */
-ODINFUNCTION4(HRESULT,UrlCreateFromPathW,
-              LPCWSTR,pszPath,
-              LPWSTR, pszUrl,
-              LPDWORD,pcchUrl,
-              DWORD,  dwReserved)
-{
-  dprintf(("not implemented."));
-
-  return S_FALSE;
-}
 
 
 

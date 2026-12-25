@@ -673,6 +673,19 @@ static BOOL create_default_icon( const char *filename )
 }
 #endif //__WIN32OS2__
 
+/* Patch 289: Diagnose IShellLink::Save (MSI Warnung 1909). OdinTraceExt gibt den Tag als Text aus. */
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+static void SL289(const char *tag, const char *s, DWORD a, DWORD b)
+{
+    char buf[300];
+    int n = 0;
+    while(tag[n] && n < 40) { buf[n] = tag[n]; n++; }
+    buf[n++] = ' ';
+    while(s && *s && n < 290) buf[n++] = *s++;
+    buf[n] = 0;
+    OdinTraceExt(buf, a, b);
+}
+
 /* extract an icon from an exe or icon file; helper for IPersistFile_fnSave */
 #ifdef __WIN32OS2__
 static char *extract_icon( const char *path, char *filename, int index)
@@ -694,6 +707,98 @@ static char *extract_icon( const char *path, int index)
 #endif
 
 
+#ifdef __WIN32OS2__
+/* 295: MSI creates "advertised" shortcuts: the path is a darwin descriptor
+ * "::{9db1186f-40df-11d1-aa8c-00c04fb67863}:<descriptor>". Windows resolves it
+ * through MSI when the shortcut is started. The WPS object needs a real program,
+ * so ask msi.dll for the key file of the component (MSI warning 1909). */
+typedef UINT (WINAPI *PFN_MsiDecomposeDescriptorA)(LPCSTR, LPSTR, LPSTR, LPSTR, DWORD *);
+typedef INT  (WINAPI *PFN_MsiGetComponentPathA)(LPCSTR, LPCSTR, LPSTR, DWORD *);
+
+/* 308: product, feature and component of the last descriptor that could not
+ * be resolved because the feature is not installed locally (advertised) */
+static char g308Product[40], g308Feature[40], g308Component[40];
+BOOL WIN32API ODIN_QueryLoaders(LPSTR pszPECmdLoader, INT cchPECmdLoader,
+                                LPSTR pszPEGUILoader, INT cchPEGUILoader,
+                                LPSTR pszNELoader, INT cchNELoader);
+
+static BOOL SL295_ResolveDarwin(const char *path, char *out, DWORD cbOut)
+{
+    static const char szPrefix[] = "::{9db1186f-40df-11d1-aa8c-00c04fb67863}:";
+    char szProduct[40], szFeature[40], szComponent[40];
+    char szDesc[MAX_PATH], *pEnd;
+    int  i;
+    PFN_MsiDecomposeDescriptorA pfnDecompose;
+    PFN_MsiGetComponentPathA    pfnGetPath;
+    HMODULE hMsi;
+    DWORD   used = 0, len;
+    UINT    rc;
+    INT     state = -99;
+    BOOL    fOk = FALSE;
+
+    if(!path || strncasecmp(path, szPrefix, sizeof(szPrefix) - 1)) return FALSE;
+    /* 296: MSI appends more parts ("::{9db1186e-...}:..."); trace the whole
+     * string in pieces and keep only the descriptor itself */
+    for(i = 0; i < (int)strlen(path) && i < 400; i += 48) {
+        char piece[49];
+        lstrcpynA(piece, path + i, sizeof(piece));
+        SL289("SL296-path", piece, i, 0);
+    }
+    /* 297: layout is "::{9db1186f-...}:{ProductCode}::{9db1186e-...}:<descriptor>::",
+     * the descriptor (compressed product, feature, '>' or '<', compressed
+     * component) is in the {9db1186e} part */
+    {
+        static const char szDescPrefix[] = "::{9db1186e-40df-11d1-aa8c-00c04fb67863}:";
+        const char *q;
+        for(q = path; *q; q++)
+            if(!strncasecmp(q, szDescPrefix, sizeof(szDescPrefix) - 1)) break;
+        if(*q) q += sizeof(szDescPrefix) - 1;
+        else   q = path + sizeof(szPrefix) - 1;
+        lstrcpynA(szDesc, q, sizeof(szDesc));
+    }
+    pEnd = strstr(szDesc, "::");
+    if(pEnd) *pEnd = 0;
+    SL289("SL297-desc", szDesc, 0, 0);
+    hMsi = LoadLibraryA("MSI.DLL");
+    if(!hMsi) { SL289("SL295-nomsi", path, GetLastError(), 0); return FALSE; }
+    pfnDecompose = (PFN_MsiDecomposeDescriptorA)GetProcAddress(hMsi, "MsiDecomposeDescriptorA");
+    pfnGetPath   = (PFN_MsiGetComponentPathA)GetProcAddress(hMsi, "MsiGetComponentPathA");
+    if(pfnDecompose && pfnGetPath) {
+        szProduct[0] = szFeature[0] = szComponent[0] = 0;
+        rc = pfnDecompose(szDesc, szProduct, szFeature, szComponent, &used);
+        /* full form "{product}feature>{component}" by hand if msi.dll refuses it */
+        if(rc != ERROR_SUCCESS && szDesc[0] == '{' && strlen(szDesc) > 38 && szDesc[37] == '}') {
+            char *sep = strpbrk(szDesc + 38, "<>");
+            if(sep && sep[1] == '{' && strlen(sep + 1) >= 38 && sep - (szDesc + 38) < (int)sizeof(szFeature)) {
+                lstrcpynA(szProduct, szDesc, 39);
+                lstrcpynA(szFeature, szDesc + 38, (int)(sep - (szDesc + 38)) + 1);
+                lstrcpynA(szComponent, sep + 1, 39);
+                rc = ERROR_SUCCESS;
+            }
+        }
+        SL289("SL295-decompose", szComponent, rc, used);
+        SL289("SL296-product", szProduct, 0, 0);
+        if(rc == ERROR_SUCCESS && szComponent[0]) {
+            len   = cbOut;
+            out[0] = 0;
+            state = pfnGetPath(szProduct, szComponent, out, &len);
+            /* INSTALLSTATE_LOCAL 3, INSTALLSTATE_SOURCE 4 */
+            if((state == 3 || state == 4) && out[0] && GetFileAttributesA(out) != (DWORD)-1)
+                fOk = TRUE;
+        }
+    }
+    g308Product[0] = g308Feature[0] = g308Component[0] = 0;
+    if(!fOk && szProduct[0] == '{' && szComponent[0] == '{' && szFeature[0]) {
+        lstrcpynA(g308Product, szProduct, sizeof(g308Product));
+        lstrcpynA(g308Feature, szFeature, sizeof(g308Feature));
+        lstrcpynA(g308Component, szComponent, sizeof(g308Component));
+    }
+    SL289("SL295-resolved", fOk ? out : szProduct, (DWORD)state, fOk);
+    FreeLibrary(hMsi);
+    return fOk;
+}
+#endif
+
 static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFileName, BOOL fRemember)
 {
     HRESULT ret = NOERROR;
@@ -708,6 +813,9 @@ static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFile
     HKEY hkey;
 #ifdef __WIN32OS2__
     char *tmp, szAppName[MAX_PATH];
+    char *pszArgs308 = NULL;
+    BOOL  fArgs308 = FALSE, fResolved308 = FALSE;
+    BOOL  fFileOnly718 = TRUE;
 #endif
 
     _ICOM_THIS_From_IPersistFile(IShellLinkImpl, iface);
@@ -715,11 +823,16 @@ static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFile
     TRACE("(%p)->(%s)\n",This,debugstr_w(pszFileName));
 
     if (!pszFileName || !This->sPath)
+    {
+        SL289("SL289-early-unknown", This->sPath ? "path ok" : "sPath NULL", (DWORD)pszFileName, 0);
         return ERROR_UNKNOWN;
+    }
 
     /* check if ShellLinker configured */
 #ifdef __WIN32OS2__
     dprintf(("IPersistFile_fnSave %ls", pszFileName));
+    SL289("SL289-save-path", This->sPath ? This->sPath : "(null)", (DWORD)pszFileName, 0);
+    SL289("SL289-save-ico", This->sIcoPath ? This->sIcoPath : "(null)", This->iIcoNdx, 0);
     filename = link_name = NULL;
     bDesktop = 0;
 
@@ -756,6 +869,34 @@ static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFile
     link_name = strrchr(filename, '\\');
     if(link_name) 
     {
+        /* 718: only the desktop and the start menu of all users still get a
+         * WPS object. A shortcut in any other directory (e.g. the Office
+         * shortcut bar) is a plain file on Windows as well; it does not
+         * belong on the desktop. */
+        if (SHGetSpecialFolderPathA( 0, buffer, CSIDL_COMMON_DESKTOPDIRECTORY, FALSE ) &&
+            buffer[0] && !strncasecmp( filename, buffer, strlen(buffer) ))
+            fFileOnly718 = FALSE;
+        if (SHGetSpecialFolderPathA( 0, buffer, CSIDL_COMMON_STARTMENU, FALSE ) &&
+            buffer[0] && !strncasecmp( filename, buffer, strlen(buffer) ))
+            fFileOnly718 = FALSE;
+
+        if (fFileOnly718)
+        {
+            static const char szHead718[] = "ODIN_SHELLLINK:";
+            DWORD  cb718;
+            HANDLE h718 = CreateFileA( filename, GENERIC_WRITE, 0, NULL,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0 );
+            SL289("SL718-fileonly", filename, (DWORD)h718, 0);
+            if (h718 == INVALID_HANDLE_VALUE)
+            {
+                ret = E_ACCESSDENIED;
+                goto done;
+            }
+            WriteFile( h718, szHead718, sizeof(szHead718) - 1, &cb718, NULL );
+            WriteFile( h718, This->sPath, strlen(This->sPath), &cb718, NULL );
+            CloseHandle( h718 );
+            goto done;
+        }
         bDesktop = TRUE;
         goto found;
     }
@@ -764,6 +905,7 @@ static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFile
 
  found:
 
+    SL289("SL289-found", filename, bDesktop, 0);
     icon_name = HEAP_strdupA( GetProcessHeap(), 0, filename );
     strupr(icon_name);
     tmp = strstr(icon_name, ".LNK");
@@ -777,22 +919,63 @@ static HRESULT WINAPI IPersistFile_fnSave(IPersistFile* iface, LPCOLESTR pszFile
     /* extract the icon */
     if (!extract_icon( This->sIcoPath && strlen(This->sIcoPath) ? 
                        This->sIcoPath : This->sPath,
-                       icon_name, This->iIcoNdx)) goto done;
-
-    if(SearchPathA( NULL, This->sPath, ".exe", sizeof(szAppName), szAppName, NULL) == NULL) 
+                       icon_name, This->iIcoNdx))
     {
-        ret = E_INVALIDARG;
+        SL289("SL289-noicon", icon_name, 0, 0);
         goto done;
     }
 
-    if(OSLibWinCreateObject(szAppName, This->sArgs, This->sWorkDir, filename,
+    pszArgs308 = This->sArgs;
+    fResolved308 = SL295_ResolveDarwin(This->sPath, szAppName, sizeof(szAppName));
+    if(!fResolved308 && g308Component[0])
+    {
+        /* 308: advertised shortcut, feature not installed yet ("install on
+         * first use"). Like Windows, the shortcut starts MSI, which installs
+         * the feature, and then the program: MSILNCH.EXE next to PE.EXE
+         * calls MsiProvideComponent. */
+        char *bs;
+        szAppName[0] = 0;
+        ODIN_QueryLoaders(NULL, 0, szAppName, sizeof(szAppName), NULL, 0);
+        bs = strrchr(szAppName, '\\');
+        if(bs && (bs - szAppName) + 13 < (int)sizeof(szAppName)) {
+            strcpy(bs + 1, "MSILNCH.EXE");
+            if(GetFileAttributesA(szAppName) != (DWORD)-1) {
+                int cb = 3 * 40 + 8 + (This->sArgs ? strlen(This->sArgs) : 0);
+                pszArgs308 = HeapAlloc(GetProcessHeap(), 0, cb);
+                if(pszArgs308) {
+                    sprintf(pszArgs308, "%s %s %s%s%s", g308Product, g308Feature, g308Component,
+                            (This->sArgs && *This->sArgs) ? " " : "",
+                            This->sArgs ? This->sArgs : "");
+                    fArgs308 = TRUE;
+                    SL289("SL308-advertised", pszArgs308, 0, 0);
+                    goto have_app308;
+                }
+                pszArgs308 = This->sArgs;
+            }
+            else SL289("SL308-nolauncher", szAppName, 0, 0);
+        }
+    }
+    if(!fResolved308 &&
+       SearchPathA( NULL, This->sPath, ".exe", sizeof(szAppName), szAppName, NULL) == NULL) 
+    {
+        SL289("SL289-searchpath-fail", This->sPath, GetLastError(), 0);
+        ret = E_INVALIDARG;
+        goto done;
+    }
+have_app308:
+    SL289("SL289-app", szAppName, 0, 0);
+
+    if(OSLibWinCreateObject(szAppName, pszArgs308, This->sWorkDir, filename,
                             This->sDescription, icon_name,
                             This->iIcoNdx, bDesktop) == FALSE) 
     {
         ret = E_ACCESSDENIED;
     }
+    SL289("SL289-createobject", filename, ret, bDesktop);
    
  done:
+    SL289("SL289-ret", filename ? filename : "(null)", (DWORD)ret, 0);
+    if(fArgs308 && pszArgs308) HeapFree( GetProcessHeap(), 0, pszArgs308 );
     if(shell_link_app) HeapFree( GetProcessHeap(), 0, shell_link_app );
     if(filename) HeapFree( GetProcessHeap(), 0, filename );
     if(icon_name) HeapFree( GetProcessHeap(), 0, icon_name );

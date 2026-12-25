@@ -10,7 +10,7 @@ EXPORTS
     CreateAsyncBindCtx = "_CreateAsyncBindCtx@16"               @3
 ;    CreateBindProtocol                 @4
 ;    CreateFormatEnumerator             @5
-    CreateURLMoniker        = _CreateURLMoniker       @6
+    CreateURLMoniker        = "_CreateURLMoniker@12"  @6
     DllCanUnloadNow     = "_URLMON_DllCanUnloadNow@0" @7
     DllGetClassObject       = "_URLMON_DllGetClassObject@12"  @8
     DllRegisterServer       = "_URLMON_DllRegisterServer@0" @9
@@ -34,7 +34,7 @@ EXPORTS
 ;    RegisterFormatEnumerator               @27
 ;    RegisterMediaTypeClass             @28
 ;    RegisterMediaTypes                 @29
-;    RevokeBindStatusCallback               @30
+     RevokeBindStatusCallback = "_RevokeBindStatusCallback@8"  @30
 ;    RevokeFormatEnumerator             @31
 ;    URLDownloadA                   @32
 ;    URLDownloadToCacheFileA                @33

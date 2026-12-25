@@ -19,6 +19,8 @@
 #include <os2sel.h>
 
 #include <os2win.h>
+#include "paint338.h"
+
 #include <misc.h>
 #include "win32wbase.h"
 #include <win.h>
@@ -139,12 +141,14 @@ static LRESULT call_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     if (unicode)
     {
         if (!(winproc = (WNDPROC)GetWindowLongW( hwnd, GWL_WNDPROC ))) return 0;
-        result = CallWindowProcW( winproc, hwnd, msg, wparam, lparam );
+        { Paint338Scope slow339("S339", 0x80030000UL | (msg & 0xffff));
+        result = CallWindowProcW( winproc, hwnd, msg, wparam, lparam ); }
     }
     else
     {
         if (!(winproc = (WNDPROC)GetWindowLongA( hwnd, GWL_WNDPROC ))) return 0;
-        result = CallWindowProcA( winproc, hwnd, msg, wparam, lparam );
+        { Paint338Scope slow339("S339", 0x80030000UL | (msg & 0xffff));
+        result = CallWindowProcA( winproc, hwnd, msg, wparam, lparam ); }
     }
 #ifdef __WIN32OS2__
     //hittest caching
@@ -202,14 +206,16 @@ LRESULT WINAPI SendMessageTimeoutW( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     if (dest_tid == GetCurrentThreadId())
     {
-        result = call_window_proc( hwnd, msg, wparam, lparam, TRUE );
+        { Paint338Scope slow339("S339", 0x80010000UL | (msg & 0xffff));
+        result = call_window_proc( hwnd, msg, wparam, lparam, TRUE ); }
         ret = 1;
     }
     else
     {
         //otherwise use WinSendMsg to send it to the right process/thread
         dprintf(("SendMessages (inter-process/thread) %x %x %x %x", Win32ToOS2Handle(hwnd), msg, wparam, lparam));
-        result = OSLibSendMessage(hwnd, Win32ToOS2Handle(hwnd), msg, wparam, lparam, TRUE);
+        { Paint338Scope slow339("S339", 0x80020000UL | (msg & 0xffff));
+        result = OSLibSendMessage(hwnd, Win32ToOS2Handle(hwnd), msg, wparam, lparam, TRUE); }
         ret = 1;
     }
 
@@ -247,35 +253,81 @@ LRESULT WINAPI SendMessageTimeoutA( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     if (dest_tid == GetCurrentThreadId())
     {
-        result = call_window_proc( hwnd, msg, wparam, lparam, FALSE );
+        { Paint338Scope slow339("S339", 0x80010000UL | (msg & 0xffff));
+        result = call_window_proc( hwnd, msg, wparam, lparam, FALSE ); }
         ret = 1;
     }
     else
     {
         //otherwise use WinSendMsg to send it to the right process/thread
         dprintf(("SendMessages (inter-process/thread) %x %x %x %x", Win32ToOS2Handle(hwnd), msg, wparam, lparam));
-        result = OSLibSendMessage(hwnd, Win32ToOS2Handle(hwnd), msg, wparam, lparam, FALSE);
+        { Paint338Scope slow339("S339", 0x80020000UL | (msg & 0xffff));
+        result = OSLibSendMessage(hwnd, Win32ToOS2Handle(hwnd), msg, wparam, lparam, FALSE); }
         ret = 1;
     }
     if (ret && res_ptr) *res_ptr = result;
     return ret;
 }
 //******************************************************************************
+// Activation diagnostics: log the activation related messages that are sent
+// (WM_ACTIVATE, WM_NCACTIVATE, WM_CHILDACTIVATE, WM_MDI*, WM_DESTROY) with
+// their parameters and results, so that activation order problems (Paint Shop
+// Pro keeps a stale "active document" pointer) can be followed in the log.
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+static int sndActBudget = 4000;
+static BOOL SndActInteresting(UINT msg)
+{
+    /* Win32 numbers on purpose: in this file some WM_ names may be the PM ones */
+    switch(msg) {
+    case 0x0006: /* WM_ACTIVATE      */
+    case 0x0086: /* WM_NCACTIVATE    */
+    case 0x0022: /* WM_CHILDACTIVATE */
+    case 0x0002: /* WM_DESTROY       */
+    case 0x0222: /* WM_MDIACTIVATE   */
+    case 0x0229: /* WM_MDIGETACTIVATE*/
+    case 0x0221: /* WM_MDIDESTROY    */
+    case 0x0224: /* WM_MDINEXT       */
+    case 0x0230: /* WM_MDISETMENU    */
+        return TRUE;
+    }
+    return FALSE;
+}
+static BOOL SndActPre(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if(sndActBudget <= 0 || !SndActInteresting(msg)) return FALSE;
+    sndActBudget -= 2;
+    OdinTraceExt("SND-act", (DWORD)hwnd, (msg << 16) | ((DWORD)wParam & 0xFFFF));
+    OdinTraceExt("SND-act-lp", (DWORD)lParam, (DWORD)wParam);
+    return TRUE;
+}
+static void SndActPost(BOOL fTraced, HWND hwnd, UINT msg, LRESULT res)
+{
+    if(!fTraced || (msg != 0x0229 && msg != 0x0086)) return;
+    OdinTraceExt("SND-act-res", (DWORD)hwnd, (DWORD)res);
+}
+//******************************************************************************
 //******************************************************************************
 LRESULT WIN32API SendMessageA(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    Paint338Scope paint338("P338A");
     LRESULT res = 0;
     DebugPrintMessage(hwnd, msg, wParam, lParam, FALSE, FALSE);
+    BOOL fActTraced = SndActPre(hwnd, msg, wParam, lParam);
     SendMessageTimeoutA(hwnd, msg, wParam, lParam, SMTO_NORMAL, INFINITE, (LPDWORD)&res);
+    SndActPost(fActTraced, hwnd, msg, res);
     return res;
 }
 //******************************************************************************
 //******************************************************************************
 LRESULT WIN32API SendMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    Paint338Scope paint338("P338A");
     LRESULT res = 0;
     DebugPrintMessage(hwnd, msg, wParam, lParam, TRUE, FALSE);
+    BOOL fActTraced = SndActPre(hwnd, msg, wParam, lParam);
     SendMessageTimeoutW(hwnd, msg, wParam, lParam, SMTO_NORMAL, INFINITE, (LPDWORD)&res);
+    SndActPost(fActTraced, hwnd, msg, res);
     return res;
 }
 //******************************************************************************

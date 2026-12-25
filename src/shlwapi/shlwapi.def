@@ -233,7 +233,7 @@ EXPORTS
                              "_SHLWAPI_215@12"                    @215 NONAME
                              "_SHLWAPI_217@12"                    @217 NONAME
                              "_SHLWAPI_218@16"                    @218 NONAME
-                             "_SHLWAPI_219@16"                    @219 NONAME
+    QISearch               = "_SHLWAPI_219@16"                    @219
 
                              "_SHLWAPI_222@4"                     @222 NONAME
                              "_SHLWAPI_223@4"                     @223 NONAME
@@ -306,6 +306,7 @@ EXPORTS
                              "_SHLWAPI_350@8"                     @350 NONAME
                              "_SHLWAPI_351@16"                    @351 NONAME
                              "_SHLWAPI_352@16"                    @352 NONAME
+                             "_SHLWAPI_354@16"                    @354 NONAME
                              "_SHLWAPI_356@12"                    @356 NONAME
                              "_SHLWAPI_357@20"                    @357 NONAME
                              "_SHLWAPI_358@24"                    @358 NONAME

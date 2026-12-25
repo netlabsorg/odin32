@@ -74,6 +74,16 @@ extern "C" VOID WIN32API OdinFSArmExt(DWORD on);
 #include "dbglocal.h"
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
+
+/* patch 649: lParam of WM_MOVE is the position of the client area on the screen, for a child window that in the
+ * client area of its parent. rectClient alone is the distance to the own frame: Qt 4 keeps the position from
+ * WM_MOVE, took every window for one in the corner of the screen, opened lists there and missed all clicks on
+ * buttons, tabs and menus. rectWindow is relative to the parent (or the screen), see WINPOS_GetWinOffset. */
+#define MOVEPOS649  MAKELONG(rectWindow.left + rectClient.left, rectWindow.top + rectClient.top)
+
 /* bits in the dwKeyData */
 #define KEYDATA_ALT         0x2000
 #define KEYDATA_PREVSTATE   0x4000
@@ -119,6 +129,7 @@ void Win32BaseWindow::Init()
   fParentDC        = FALSE;
   fComingToTop     = FALSE;
   fMinMaxChange    = FALSE;
+  fVisRedrawLock   = FALSE;
   fPMUpdateRegionChanged = FALSE;
   fEraseBkgndFlag  = TRUE;
   fIsDragDropActive= FALSE;
@@ -319,7 +330,8 @@ BOOL Win32BaseWindow::IsWindowUnicode()
 //******************************************************************************
 BOOL Win32BaseWindow::CreateWindowExA(CREATESTRUCTA *cs, ATOM classAtom)
 {
- char  buffer[256];
+ union { char a[256]; WCHAR w[256]; } classBuffer;  // ANSI or Unicode class name
+ char *buffer = classBuffer.a;
 
 #ifdef DEBUG
     PrintWindowStyle(cs->style, cs->dwExStyle);
@@ -371,7 +383,7 @@ BOOL Win32BaseWindow::CreateWindowExA(CREATESTRUCTA *cs, ATOM classAtom)
     windowClass = Win32WndClass::FindClass(cs->hInstance, (LPSTR)classAtom);
     if (!windowClass)
     {
-        GlobalGetAtomNameA( classAtom, buffer, sizeof(buffer) );
+        GlobalGetAtomNameA( classAtom, buffer, sizeof(classBuffer.a) );
         dprintf(("Bad class '%s'", buffer ));
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -392,10 +404,10 @@ BOOL Win32BaseWindow::CreateWindowExA(CREATESTRUCTA *cs, ATOM classAtom)
      */
     if (!HIWORD(cs->lpszClass) ) {
         if (isUnicode) {
-                GlobalGetAtomNameW( classAtom, (LPWSTR)buffer, sizeof(buffer) );
+                GlobalGetAtomNameW( classAtom, classBuffer.w, sizeof(classBuffer.w)/sizeof(WCHAR) );
         }
         else {
-                GlobalGetAtomNameA( classAtom, buffer, sizeof(buffer) );
+                GlobalGetAtomNameA( classAtom, buffer, sizeof(classBuffer.a) );
         }
         cs->lpszClass = buffer;
     }
@@ -530,6 +542,14 @@ BOOL Win32BaseWindow::CreateWindowExA(CREATESTRUCTA *cs, ATOM classAtom)
     }
     OSLibWinSetVisibleRegionNotify(OS2Hwnd, TRUE);
     state = STATE_CREATED;
+    {   //diagnostics (ODIN_TRACE): popup windows = Chromium menus, tooltips, bubbles
+        static int cntPopup = 0;
+        if((dwStyle & WS_POPUP) && cntPopup++ < 300) {
+            OdinTraceExt("UI-popup-create", (DWORD)getWindowHandle(), dwStyle);
+            OdinTraceExt("UI-popup-create-ex", dwExStyle, (DWORD)(owner ? owner->getWindowHandle() : 0));
+            OdinTraceExt("UI-popup-create-pos", ((DWORD)(WORD)cs->x << 16) | (WORD)cs->y, ((DWORD)(WORD)cs->cx << 16) | (WORD)cs->cy);
+        }
+    }
     SetLastError(0);
     return TRUE;
 }
@@ -709,6 +729,13 @@ if (!cs->hMenu) cs->hMenu = LoadMenuA(windowClass->getInstance(),"MYAPP");
     if ((cs->style & WS_THICKFRAME) || !(cs->style & (WS_POPUP | WS_CHILD)))
     {
         GetMinMaxInfo(&maxSize, &maxPos, &minTrack, &maxTrack);
+        {   //diagnostics (ODIN_TRACE): requested vs. allowed window size at creation
+            static int cntCs = 0;
+            if(cntCs++ < 30) {
+                OdinTraceExt("UI-create-cs", ((DWORD)(WORD)cs->x << 16) | (WORD)cs->y, ((DWORD)(WORD)cs->cx << 16) | (WORD)cs->cy);
+                OdinTraceExt("UI-create-max", ((DWORD)(WORD)maxSize.x << 16) | (WORD)maxSize.y, ((DWORD)(WORD)maxPos.x << 16) | (WORD)maxPos.y);
+            }
+        }
         if (maxSize.x < cs->cx) cs->cx = maxSize.x;
         if (maxSize.y < cs->cy) cs->cy = maxSize.y;
         if (cs->cx < minTrack.x) cs->cx = minTrack.x;
@@ -784,7 +811,7 @@ if (!cs->hMenu) cs->hMenu = LoadMenuA(windowClass->getInstance(),"MYAPP");
                     dprintf(("Createwindow: WM_SIZE destroyed window"));
                     goto end;
                 }
-                SendMessageA(getWindowHandle(), WM_MOVE,0,MAKELONG(rectClient.left,rectClient.top));
+                SendMessageA(getWindowHandle(), WM_MOVE, 0, MOVEPOS649);
                 if(!::IsWindow(hwnd))
                 {
                     dprintf(("Createwindow: WM_MOVE destroyed window"));
@@ -853,7 +880,11 @@ ULONG Win32BaseWindow::MsgQuit()
 //******************************************************************************
 ULONG Win32BaseWindow::MsgClose()
 {
-  return SendMessageA(getWindowHandle(), WM_CLOSE,0,0);
+  ULONG rc;
+  OdinTraceExt("CLS205-close", (DWORD)getWindowHandle(), (DWORD)getStyle());
+  rc = SendMessageA(getWindowHandle(), WM_CLOSE,0,0);
+  OdinTraceExt("CLS205-close-ret", (DWORD)getWindowHandle(), (DWORD)rc);
+  return rc;
 }
 //******************************************************************************
 //******************************************************************************
@@ -864,6 +895,7 @@ ULONG Win32BaseWindow::MsgDestroy()
  HWND hwnd = getWindowHandle();
 
     state = STATE_DESTROYED;
+    OdinTraceExt("CLS205-destroy", (DWORD)hwnd, (DWORD)fDestroyWindowCalled);
 
     if(fDestroyWindowCalled == FALSE)
     {//this window was destroyed because DestroyWindow was called for its parent
@@ -887,6 +919,45 @@ ULONG Win32BaseWindow::MsgDestroy()
     if(::IsWindow(hwnd) == FALSE) {
         //object already destroyed, so return immediately
         return 1;
+    }
+
+    //patch 273: Windows sends WM_NCDESTROY to a window only after all its children
+    //are gone (parent WM_DESTROY, children WM_DESTROY/WM_NCDESTROY, parent
+    //WM_NCDESTROY). PM destroys the children after our WM_NCDESTROY, so a parent
+    //that frees its bookkeeping there (the Office 2000 setup key dialog, MSIHND.DLL)
+    //crashed in the subclass proc of its last child. Switchable with ODIN_DESTROYORDER=1.
+    {
+        static int fChildFirst = -1;
+        if(fChildFirst < 0) {
+            const char *szEnv = getenv("ODIN_DESTROYORDER");
+            fChildFirst = !(szEnv && szEnv[0] == '0'); //patch 317: default on
+        }
+        if(fChildFirst && getFirstChild() != NULL) {
+            HWND ahwndChild[64];
+            int  nChild = 0, i;
+            Win32BaseWindow *child;
+
+            for(child = (Win32BaseWindow *)getFirstChild(); child && nChild < 64;
+                child = (Win32BaseWindow *)child->getNextChild())
+            {
+                if(!child->IsWindowDestroyed())
+                    ahwndChild[nChild++] = child->getWindowHandle();
+            }
+            for(i = 0; i < nChild; i++) {
+                Win32BaseWindow *c = GetWindowFromHandle(ahwndChild[i]);
+                if(c) {
+                    HWND hwndOS2 = c->getOS2FrameWindowHandle();
+                    BOOL fAlive = !c->IsWindowDestroyed();
+                    RELEASE_WNDOBJ(c);
+                    if(fAlive && hwndOS2) {
+                        OdinTraceExt("DST273-child", (DWORD)hwnd, (DWORD)ahwndChild[i]);
+                        OSLibWinDestroyWindow(hwndOS2);
+                    }
+                }
+            }
+            if(::IsWindow(hwnd) == FALSE)
+                return 1;
+        }
     }
 
     if (win32wndproc)
@@ -1054,10 +1125,12 @@ ULONG Win32BaseWindow::DispatchMsgW(MSG *msg)
 }
 //******************************************************************************
 //******************************************************************************
+HWND hwndOdinLastFocus = 0;      //last window that got WM_SETFOCUS (GetFocus fallback)
 ULONG Win32BaseWindow::MsgSetFocus(HWND hwnd)
 {
     //Notify that focus has changed (necessary for SetFocus(0) handling)
     SetFocusChanged();
+    hwndOdinLastFocus = getWindowHandle();
 
     //SvL: Don't send WM_(NC)ACTIVATE messages when the window is being destroyed
     if(fDestroyWindowCalled) {
@@ -1131,6 +1204,8 @@ ULONG Win32BaseWindow::MsgButton(MSG *msg)
     {
         HWND hwndTop;
 
+        OSLibWinTopDiag549(TRUE);       //patch 549
+
         /* Activate the window if needed */
         hwndTop = GetTopParent();
 
@@ -1162,6 +1237,15 @@ ULONG Win32BaseWindow::MsgButton(MSG *msg)
                 }
             }
         }
+        if(hwndTop && !eatMsg && !(::GetWindowLongW(hwndTop, GWL_EXSTYLE) & 0x08000000 /*WS_EX_NOACTIVATE*/))
+        {
+            //Patch 551
+            Win32BaseWindow *top551 = Win32BaseWindow::GetWindowFromHandle(hwndTop);
+            if(top551) {
+                OSLibWinRaiseOnClick(top551->getOS2FrameWindowHandle());
+                RELEASE_WNDOBJ(top551);
+            }
+        }
     }
 
     SendMessageA(getWindowHandle(),WM_SETCURSOR, getWindowHandle(), MAKELONG(lastHitTestVal, msg->message));
@@ -1170,12 +1254,21 @@ ULONG Win32BaseWindow::MsgButton(MSG *msg)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" BOOL UlwRepaintCached(ULONG hwnd);
+extern "C" VOID UlwForgetFill(ULONG hwnd);
+extern "C" BOOL UlwRestoreScreenRect(LONG left, LONG top, LONG right, LONG bottom, ULONG hwndSkip);   // defined in window.cpp inside extern "C"
+//******************************************************************************
 ULONG Win32BaseWindow::MsgPaint(ULONG tmp, ULONG select)
 {
     if (select && IsWindowIconic())
         return SendMessageA(getWindowHandle(),WM_PAINTICON, 1, 0);
-    else
+    else {
+        //layered window (Chromium): PM keeps no image of what a closed popup covered,
+        //put the last UpdateLayeredWindow bitmap back first (app may paint over it)
+        if(getExStyle() & WS_EX_LAYERED)
+            UlwRepaintCached((ULONG)getWindowHandle());
         return SendMessageA(getWindowHandle(),WM_PAINT, 0, 0);
+    }
 }
 //******************************************************************************
 //
@@ -1261,6 +1354,7 @@ ULONG Win32BaseWindow::MsgEraseBackGround(HDC hdc)
 //******************************************************************************
 ULONG Win32BaseWindow::MsgMouseMove(MSG *msg)
 {
+    OSLibWinTopDiag549(FALSE);          //patch 549
     //TODO: hiword should be 0 if window enters menu mode (SDK docs)
     //SDK: WM_SETCURSOR is not sent if the mouse is captured
     if(GetCapture() == 0) {
@@ -1284,6 +1378,7 @@ ULONG Win32BaseWindow::MsgChar(MSG *msg)
             charA = msg->wParam;
             MultiByteToWideChar(CP_ACP, 0, &charA, 1, &charW, 1);
             msg->wParam= charW;
+            if((UCHAR)charA >= 0x80) OdinTraceExt("UML257-disp", (UCHAR)charA, charW);
             dprintf(("MsgChar: Convert to Unicode src=%x res=%x", charA, charW));
         }
         return DispatchMsgW(msg);
@@ -1401,6 +1496,19 @@ ULONG Win32BaseWindow::MsgFormatFrame(WINDOWPOS *lpWndPos)
       rectOS2.xRight  = rect.right;
       rectOS2.yBottom = height - rect.top;
       rectOS2.yTop    = height - rect.bottom;
+
+      //Windows that draw their own caption (Chromium/Supermium) answer
+      //WM_NCCALCSIZE with a client area that covers the caption. The PM frame
+      //controls would then lie on top of the application's own caption buttons
+      //(clicks go to them, not to the app) and flash up on every frame change.
+      //-> keep them hidden in that case.
+      if(!(dwStyle & WS_MINIMIZE) && rectClient.top < GetSystemMetrics(SM_CYCAPTION))
+      {
+          dprintf(("MsgFormatFrame: client covers caption (top %d) -> hide PM frame controls", rectClient.top));
+          OSLibWinShowFrameControls(getOS2FrameWindowHandle(), FALSE);
+          return rc;
+      }
+      OSLibWinShowFrameControls(getOS2FrameWindowHandle(), TRUE);
 
       //@@PF Disable close button as well when needed by application
       OSLibChangeCloseButtonState(getOS2FrameWindowHandle(), fCloseButton);
@@ -1643,9 +1751,16 @@ LRESULT Win32BaseWindow::DefWindowProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
         dprintf(("WM_SETTEXT of %x to %s\n", Win32Hwnd, lParam));
         if ((dwStyle & WS_CAPTION) == WS_CAPTION)
         {
-            HandleNCPaint((HRGN)1);
+            //Like Windows: no caption repaint while the window is invisible or
+            //redraw-locked (Chromium clears WS_VISIBLE around DefWindowProc(WM_SETTEXT)
+            //and draws its own caption; painting ours makes the frame flash).
+            if (dwStyle & WS_VISIBLE)
+                HandleNCPaint((HRGN)1);
             if(hTaskList) {
-                OSLibWinChangeTaskList(hTaskList, OS2HwndFrame, getWindowNameA(), (getStyle() & WS_VISIBLE) ? 1 : 0);
+                //during a WS_VISIBLE redraw lock the window is still on screen:
+                //keep the switch list entry visible
+                OSLibWinChangeTaskList(hTaskList, OS2HwndFrame, getWindowNameA(),
+                                       ((getStyle() & WS_VISIBLE) || fVisRedrawLock) ? 1 : 0);
             }
             if(fOS2Look) {
                 OSLibWinSetTitleBarText(OS2HwndFrame, getWindowNameA());
@@ -1660,6 +1775,7 @@ LRESULT Win32BaseWindow::DefWindowProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
         if (wParam)
         {
             setStyle(getStyle() | WS_VISIBLE);
+            fVisRedrawLock = FALSE;
             dprintf(("Enable window update for %x", getWindowHandle()));
             OSLibWinEnableWindowUpdate(OS2HwndFrame, OS2Hwnd, TRUE);
         }
@@ -1790,7 +1906,7 @@ LRESULT Win32BaseWindow::DefWindowProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
         //show otherwise
         if (!(wpos->flags & SWP_NOMOVE) && !(wpos->flags & SWP_NOCLIENTMOVE))
         {
-            SendMessageA(getWindowHandle(),WM_MOVE, 0, MAKELONG(rectClient.left,rectClient.top));
+            SendMessageA(getWindowHandle(),WM_MOVE, 0, MOVEPOS649);
         }
         //According to Wine these are always sent, but experiments in Windows NT4, SP6
         //show otherwise
@@ -1828,6 +1944,7 @@ LRESULT Win32BaseWindow::DefWindowProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
             hBrush = windowClass->getBackgroundBrush();
             if (hBrush <= (HBRUSH)(SYSCOLOR_GetLastColor()+1))
                 hBrush = GetSysColorBrush(hBrush-1);
+            else hBrush = SYSCOLOR_CurrentBrush(hBrush);    //patch 743
         }
 
 
@@ -2137,7 +2254,7 @@ LRESULT Win32BaseWindow::DefWindowProcA(UINT Msg, WPARAM wParam, LPARAM lParam)
                 OSLibWinSetIcon(OS2HwndFrame,hIcon);
             }
           }
-          if ((Msg == WM_SETICON) && ((dwStyle & WS_CAPTION) == WS_CAPTION))
+          if ((Msg == WM_SETICON) && ((dwStyle & WS_CAPTION) == WS_CAPTION) && (dwStyle & WS_VISIBLE))
             HandleNCPaint((HRGN)1);
 
           return result;
@@ -2219,9 +2336,16 @@ LRESULT Win32BaseWindow::DefWindowProcW(UINT Msg, WPARAM wParam, LPARAM lParam)
         dprintf(("WM_SETTEXT of %x to %s\n", Win32Hwnd, windowNameA));
         if ((dwStyle & WS_CAPTION) == WS_CAPTION)
         {
-            HandleNCPaint((HRGN)1);
+            //Like Windows: no caption repaint while the window is invisible or
+            //redraw-locked (Chromium clears WS_VISIBLE around DefWindowProc(WM_SETTEXT)
+            //and draws its own caption; painting ours makes the frame flash).
+            if (dwStyle & WS_VISIBLE)
+                HandleNCPaint((HRGN)1);
             if(hTaskList) {
-                OSLibWinChangeTaskList(hTaskList, OS2HwndFrame, getWindowNameA(), (getStyle() & WS_VISIBLE) ? 1 : 0);
+                //during a WS_VISIBLE redraw lock the window is still on screen:
+                //keep the switch list entry visible
+                OSLibWinChangeTaskList(hTaskList, OS2HwndFrame, getWindowNameA(),
+                                       ((getStyle() & WS_VISIBLE) || fVisRedrawLock) ? 1 : 0);
             }
             if(fOS2Look) {
                 OSLibWinSetTitleBarText(OS2HwndFrame, getWindowNameA());
@@ -2334,8 +2458,31 @@ BOOL Win32BaseWindow::ShowWindow(ULONG nCmdShow)
  HWND  hWinAfter;
  BOOL  rc,wasVisible,showFlag;
  RECT  newPos = {0, 0, 0, 0};
+ RECTLOS2 rclOldFrame;
+ BOOL  fHaveOldFrame = FALSE;
 
     dprintf(("ShowWindow %x %x", getWindowHandle(), nCmdShow));
+
+    //A SetWindowLong(WS_VISIBLE) redraw lock (see SetWindowLong) must never
+    //survive a real state change: PM does not repaint what a window uncovers
+    //while its update is disabled (paint remnants after minimize/restore).
+    if(fVisRedrawLock) {
+        fVisRedrawLock = FALSE;
+        OSLibWinEnableWindowUpdate(OS2HwndFrame, OS2Hwnd, TRUE);
+    }
+    //remember what is on screen now, to repaint what gets uncovered
+    if(!(getStyle() & WS_CHILD) && OS2HwndFrame) {
+        fHaveOldFrame = OSLibWinQueryFrameScreenRect(OS2HwndFrame, &rclOldFrame);
+    }
+    if(nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINIMIZED || nCmdShow == SW_SHOWMINNOACTIVE ||
+       nCmdShow == 11 /*SW_FORCEMINIMIZE*/) {
+        /* who minimizes a window (MTM ends up minimized after its intro) */
+        static int cnt = 0;
+        if(cnt++ < 20) {
+            OdinTraceExt("UI-minimize", (DWORD)getWindowHandle(), nCmdShow);
+            OdinTraceExt("UI-minimize-ra", (DWORD)__builtin_return_address(0), (DWORD)__builtin_return_address(1));
+        }
+    }
     wasVisible = (getStyle() & WS_VISIBLE) != 0;
 
     dwOldStyle = getStyle();
@@ -2416,6 +2563,7 @@ BOOL Win32BaseWindow::ShowWindow(ULONG nCmdShow)
     }
 
     showFlag = (nCmdShow != SW_HIDE);
+    if (showFlag) fVisRedrawLock = FALSE;   //real ShowWindow ends a SetWindowLong redraw lock
     if (showFlag != wasVisible)
     {
         SendMessageA(getWindowHandle(),WM_SHOWWINDOW, showFlag, 0 );
@@ -2451,7 +2599,7 @@ BOOL Win32BaseWindow::ShowWindow(ULONG nCmdShow)
         SendMessageA(getWindowHandle(),WM_SIZE, wParam,
                      MAKELONG(rectClient.right-rectClient.left,
                               rectClient.bottom-rectClient.top));
-        SendMessageA(getWindowHandle(),WM_MOVE,0,MAKELONG(rectClient.left,rectClient.top));
+        SendMessageA(getWindowHandle(),WM_MOVE, 0, MOVEPOS649);
     }
 //testestest
     //temporary workaround for file dialogs with template dialog child
@@ -2463,6 +2611,44 @@ BOOL Win32BaseWindow::ShowWindow(ULONG nCmdShow)
         InvalidateRect(getWindowHandle(), NULL, TRUE);
     }
 //testestest
+
+    //Window was minimized / hidden / restored or maximized: make PM repaint
+    //the area it covered before (desktop, other windows).
+    if(fHaveOldFrame) {
+        RECTLOS2 rclNew;
+        if(!OSLibWinQueryFrameScreenRect(OS2HwndFrame, &rclNew) ||
+           rclNew.xLeft   > rclOldFrame.xLeft   || rclNew.yBottom > rclOldFrame.yBottom ||
+           rclNew.xRight  < rclOldFrame.xRight  || rclNew.yTop    < rclOldFrame.yTop)
+        {
+            dprintf(("ShowWindow: invalidate uncovered screen area (%d,%d)(%d,%d)", rclOldFrame.xLeft, rclOldFrame.yBottom, rclOldFrame.xRight, rclOldFrame.yTop));
+            OSLibWinInvalidateScreenRect(&rclOldFrame);
+            {
+                LONG sh = GetSystemMetrics(SM_CYSCREEN);
+                UlwRestoreScreenRect(rclOldFrame.xLeft, sh - rclOldFrame.yTop, rclOldFrame.xRight, sh - rclOldFrame.yBottom,
+                                     (ULONG)getWindowHandle());
+            }
+        }
+    }
+
+    {   //diagnostics (ODIN_TRACE): where did a popup end up?
+        static int cntPopupShow = 0;
+        if((getStyle() & WS_POPUP) && !(getStyle() & WS_CHILD) && cntPopupShow++ < 300) {
+            OdinTraceExt("UI-popup-show", (DWORD)getWindowHandle(), nCmdShow);
+            OdinTraceExt("UI-popup-show-rect", ((DWORD)(WORD)rectWindow.left << 16) | (WORD)rectWindow.top,
+                         ((DWORD)(WORD)rectWindow.right << 16) | (WORD)rectWindow.bottom);
+            OdinTraceExt("UI-popup-show-state", getStyle(), (DWORD)OSLibWinIsWindowVisible(OS2HwndFrame));
+            {
+                LONG pm[5] = {0,0,0,0,0};
+                RECT wa = {0,0,0,0};
+                OSLibWinQueryFramePos(OS2HwndFrame, pm);
+                OdinTraceExt("UI-popup-pm-pos", ((DWORD)(WORD)pm[0] << 16) | (WORD)pm[1], ((DWORD)(WORD)pm[2] << 16) | (WORD)pm[3]);
+                OdinTraceExt("UI-popup-pm-fl", (DWORD)pm[4], (DWORD)OSLibWinIsWindowShowing(OS2HwndFrame));
+                SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+                OdinTraceExt("UI-popup-screen", ((DWORD)GetSystemMetrics(SM_CXSCREEN) << 16) | (WORD)GetSystemMetrics(SM_CYSCREEN),
+                             ((DWORD)(WORD)wa.right << 16) | (WORD)wa.bottom);
+            }
+        }
+    }
 
 END:
     fMinMaxChange = FALSE;
@@ -2477,6 +2663,34 @@ BOOL Win32BaseWindow::SetWindowPos(HWND hwndInsertAfter, int x, int y, int cx,
    Win32BaseWindow *window;
    HWND hParent = 0;
    RECT oldClientRect = rectClient;
+
+   //Chromium sizes its menus for a taller/wider area than the PM desktop offers
+   //(the 3-dot menu ended up 55 pixels below and 37 pixels right of the screen).
+   //Keep top level popup widgets (menus, bubbles) completely on the screen.
+   if(!(fuFlags & SWP_NOMOVE) && (getStyle() & WS_POPUP) && !(getStyle() & WS_CHILD) &&
+      (getExStyle() & 0x08000000 /*WS_EX_NOACTIVATE*/) && (getExStyle() & WS_EX_TOPMOST) &&
+      windowClass && !(hwndInsertAfter == HWND_BOTTOM))
+   {
+       char klass[64];
+       klass[0] = 0;
+       char env[8];
+       if(windowClass->getClassName(klass, sizeof(klass)) && !strnicmp(klass, "Chrome_WidgetWin", 16) &&
+          !GetEnvironmentVariableA("ODIN_NOMENUCLAMP", env, sizeof(env)))   //set it to compare with/without
+       {
+           int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+           int w  = (fuFlags & SWP_NOSIZE) ? (rectWindow.right  - rectWindow.left) : cx;
+           int h  = (fuFlags & SWP_NOSIZE) ? (rectWindow.bottom - rectWindow.top)  : cy;
+           int nx = x, ny = y;
+           if(w <= sw && nx + w > sw) nx = sw - w;
+           if(h <= sh && ny + h > sh) ny = sh - h;
+           if(nx < 0) nx = 0;
+           if(ny < 0) ny = 0;
+           if(nx != x || ny != y) {
+               OdinTraceExt("UI-popup-clamp", ((DWORD)(WORD)x << 16) | (WORD)y, ((DWORD)(WORD)nx << 16) | (WORD)ny);
+               x = nx; y = ny;
+           }
+       }
+   }
 
     if (fuFlags &
        ~(SWP_NOSIZE     | SWP_NOMOVE     | SWP_NOZORDER     |
@@ -2664,6 +2878,12 @@ BOOL Win32BaseWindow::SetWindowPos(HWND hwndInsertAfter, int x, int y, int cx,
         else DebugInt3();
     }
 
+    if((fuFlags & SWP_SHOWWINDOW) && hTaskList && IsWindowVisible(getWindowHandle()) &&
+       !OSLibWinTaskListVisible(hTaskList)) {
+        //WS_VISIBLE was set some other way (style change, created visible without
+        //a title): the switch list entry stayed hidden (Supermium had none)
+        OSLibWinChangeTaskList(hTaskList, OS2HwndFrame, getWindowNameA(), 1);
+    }
     if(fuFlags & SWP_SHOWWINDOW && !IsWindowVisible(getWindowHandle())) {
         setStyle(getStyle() | WS_VISIBLE);
         if(hTaskList) {
@@ -2681,7 +2901,53 @@ BOOL Win32BaseWindow::SetWindowPos(HWND hwndInsertAfter, int x, int y, int cx,
     }
     dprintf (("WinSetWindowPos %x %x (%d,%d)(%d,%d) %x", swp.hwnd, swp.hwndInsertBehind, swp.x, swp.y, swp.cx, swp.cy, swp.fl));
 
-    rc = OSLibWinSetMultWindowPos(&swp, 1);
+    //A transparent child (WS_EX_TRANSPARENT) does not clip its parent on Windows:
+    //the parent's drawing shows through it. PM always clips visible children, so
+    //keep such an application child hidden in PM (it stays visible for Win32).
+    //Chromium draws the whole page into the browser window under its transparent
+    //Chrome_RenderWidgetHostHWND child; otherwise the page area stays empty.
+    //Group boxes and statics of dialogs (system classes) are left alone.
+    if((swp.fl & SWPOS_SHOW) && (getStyle() & WS_CHILD) && (getExStyle() & WS_EX_TRANSPARENT) && windowClass)
+    {
+        char cls[64] = "";
+        windowClass->getClassName(cls, sizeof(cls));
+        if(lstrcmpiA(cls, "Button") && lstrcmpiA(cls, "Static") && lstrcmpiA(cls, "#32770")) {
+            swp.fl &= ~SWPOS_SHOW;
+            OdinTraceExt("UI-transp-child", getWindowHandle(), swp.fl);
+        }
+    }
+    //Hiding, moving or shrinking a top level window (menus, submenus, bubbles) leaves
+    //its old image on the screen: PM does not repaint what is uncovered while the app
+    //draws itself (Chromium hides popups with SetWindowPos(SWP_HIDEWINDOW)).
+    RECTLOS2 rclBefore;
+    BOOL     fHaveBefore = FALSE;
+    if((swp.fl & SWPOS_HIDE) && (getStyle() & WS_POPUP))
+        UlwForgetFill((ULONG)getWindowHandle());
+    if(!(getStyle() & WS_CHILD) && OS2HwndFrame &&
+       ((swp.fl & SWPOS_HIDE) || ((getStyle() & WS_POPUP) && (swp.fl & (SWPOS_MOVE|SWPOS_SIZE)))))
+    {
+        fHaveBefore = OSLibWinQueryFrameScreenRect(OS2HwndFrame, &rclBefore);
+    }
+    rc = (swp.fl == 0) ? TRUE : OSLibWinSetMultWindowPos(&swp, 1);
+    if(rc && fHaveBefore)
+    {
+        RECTLOS2 rclAfter;
+        if(!OSLibWinQueryFrameScreenRect(OS2HwndFrame, &rclAfter) ||
+           rclAfter.xLeft   > rclBefore.xLeft   || rclAfter.yBottom > rclBefore.yBottom ||
+           rclAfter.xRight  < rclBefore.xRight  || rclAfter.yTop    < rclBefore.yTop)
+        {
+            OdinTraceExt("UI-swp-invalidate", ((DWORD)(WORD)rclBefore.xLeft << 16) | (WORD)rclBefore.yBottom,
+                         ((DWORD)(WORD)rclBefore.xRight << 16) | (WORD)rclBefore.yTop);
+            OSLibWinInvalidateScreenRect(&rclBefore);
+            //layered windows below (Chromium) get no usable WM_PAINT: copy their
+            //cached image back at once
+            {
+                LONG sh = GetSystemMetrics(SM_CYSCREEN);
+                UlwRestoreScreenRect(rclBefore.xLeft, sh - rclBefore.yTop, rclBefore.xRight, sh - rclBefore.yBottom,
+                                     (ULONG)getWindowHandle());
+            }
+        }
+    }
     if(rc == FALSE)
     {
         dprintf(("OSLibWinSetMultWindowPos failed! Error %x",OSLibWinGetLastError()));
@@ -2721,7 +2987,7 @@ BOOL Win32BaseWindow::ScrollWindow(int dx, int dy)
     rectWindow.right  += dx;
     rectWindow.top    += dy;
     rectWindow.bottom += dy;
-    SendMessageA(getWindowHandle(),WM_MOVE, 0, MAKELONG(rectClient.left, rectClient.top));
+    SendMessageA(getWindowHandle(),WM_MOVE, 0, MOVEPOS649);
     return TRUE;
 }
 //******************************************************************************
@@ -2732,6 +2998,11 @@ void Win32BaseWindow::NotifyFrameChanged(WINDOWPOS *wpos, RECT *oldClientRect)
  RECT rect;
 
     MsgFormatFrame(NULL);
+
+    //Patch 692: the window itself keeps its place and size here (a change has already been told by PM's
+    //messages). Windows sets these flags then, so that no WM_SIZE and WM_MOVE follow. SWT (Eclipse) sets the same
+    //rectangle again while it handles WM_SIZE; with a new WM_SIZE each time that went on until the stack was full.
+    wpos->flags |= SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE;
 
     if(RECT_WIDTH(rectClient) != RECT_WIDTH(*oldClientRect) ||
        RECT_HEIGHT(rectClient) != RECT_HEIGHT(*oldClientRect))
@@ -3285,8 +3556,17 @@ BOOL Win32BaseWindow::EnumWindows(WNDENUMPROC lpfn, LPARAM lParam)
             if(window->getWindowHandle() != hwnd) {
                 dprintf(("CORRUPT WINDOW %x %x", window, hwnd));
             }
+            //Read the style while we still hold the reference: releasing it
+            //first may free a window that is being destroyed, and the
+            //GetWindowLongA call then used the freed object (crash in
+            //InstallShield 5 setup engines that enumerate windows).
+            BOOL fDestroyed = window->IsWindowDestroyed();
+            dwStyle = window->getStyle();
             RELEASE_WNDOBJ(window);
-            dwStyle = ::GetWindowLongA(hwnd, GWL_STYLE);
+            if (fDestroyed) {
+                hwnd++;
+                continue;
+            }
             if ((dwStyle & WS_POPUP) || ((dwStyle & WS_CAPTION) == WS_CAPTION))
             {
                 dprintf2(("EnumWindows: Found Window %x", hwnd));
@@ -3360,7 +3640,8 @@ HWND Win32BaseWindow::FindWindowEx(HWND hwndParent, HWND hwndChildAfter, ATOM at
         while(child)
         {
             //According to Wine, the class doesn't need to be specified
-            if((!atom || child->getWindowClass()->getAtom() == atom) &&
+            //675: a window that is being destroyed is still in the list, but has no class any more
+            if((!atom || (child->getWindowClass() && child->getWindowClass()->getAtom() == atom)) &&
                (!lpszWindow || child->hasWindowName(lpszWindow)))
             {
                 dprintf(("FindWindowEx: Found window %x", child->getWindowHandle()));
@@ -3389,7 +3670,7 @@ HWND Win32BaseWindow::FindWindowEx(HWND hwndParent, HWND hwndChildAfter, ATOM at
             wnd = GetWindowFromOS2FrameHandle(hwnd);
             if(wnd) {
                 //According to Wine, the class doesn't need to be specified
-                if((!atom || wnd->getWindowClass()->getAtom() == atom) &&
+                if((!atom || (wnd->getWindowClass() && wnd->getWindowClass()->getAtom() == atom)) &&
                    (!lpszWindow || wnd->hasWindowName(lpszWindow)))
                 {
                     OSLibWinEndEnumWindows(henum);
@@ -3841,14 +4122,37 @@ LONG Win32BaseWindow::SetWindowLong(int index, ULONG value, BOOL fUnicode)
                 setStyle(ss.styleNew);
                 SendMessageA(getWindowHandle(),WM_STYLECHANGED,GWL_STYLE,(LPARAM)&ss);
 
-                 OSLibSetWindowStyle(getOS2FrameWindowHandle(), getOS2WindowHandle(),
-                                    getStyle(), getExStyle(),ss.styleOld);
+                //Only call into PM for real frame style changes. Toggling just
+                //WS_VISIBLE (redraw lock, see below) must not touch frame controls.
+                if((ss.styleOld ^ ss.styleNew) & ~WS_VISIBLE) {
+                    OSLibSetWindowStyle(getOS2FrameWindowHandle(), getOS2WindowHandle(),
+                                        getStyle(), getExStyle(),ss.styleOld);
+                    //OSLibSetWindowStyle may have (re)created and shown the PM frame
+                    //controls; keep them hidden for windows with their own caption
+                    if(fOS2Look && ((dwStyle & WS_CAPTION) == WS_CAPTION) && !(dwStyle & WS_MINIMIZE) &&
+                       rectClient.top < GetSystemMetrics(SM_CYCAPTION))
+                        OSLibWinShowFrameControls(getOS2FrameWindowHandle(), FALSE);
+                }
 
-                //TODO: Might not be correct to use ShowWindow here
+                //On Windows, flipping WS_VISIBLE through SetWindowLong only flips the
+                //bit: no WM_SHOWWINDOW, no SetWindowPos, no restore, no activation.
+                //Chromium/Supermium (HWNDMessageHandler::LockUpdates/UnlockUpdates,
+                //DefWindowProcWithRedrawLock) relies on this as a cheap redraw lock
+                //around DefWindowProc(WM_SETTEXT/WM_SETICON/WM_NCACTIVATE).
+                //The old ShowWindow(SW_SHOWNOACTIVATE) went through the SW_RESTORE
+                //path and un-maximized the window on every title change.
+                //Emulate it like WM_SETREDRAW does: disable/enable PM window update.
                 if((ss.styleOld & WS_VISIBLE) != (ss.styleNew & WS_VISIBLE)) {
-                    if(ss.styleNew & WS_VISIBLE)
-                         ShowWindow(SW_SHOWNOACTIVATE);
-                    else ShowWindow(SW_HIDE);
+                    if(ss.styleNew & WS_VISIBLE) {
+                         dprintf(("SetWindowLong GWL_STYLE: +WS_VISIBLE -> enable window update %x", getWindowHandle()));
+                         fVisRedrawLock = FALSE;
+                         OSLibWinEnableWindowUpdate(OS2HwndFrame, OS2Hwnd, TRUE);
+                    }
+                    else {
+                         dprintf(("SetWindowLong GWL_STYLE: -WS_VISIBLE -> disable window update %x", getWindowHandle()));
+                         fVisRedrawLock = TRUE;
+                         OSLibWinEnableWindowUpdate(OS2HwndFrame, OS2Hwnd, FALSE);
+                    }
                 }
 
 #ifdef DEBUG
@@ -3944,10 +4248,39 @@ ULONG Win32BaseWindow::GetWindowLong(int index, BOOL fUnicode)
             break;
         }
         dprintf(("WARNING: GetWindowLong%c %x %d %x returned %x INVALID index!", (fUnicode) ? 'W' : 'A', getWindowHandle(), index, value));
+        {   //ODIN 198: which window/index fails (Papyrus: GetWindowLong error)
+            char cls198[80];
+            cls198[0] = 0;
+            if(windowClass) windowClass->getClassName(cls198, sizeof(cls198));
+            OdinTraceStrExt("WL198-badindex", cls198, (DWORD)getWindowHandle(), (DWORD)index);
+            OdinTraceExt("WL198-extra", (DWORD)nrUserWindowBytes, (DWORD)fUnicode);
+        }
         SetLastError(ERROR_INVALID_INDEX);  //verified in NT4, SP6
         return 0;
     }
     dprintf2(("GetWindowLong%c %x %d %x", (fUnicode) ? 'W' : 'A', getWindowHandle(), index, value));
+    if((index == GWL_ID || index == GWL_USERDATA) && (value & 0xFFFF) == 0)
+    {   //ODIN 203: Papyrus reports "GetWindowLong" if GWL_USERDATA and GWL_ID both have a 0 low word
+        static int nT203 = 0;
+        if(nT203 < 120) {
+            char cls203[80];
+            DWORD *sp203 = (DWORD *)&value;
+            int i203, n203 = 0;
+            nT203++;
+            cls203[0] = 0;
+            if(windowClass) windowClass->getClassName(cls203, sizeof(cls203));
+            OdinTraceStrExt("WL203-cls", cls203, (DWORD)getWindowHandle(), (DWORD)index);
+            OdinTraceExt("WL203-sty", dwStyle, dwExStyle);
+            OdinTraceExt("WL203-par", (DWORD)GetParent(), (DWORD)getOwner() ? 1 : 0);
+            for(i203 = 0; i203 < 96 && n203 < 6; i203++) {
+                DWORD v = sp203[i203];
+                if(v >= 0x00401000 && v < 0x00573000) {   //return addresses inside Papyrus.exe
+                    OdinTraceExt("WL203-ra", v, (DWORD)i203);
+                    n203++;
+                }
+            }
+        }
+    }
     //Note: NT4, SP6 does not set the last error to 0
     SetLastError(ERROR_SUCCESS);
     return value;

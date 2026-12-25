@@ -49,6 +49,8 @@
 #define DBG_LOCALLOG    DBG_oslibmsgtranslate
 #include "dbglocal.h"
 
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 static BOOL fGenerateDoubleClick = FALSE;
 static MSG  doubleClickMsg = {0};
 
@@ -58,6 +60,7 @@ extern "C" UINT WIN32API clipboardPMToOdinFormat(ULONG ulPMFormat);
 //For wheel mouse translation
 #define WHEEL_DELTA  120
 #define OS2_WHEEL_CORRECTION 1
+extern "C" int OdinWheelFactor613(ULONG time, int dir, int commit);     // Patch 613: window.cpp
 //PF Correction is different for different mouse drivers. For now no correction
 //is ok because lots of Odin controls rely on minimum delta. However in future
 //we will possibly detect mouse driver and use correction if speed will be
@@ -118,6 +121,29 @@ ULONG ConvertNumPadKey(ULONG pmScan)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+/* 428: native capture owns mouse input, even when PM reported a different
+ * same-thread window under the pointer. Never route across thread queues
+ * or steal a capture owned by another application. Use native capture,
+ * not the possibly stale Win32 GetCapture cache. */
+static HWND chrome428Capture()
+{
+    HWND pm=WinQueryCapture(HWND_DESKTOP);
+    if(!pm) return 0;
+    Win32BaseWindow *w=Win32BaseWindow::GetWindowFromOS2Handle(pm);
+    if(!w) return 0;
+    char klass[96]; klass[0]=0;
+    HWND result=0;
+    if(w->getThreadId()==GetCurrentThreadId() && w->getWindowClass() &&
+       w->getWindowClass()->getClassName(klass,sizeof(klass)) &&
+       (lstrcmpiA(klass,"Chrome_WidgetWin_1")==0 ||
+        lstrcmpiA(klass,"Chrome_WidgetWin_0")==0 ||
+        lstrcmpiA(klass,"Chrome_RenderWidgetHostHWND")==0))
+        result=w->getWindowHandle();
+    RELEASE_WNDOBJ(w);
+    return result;
+}
 LONG IsNCMouseMsg(Win32BaseWindow *win32wnd)
 {
   return ((win32wnd->getLastHitTestVal() != HTCLIENT_W) && (WinQueryCapture(HWND_DESKTOP) != win32wnd->getOS2WindowHandle()));
@@ -166,6 +192,53 @@ inline void OSLibCleanupPacket(TEB *pTeb, POSTMSG_PACKET *pPacket, MSG *pWinMsg)
 }
 
 //******************************************************************************
+/* Patch 614: AMOUSE, the wheel driver of ArcaOS, sends no WM_VSCROLL to such a window but simulates the
+ * grey cursor keys, so the browser scrolled by one line per step whatever was set for the wheel. A
+ * cursor key that is not down on the keyboard and was not pressed since the last question is a step
+ * of the wheel; make the message out of it that other wheel drivers send. ODIN_WHEELACCEL=2..12. */
+extern "C" void OdinNav592(const char *what, ULONG a, ULONG b);
+extern "C" int  OdinNav592On(void);
+static void wheelKey614(QMSG *q, BOOL removed)
+{
+    static ULONG lastTime = 0, lastMp1 = 0;
+    static BOOL  lastWheel = FALSE, wheelDown[2] = {FALSE, FALSE};
+    static int   logged = 0;
+    ULONG  fl   = SHORT1FROMMP(q->mp1);
+    USHORT vk   = SHORT2FROMMP(q->mp2);
+    UCHAR  scan = CHAR4FROMMP(q->mp1);
+
+    if(!(fl & KC_VIRTUALKEY) || (vk != 0x16 && vk != 0x18)) return;    // PM: VK_UP, VK_DOWN
+    if(OdinWheelFactor613(0, 0, 0) < 2) return;
+    int i = (vk == 0x18);
+
+    if(fl & KC_KEYUP) {
+        if(!removed || !wheelDown[i]) return;
+        wheelDown[i] = FALSE;
+        q->msg = WM_VSCROLL;                    // belongs to a step: nobody shall see it
+        q->mp1 = 0;
+        q->mp2 = MPFROM2SHORT(0, SB_ENDSCROLL);
+        return;
+    }
+    BOOL wheel;
+    // looked at before and now taken from the queue: the same answer, the question resets the state
+    if(q->time == lastTime && (ULONG)q->mp1 == lastMp1 && lastTime) wheel = lastWheel;
+    else {
+        LONG phys = scan ? WinGetPhysKeyState(HWND_DESKTOP, scan) : 0;
+        wheel     = (scan == 0 || scan == 0x61 || scan == 0x66) && !(phys & 0x8002);
+        lastTime  = q->time;
+        lastMp1   = (ULONG)q->mp1;
+        lastWheel = wheel;
+        if(logged < 60 && OdinNav592On()) {
+            logged++;
+            OdinNav592(wheel ? "KEYWHEEL" : "KEYREAL", (ULONG)q->mp1, phys & 0xffff);
+        }
+    }
+    if(removed) wheelDown[i] = wheel;
+    if(!wheel) return;
+    q->msg = WM_VSCROLL;
+    q->mp1 = 0;
+    q->mp2 = MPFROM2SHORT(0, i ? SB_LINEDOWN : SB_LINEUP);
+}
 BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode, BOOL fMsgRemoved)
 {
   Win32BaseWindow *win32wnd = 0;
@@ -206,6 +279,7 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
     {
         goto dummymessage; //not a win32 client window
     }
+    if(os2Msg->msg == WM_CHAR && win32wnd && !fIsFrame) wheelKey614(os2Msg, fMsgRemoved == MSG_REMOVE);
     winMsg->time = os2Msg->time;
     //CB: PM bug or undocumented feature? ptl.x highword is set!
     winMsg->pt.x = os2Msg->ptl.x & 0xFFFF;
@@ -416,9 +490,15 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
         HWND hwnd;
 
         DisableLogging();
-        if(GetCapture() != winMsg->hwnd)
+        HWND capture428=chrome428Capture();
+        if(capture428 || GetCapture() != winMsg->hwnd)
         {
-            hwnd = WindowFromPoint(winMsg->pt);
+            hwnd = capture428 ? capture428 : WindowFromPoint(winMsg->pt);
+            if(capture428 && capture428 != winMsg->hwnd && fMsgRemoved==MSG_REMOVE) {
+                static volatile ULONG capture428Trace=0;
+                if(__sync_fetch_and_add(&capture428Trace,1)<32)
+                    OdinTraceExt("UI428-CAPTURE-ROUTE", (DWORD)winMsg->hwnd, (DWORD)capture428);
+            }
             if(win32wnd->getWindowHandle() != hwnd) {
                 RELEASE_WNDOBJ(win32wnd);
                 win32wnd = Win32BaseWindow::GetWindowFromHandle(hwnd);
@@ -570,9 +650,15 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
 
         dprintf2(("WM_MOUSEMOVE (%d,%d)", winMsg->pt.x, winMsg->pt.y));
         DisableLogging();
-        if(GetCapture() != winMsg->hwnd)
+        HWND capture428=chrome428Capture();
+        if(capture428 || GetCapture() != winMsg->hwnd)
         {
-            hwnd = WindowFromPoint(winMsg->pt);
+            hwnd = capture428 ? capture428 : WindowFromPoint(winMsg->pt);
+            if(capture428 && capture428 != winMsg->hwnd && fMsgRemoved==MSG_REMOVE) {
+                static volatile ULONG capture428Trace=0;
+                if(__sync_fetch_and_add(&capture428Trace,1)<32)
+                    OdinTraceExt("UI428-CAPTURE-ROUTE", (DWORD)winMsg->hwnd, (DWORD)capture428);
+            }
             if(win32wnd->getWindowHandle() != hwnd) {
                 RELEASE_WNDOBJ(win32wnd);
                 win32wnd = Win32BaseWindow::GetWindowFromHandle(hwnd);
@@ -1143,19 +1229,30 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
 
     case WM_HSCROLL:
     case WM_VSCROLL:
+    {
+        const int delta613 = WHEEL_DELTA/OS2_WHEEL_CORRECTION
+             * ((os2Msg->msg == WM_VSCROLL &&
+                 (SHORT2FROMMP(os2Msg->mp2) == SB_LINEDOWN || SHORT2FROMMP(os2Msg->mp2) == SB_LINEUP)) ?
+                OdinWheelFactor613(os2Msg->time, SHORT2FROMMP(os2Msg->mp2) == SB_LINEUP ? 1 : -1,
+                                   fMsgRemoved == MSG_REMOVE) : 1);
         //PF For win32 we support only vertical scrolling for WM_MOUSEWHEEL
         if (os2Msg->msg == WM_VSCROLL)
         {
             POINT CursorPoint;
+            //Patch 544: the wheel driver also sends SB_ENDSCROLL and others. They
+            //became wheel messages with distance 0, which Windows never sends and
+            //which disturb a scroll in progress.
+            if (SHORT2FROMMP(os2Msg->mp2) != SB_LINEDOWN && SHORT2FROMMP(os2Msg->mp2) != SB_LINEUP)
+                goto dummymessage;
             winMsg->message = WINWM_MOUSEWHEEL;
             if (OSLibWinQueryPointerPos(&CursorPoint))
                mapScreenPoint((OSLIBPOINT*)&CursorPoint);
 
             if (SHORT2FROMMP(os2Msg->mp2) == SB_LINEDOWN)
-                winMsg->wParam  = MAKELONG(GetMouseKeyState(), -WHEEL_DELTA/OS2_WHEEL_CORRECTION);
+                winMsg->wParam  = MAKELONG(GetMouseKeyState(), -delta613);
             else
             if (SHORT2FROMMP(os2Msg->mp2) == SB_LINEUP)
-                winMsg->wParam  = MAKELONG(GetMouseKeyState(), WHEEL_DELTA/OS2_WHEEL_CORRECTION);
+                winMsg->wParam  = MAKELONG(GetMouseKeyState(), delta613);
             else
                 winMsg->wParam  = MAKELONG(GetMouseKeyState(), 0);
 
@@ -1170,10 +1267,10 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
                     hook.pt.x       = os2Msg->ptl.x & 0xFFFF;
                     hook.pt.y       = mapScreenY(os2Msg->ptl.y);
                     if (SHORT2FROMMP(os2Msg->mp2) == SB_LINEDOWN)
-                        hook.mouseData   = MAKELONG(GetMouseKeyState(), -WHEEL_DELTA/OS2_WHEEL_CORRECTION);
+                        hook.mouseData   = MAKELONG(GetMouseKeyState(), -delta613);
                     else
                     if (SHORT2FROMMP(os2Msg->mp2) == SB_LINEUP)
-                        hook.mouseData   = MAKELONG(GetMouseKeyState(), WHEEL_DELTA/OS2_WHEEL_CORRECTION);
+                        hook.mouseData   = MAKELONG(GetMouseKeyState(), delta613);
                     else goto dummymessage; // IBM driver produces other messages as well sometimes
 
                     hook.flags       = LLMHF_INJECTED;
@@ -1186,6 +1283,7 @@ BOOL OS2ToWinMsgTranslate(void *pTeb, QMSG *os2Msg, MSG *winMsg, BOOL isUnicode,
         }
         goto dummymessage; //eat this message
         break;
+    }
 
     case WM_IMENOTIFY:
         dprintf(("WM_IMENOTIFY"));
@@ -1461,6 +1559,20 @@ BOOL OSLibWinTranslateMessage(MSG *msg)
       memcpy(&extramsg, msg, sizeof(MSG));
       extramsg.wParam = SHORT1FROMMP(teb->o.odin.os2msg.mp2);
       extramsg.lParam = 0;
+
+      /* Patch 260: PM delivers the character in the OS/2 codepage (OEM, e.g. 850), but a
+         Windows WM_CHAR carries the ANSI codepage (e.g. 1252). Without this, a/o/u/ss became
+         other characters (Supermium). Single-byte characters >= 0x80 only. */
+      if( (SHORT1FROMMP(teb->o.odin.os2msg.mp2) & 0xFF00) == 0 && (extramsg.wParam & 0xFF) >= 0x80 )
+      {
+          CHAR  oemCh = (CHAR)extramsg.wParam;
+          CHAR  ansiCh = oemCh;
+          WCHAR wCh = 0;
+          if( MultiByteToWideChar( CP_OEMCP, 0, &oemCh, 1, &wCh, 1 ) == 1 &&
+              WideCharToMultiByte( CP_ACP, 0, &wCh, 1, &ansiCh, 1, NULL, NULL ) == 1 )
+              extramsg.wParam = (UCHAR)ansiCh;
+          OdinTraceExt("UML260-conv", ((UCHAR)oemCh << 16) | wCh, (UCHAR)ansiCh);
+      }
 
       // ESCAPE generates a WM_CHAR under windows, so take
       // special care for this here.

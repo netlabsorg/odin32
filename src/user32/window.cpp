@@ -54,6 +54,51 @@ extern "C" VOID WIN32API OdinFSCheckExt(const char *where, DWORD ra);
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 #include "winmouse.h"
 
+//Patch 733: height of the small caption in a real frame. The frame is a PM frame and does not scale;
+//only programs that draw their own small captions get the scaled SM_CYSMCAPTION.
+#define FRAME_CYSMCAPTION  16
+
+#include "winmouse.h"
+#include "win32wndhandle.h"
+
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
+
+/* UI trace (ODIN_TRACE): window geometry, for programs whose windows come out wrong */
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
+#define UI_XY(a,b) ((((DWORD)(a)) << 16) | (((DWORD)(b)) & 0xFFFF))
+static int uiTraceBudget = 8000;
+static int uiTraceOk(void) { return uiTraceBudget > 0 ? (uiTraceBudget--, 1) : 0; }
+static void uiTraceRect(const char *tag, HWND hwnd)
+{
+    RECT r;
+    if(GetWindowRect(hwnd, &r)) {
+        OdinTraceExt(tag, (DWORD)hwnd, 0);
+        OdinTraceExt(tag, UI_XY(r.left, r.top), UI_XY(r.right - r.left, r.bottom - r.top));
+    }
+}
+
 ODINDEBUGCHANNEL(USER32-WINDOW)
 
 /* V69: Word 95-only compatibility modal gate.  Keep the existing
@@ -66,8 +111,8 @@ static HWND w95_v69_owner = 0;
 static BOOL w95_v70_owner_was_maximized = FALSE;
 static void w95_v69_note(const char *phase, HWND hwnd)
 {
-    FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    FILE *f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (f) {
         fprintf(f, "V69 MODAL %s hwnd=%08lX dialog=%08lX owner=%08lX\n",
                 phase, (unsigned long)hwnd,
@@ -90,12 +135,7 @@ int word95_v71_preserve_max(HWND hwnd)
  * as the modal Options dialog opens.  This is not a global window-state workaround. */
 static int w95_v65_window_process(void)
 {
-    char path[260];
-    const char *n;
-    if (!GetModuleFileNameA(NULL, path, sizeof(path))) return 0;
-    n = strrchr(path, '\\');
-    if (!n) n = strrchr(path, '/');
-    return lstrcmpiA(n ? n+1 : path, "WINWORD.EXE") == 0;
+    return w95IsWord();     //cached: this was a module name lookup per call
 }
 static void w95_v65_window_trace(const char *kind, HWND hwnd, int cmd,
                                  DWORD before, DWORD after, unsigned long flags,
@@ -113,8 +153,8 @@ static void w95_v65_window_trace(const char *kind, HWND hwnd, int cmd,
             strncmp(klass, "bosa_sdm_", 9)) return;
         if (before == after && cmd == 0 && strncmp(klass, "bosa_sdm_", 9)) return;
     }
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 %s hwnd=%08lX cmd=%d flags=%08lX before=%08lX after=%08lX result=%d\n",
             kind, (unsigned long)hwnd, cmd, flags, (unsigned long)before,
@@ -131,8 +171,8 @@ static void w95_v65_dialog_create(const char *phase, const char *klass,
     if (!w95_v65_window_process()) return;
     if (!klass || strncmp(klass, "bosa_sdm_", 9)) return;
     mainWnd = FindWindowA("OpusApp", NULL);
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 DIALOG %s class=%s owner=%08lX style=%08lX exstyle=%08lX "
                "main=%08lX mainstyle=%08lX max=%d\n", phase, klass,
@@ -162,8 +202,8 @@ static void w95_v65_create_event(const char *phase, LPCSTR klass,
     }
     if (!office && strncmp(parentClass, "bosa_sdm_", 9) &&
         strncmp(parentClass, "sa_sdm_", 7) && strncmp(parentClass, "_sdm_", 5)) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 CREATE %s class=%s parentClass=%s parent=%08lX hwnd=%08lX style=%08lX error=%lu\n",
             phase, klass && ((unsigned long)klass > 0xFFFFUL) ? klass : "(atom)",
@@ -185,8 +225,8 @@ static void w95_v65_focus_event(const char *phase, HWND hwnd, unsigned long arg,
     if (lstrcmpiA(klass, "OpusApp") && strncmp(klass, "bosa_sdm_", 9) &&
         strncmp(klass, "_sdm_", 5) && lstrcmpiA(klass, "OpusFedt") &&
         lstrcmpiA(klass, "ScrollBar")) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 FOCUS %s hwnd=%08lX class=%s arg=%08lX result=%08lX\n",
             phase, (unsigned long)hwnd, klass, arg, result);
@@ -259,8 +299,8 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
         if (!lstrcmpiA(v68owner, "OpusApp")) {
             DWORD v68oldstyle = style;
             style &= ~WS_SYSMENU;
-            FILE *v68f = fopen("Z:\\WORD95_TEST.LOG", "a");
-            if (!v68f) v68f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            FILE *v68f = w95open("Z:\\WORD95_TEST.LOG");
+            if (!v68f) v68f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
             if (v68f) {
                 fprintf(v68f, "V68 CUSTOMIZE TITLEBAR_X_REMOVED old=%08lX new=%08lX owner=%08lX\n",
                         (unsigned long)v68oldstyle, (unsigned long)style,
@@ -285,6 +325,11 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
     cs.dwExStyle      = exStyle;
 
     HOOK_CallOdinHookA(HODIN_PREWINDOWCREATEDA, 0, (DWORD)&cs);
+    if(uiTraceOk()) {
+        OdinTraceStrExt("UI-create", className, style, exStyle);
+        OdinTraceExt("UI-create-pos", UI_XY(x, y), UI_XY(width, height));
+        OdinTraceExt("UI-create-parent", (DWORD)parent, (DWORD)menu);
+    }
 
     if(HIWORD(className)) {
          dprintf(("CreateWindowExA: window %s class %s parent %x (%d,%d) (%d,%d), %x %x menu=%x", windowName, className, parent, x, y, width, height, style, exStyle, menu));
@@ -331,12 +376,11 @@ HWND WIN32API CreateWindowExA(DWORD exStyle,
         return 0;
     }
     HWND hwnd = window->getWindowHandle();
-    OdinTraceExt("CREATEWIN", (DWORD)hwnd, style);
     /* V65: distinguish successful Win32 window construction from any
        later Office dialog initialization failure. */
     if (w95_v65_window_process() && !strncmp(className, "bosa_sdm_", 9)) {
-        FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
-        if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        FILE *f = w95open("Z:\\WORD95_TEST.LOG");
+        if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
         if (f) {
             fprintf(f,"V66 OFFICE CREATE RETURN hwnd=%08lX class=%s parent=%08lX lastError=%lu\n",
                     (unsigned long)hwnd, className, (unsigned long)parent,
@@ -390,6 +434,9 @@ HWND WIN32API CreateWindowExW(DWORD     exStyle,
   ATOM classAtom;
   CREATESTRUCTA cs;
   WCHAR tmpClassW[20];
+  {   static int cntCW = 0;
+      if(cntCW++ < 60) OdinTraceExt("UI-createW", exStyle, style);
+  }
 
     if(exStyle & WS_EX_MDICHILD)
         return CreateMDIWindowW(className, windowName, style, x, y, width, height, parent, instance, (LPARAM)data);
@@ -516,8 +563,8 @@ BOOL WIN32API DestroyWindow(HWND  hwnd)
     }
     /* Do not dereference the destroyed window: its object may be gone. */
     if (w95_v65_window_process()) {
-        FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
-        if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        FILE *f = w95open("Z:\\WORD95_TEST.LOG");
+        if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
         if (f) {
             fprintf(f, "V66 DESTROY API RETURN hwnd=%08lX result=%d lastError=%lu\n",
                     (unsigned long)hwnd, ret, (unsigned long)GetLastError());
@@ -542,6 +589,7 @@ HWND WIN32API SetActiveWindow(HWND hwnd)
         return 0;
     }
     hwndActive = window->SetActiveWindow();
+    if(uiTraceOk()) OdinTraceExt("UI-setactive", (DWORD)hwnd, (DWORD)hwndActive);
 
     // check last active popup window
     if (hwndActive)
@@ -709,16 +757,670 @@ BOOL WINAPI GetWindowInfo( HWND hwnd, PWINDOWINFO pwi)
     return TRUE;
 }
 /*****************************************************************************
+ * Copy only the (nearly) opaque pixels of a 32 bit ARGB layered bitmap.
+ * PM has no per-pixel alpha windows: copying the whole bitmap draws the
+ * transparent shadow margin of Chromium's menus as a black frame. The rows are
+ * copied in runs of equal opaque spans (rounded corners cost a few extra blits).
+ * Returns FALSE if the bitmap is not a readable 32 bit DIB section (caller then
+ * copies everything).
+ */
+//Chromium's shadow reaches alpha 0.5-0.7 next to the menu (dark theme): only copy
+//nearly opaque pixels, the menu body itself is fully opaque.
+#define UL_OPAQUE_MIN 0xF0
+
+static BOOL UlwOpaqueBlit(HDC hdc, int cx, int cy, HDC hdcSrc, int sx, int sy, RECT *pBody)
+{
+    HBITMAP     hbm = (HBITMAP)GetCurrentObject(hdcSrc, 7 /*OBJ_BITMAP*/);
+    DIBSECTION  ds;
+    int         x, y, bw, bh, pitch, runStart = -1, runX0 = 0, runX1 = 0, nBlits = 0;
+    int         firstY = -1, lastY = -1, minX = 0x7fff, maxX = -1;
+    BOOL        topdown;
+    BYTE       *bits;
+
+    if(!hbm || GetObjectA(hbm, sizeof(ds), &ds) != sizeof(ds) ||
+       ds.dsBm.bmBitsPixel != 32 || !ds.dsBm.bmBits)
+        return FALSE;
+    bw = ds.dsBm.bmWidth;  bh = ds.dsBm.bmHeight;
+    if(bh < 0) bh = -bh;
+    pitch   = ds.dsBm.bmWidthBytes;
+    topdown = ds.dsBmih.biHeight < 0;
+    bits    = (BYTE *)ds.dsBm.bmBits;
+    if(sx < 0 || sy < 0 || sx >= bw || sy >= bh || pitch <= 0) return FALSE;
+    if(sx + cx > bw) cx = bw - sx;
+    if(sy + cy > bh) cy = bh - sy;
+
+    for(y = 0; y <= cy; y++)
+    {
+        int x0 = -1, x1 = -1;
+        if(y < cy) {
+            int ry = topdown ? (sy + y) : (bh - 1 - (sy + y));
+            DWORD *row = (DWORD *)(bits + (size_t)ry * pitch) + sx;
+            for(x = 0; x < cx; x++)   { if((row[x] >> 24) >= UL_OPAQUE_MIN) { x0 = x; break; } }
+            if(x0 >= 0) {
+                for(x = cx - 1; x >= x0; x--) { if((row[x] >> 24) >= UL_OPAQUE_MIN) { x1 = x; break; } }
+                if(firstY < 0) firstY = y;
+                lastY = y;
+                if(x0 < minX) minX = x0;
+                if(x1 > maxX) maxX = x1;
+            }
+        }
+        if(runStart >= 0 && (y == cy || x0 != runX0 || x1 != runX1)) {
+            BitBlt(hdc, runX0, runStart, runX1 - runX0 + 1, y - runStart,
+                   hdcSrc, sx + runX0, sy + runStart, SRCCOPY);
+            nBlits++;
+            runStart = -1;
+        }
+        if(y < cy && x0 >= 0 && runStart < 0) { runStart = y; runX0 = x0; runX1 = x1; }
+    }
+    if(pBody) {
+        pBody->left = (maxX >= 0) ? minX : 0;      pBody->right  = (maxX >= 0) ? maxX + 1 : 0;
+        pBody->top  = (firstY >= 0) ? firstY : 0;  pBody->bottom = (firstY >= 0) ? lastY + 1 : 0;
+    }
+    {
+        static int cnt = 0;
+        if(cnt++ < 20) {
+            OdinTraceExt("UI-ulw-opaque", (DWORD)nBlits, ((DWORD)(WORD)cx << 16) | (WORD)cy);
+            //where is the menu body inside the window (rows firstY..lastY, columns minX..maxX)?
+            OdinTraceExt("UI-ulw-body", ((DWORD)(WORD)firstY << 16) | (WORD)lastY, ((DWORD)(WORD)minX << 16) | (WORD)maxX);
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * Backing store of top level windows. Windows composes a layered window by itself
+ * (what was uncovered shows up again); PM does not: when a popup (menu, submenu)
+ * closes or moves, the old image stays on the screen until the application
+ * draws again - and Chromium does not redraw its browser window for that.
+ * So remember the source bitmap of the last full frame (UpdateLayeredWindow, or
+ * a full BitBlt from a memory DC reported by GDI32) and copy the uncovered part
+ * of the window out of it.
+ * Two kinds of entries:
+ *  - fScreen == FALSE: source (sx,sy) is the top left of the window (client area
+ *    for frameless windows, see fClient), UpdateLayeredWindow style
+ *  - fScreen == TRUE : source (sx,sy) belongs to the screen point (ox,oy)
+ */
+#define ULWCACHE_SLOTS 16
+typedef struct { HWND hwnd; HDC hdc; HBITMAP hbm; int sx, sy, cx, cy; BOOL fClient; BOOL fScreen; int ox, oy; } ULWCACHE;
+static ULWCACHE      ulwCache[ULWCACHE_SLOTS];
+static volatile int  ulwCacheLock = 0;
+
+/* Patch 599: counts what can make a window lose its contents on the screen (see GDI32 diff599.h) */
+extern "C" { volatile ULONG g_odinPaintEpoch599 = 1; }
+
+static void UlwCacheStoreEx(HWND hwnd, HDC hdc, int sx, int sy, int cx, int cy, BOOL fClient, BOOL fScreen, int ox, int oy)
+{
+    int i, freeSlot = -1;
+    static int cnt = 0;
+
+    while(__sync_lock_test_and_set(&ulwCacheLock, 1)) Sleep(0);
+    for(i = 0; i < ULWCACHE_SLOTS; i++) {
+        if(ulwCache[i].hwnd == hwnd) break;
+        if(freeSlot < 0 && (!ulwCache[i].hwnd || !IsWindow(ulwCache[i].hwnd))) freeSlot = i;
+    }
+    if(i == ULWCACHE_SLOTS) i = (freeSlot >= 0) ? freeSlot : 0;
+    ulwCache[i].hwnd = hwnd;
+    ulwCache[i].hdc  = hdc;
+    ulwCache[i].hbm  = (HBITMAP)GetCurrentObject(hdc, 7 /*OBJ_BITMAP*/);
+    ulwCache[i].sx = sx;  ulwCache[i].sy = sy;
+    ulwCache[i].cx = cx;  ulwCache[i].cy = cy;
+    ulwCache[i].fClient = fClient;
+    ulwCache[i].fScreen = fScreen;
+    ulwCache[i].ox = ox;  ulwCache[i].oy = oy;
+    __sync_lock_release(&ulwCacheLock);
+    if(cnt < 12 && !(GetWindowLongA(hwnd, GWL_STYLE) & WS_POPUP)) {
+        cnt++;
+        OdinTraceExt("UI-ulw-cache", (DWORD)hwnd, ((DWORD)(WORD)cx << 16) | (WORD)cy);
+    }
+}
+
+static void UlwCacheStore(HWND hwnd, HDC hdc, int sx, int sy, int cx, int cy, BOOL fClient)
+{
+    UlwCacheStoreEx(hwnd, hdc, sx, sy, cx, cy, fClient, FALSE, 0, 0);
+}
+
+/* Screen rectangle covered by a cache entry (clipped to what the bitmap holds). */
+static void UlwEntryRect(const ULWCACHE *e, RECT *prc)
+{
+    if(e->fScreen) {
+        SetRect(prc, e->ox, e->oy, e->ox + e->cx, e->oy + e->cy);
+        return;
+    }
+    GetWindowRect(e->hwnd, prc);
+    if(e->fClient) {
+        POINT pt = {0, 0};
+        ClientToScreen(e->hwnd, &pt);
+        OffsetRect(prc, pt.x - prc->left, pt.y - prc->top);
+    }
+    if(prc->right - prc->left > e->cx) prc->right  = prc->left + e->cx;
+    if(prc->bottom - prc->top > e->cy) prc->bottom = prc->top  + e->cy;
+}
+
+static BOOL UlwEntryUsable(const ULWCACHE *e, HWND hwndSkip)
+{
+    if(!e->hwnd || e->hwnd == hwndSkip || !IsWindow(e->hwnd) || !IsWindowVisible(e->hwnd) || IsIconic(e->hwnd)) return FALSE;
+    if(GetWindowLongA(e->hwnd, GWL_STYLE) & WS_POPUP) return FALSE;
+    if(!e->hbm || GetCurrentObject(e->hdc, 7 /*OBJ_BITMAP*/) != e->hbm) return FALSE;
+    return TRUE;
+}
+
+/* Copy cached image of every non-popup window below the screen rect prc
+ * into hdcDst (whose (0,0) is the screen point orgX/orgY); hwndSkip excluded.
+ * Returns the number of blits. */
+static int UlwCopyBelow(HDC hdcDst, int orgX, int orgY, const RECT *prc, HWND hwndSkip)
+{
+    ULWCACHE list[ULWCACHE_SLOTS];
+    int      i, n = 0;
+    RECT     rcW, rcI;
+
+    while(__sync_lock_test_and_set(&ulwCacheLock, 1)) Sleep(0);
+    memcpy(list, ulwCache, sizeof(list));
+    __sync_lock_release(&ulwCacheLock);
+    for(i = 0; i < ULWCACHE_SLOTS; i++) {
+        ULWCACHE *e = &list[i];
+        if(!UlwEntryUsable(e, hwndSkip)) continue;
+        UlwEntryRect(e, &rcW);
+        if(!IntersectRect(&rcI, &rcW, prc)) continue;
+        BitBlt(hdcDst, rcI.left - orgX, rcI.top - orgY, rcI.right - rcI.left, rcI.bottom - rcI.top,
+               e->hdc, e->sx + rcI.left - rcW.left, e->sy + rcI.top - rcW.top, SRCCOPY);
+        n++;
+    }
+    return n;
+}
+
+/* A popup over another window was hidden/moved: put the cached image of the
+ * windows below back right away (PM does not, and Chromium does not redraw). */
+BOOL UlwRestoreScreenRect(LONG left, LONG top, LONG right, LONG bottom, ULONG hwndSkip)
+{
+    ULWCACHE list[ULWCACHE_SLOTS];
+    RECT     rc = {left, top, right, bottom}, rcW, rcI;
+    int      i, n = 0;
+    static int cnt = 0;
+
+    g_odinPaintEpoch599++;
+    while(__sync_lock_test_and_set(&ulwCacheLock, 1)) Sleep(0);
+    memcpy(list, ulwCache, sizeof(list));
+    __sync_lock_release(&ulwCacheLock);
+    for(i = 0; i < ULWCACHE_SLOTS; i++) {
+        ULWCACHE *e = &list[i];
+        HDC   hdc;
+        POINT dorg = {0, 0};
+        if(!UlwEntryUsable(e, (HWND)hwndSkip)) continue;
+        UlwEntryRect(e, &rcW);
+        if(!IntersectRect(&rcI, &rcW, &rc)) continue;
+        if(e->fScreen) {
+            hdc = GetDC(e->hwnd);                       //client area of the top level window
+            ClientToScreen(e->hwnd, &dorg);
+        }
+        else {
+            hdc = e->fClient ? GetDC(e->hwnd) : GetWindowDC(e->hwnd);
+            dorg.x = rcW.left;  dorg.y = rcW.top;
+        }
+        if(!hdc) continue;
+        BitBlt(hdc, rcI.left - dorg.x, rcI.top - dorg.y, rcI.right - rcI.left, rcI.bottom - rcI.top,
+               e->hdc, e->sx + rcI.left - rcW.left, e->sy + rcI.top - rcW.top, SRCCOPY);
+        ReleaseDC(e->hwnd, hdc);
+        n++;
+    }
+    if(cnt++ < 40)
+        OdinTraceExt("UI-ulw-restore", ((DWORD)(WORD)left << 16) | (WORD)top, ((DWORD)n << 16) | (WORD)(bottom - top));
+    return n > 0;
+}
+
+/* Find the Chromium top level window of this process (fallback for WindowFromDC). */
+static HWND ulwFindTop;
+static BOOL CALLBACK UlwEnumTop(HWND hwnd, LPARAM lParam)
+{
+    char  klass[64];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if(pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
+    if(GetWindowLongA(hwnd, GWL_STYLE) & (WS_CHILD | WS_POPUP)) return TRUE;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    if(!strnicmp(klass, "Chrome_WidgetWin", 16)) { ulwFindTop = hwnd; return FALSE; }
+    return TRUE;
+}
+
+/* Patch 561: ODIN_QUITWATCH=<seconds>. Chromium with --single-process can hang when its last
+ * window has been closed: the main thread waits for a second "Chrome_InProcUtilityThread",
+ * which had been waiting for the first one to end since it was started, and starts working
+ * only now. The process then stays without a window for ever. When there was a browser window
+ * and none has been there for that long, everything has been written: end the process. */
+static BOOL CALLBACK QuitWatchEnum561(HWND hwnd, LPARAM lParam)
+{
+    char  klass[64];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if(pid != GetCurrentProcessId()) return TRUE;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    //also hidden and minimized ones: the browser is only gone when they are destroyed
+    if(!stricmp(klass, "Chrome_WidgetWin_1")) { *(BOOL *)lParam = TRUE; return FALSE; }
+    return TRUE;
+}
+/* Patch 586: EnumWindows leaves out windows that have neither WS_POPUP nor a caption. That is
+ * what Chromium's browser window looks like in full screen mode (it takes the caption and the
+ * border away), so the watcher took it for closed and ended the browser after some seconds.
+ * Look through the handles directly for such a window. */
+static BOOL QuitWatchFull586(void);
+#include "nav592.h"
+extern "C" int OdinNav592On(void)
+{
+    static int on = -1;
+    if(on < 0) { const char *e = getenv("ODIN_VIZSTAT"); on = (e && *e == '1'); }
+    return on;
+}
+extern "C" ULONG OdinNav592Ms(void)
+{
+    LARGE_INTEGER t, f;
+    if(!QueryPerformanceFrequency(&f) || !f.LowPart || f.HighPart || !QueryPerformanceCounter(&t)) return 0;
+    unsigned long long v = ((unsigned long long)(DWORD)t.HighPart << 32) | (DWORD)t.LowPart;
+    return (ULONG)(v / f.LowPart * 1000 + v % f.LowPart * 1000 / f.LowPart);
+}
+extern "C" void OdinNav592(const char *what, ULONG a, ULONG b)
+{
+    char  line[96];
+    DWORD n, wr = 0, err = GetLastError();
+    HANDLE hf = CreateFileA("C:\\VAR\\TEMP\\ODINNAV.LOG", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, 0);
+    if(hf != INVALID_HANDLE_VALUE) {
+        n = sprintf(line, "%s %lu %lu %lu\r\n", what, (unsigned long)OdinNav592Ms(), (unsigned long)a, (unsigned long)b);
+        SetFilePointer(hf, 0, NULL, FILE_END);
+        WriteFile(hf, line, n, &wr, NULL);
+        CloseHandle(hf);
+    }
+    SetLastError(err);
+}
+static BOOL QuitWatchFull586(void)
+{
+    char klass[64];
+    for(int i = 0; i < MAX_WINDOW_HANDLES; i++) {
+        HWND hwnd = (HWND)(WNDHANDLE_MAGIC_HIGHWORD + i);
+        Win32BaseWindow *window = Win32BaseWindow::GetWindowFromHandle(hwnd);
+        if(!window) continue;
+        BOOL  gone  = window->IsWindowDestroyed();
+        DWORD style = window->getStyle();
+        RELEASE_WNDOBJ(window);
+        if(gone || (style & WS_CHILD) || !(style & WS_VISIBLE)) continue;
+        klass[0] = 0;
+        GetClassNameA(hwnd, klass, sizeof(klass));
+        if(!stricmp(klass, "Chrome_WidgetWin_1")) return TRUE;
+    }
+    return FALSE;
+}
+static DWORD WIN32API QuitWatch561(LPVOID arg)
+{
+    DWORD limit = (DWORD)arg * 1000, gone = 0;
+    BOOL  seen = FALSE;
+    for(;;) {
+        BOOL found = FALSE;
+        Sleep(1000);
+        EnumWindows(QuitWatchEnum561, (LPARAM)&found);
+        if(!found) found = QuitWatchFull586();
+        if(found) { seen = TRUE; gone = 0; continue; }
+        if(!seen) continue;             //never saw one: do not trust the search
+        gone += 1000;
+        if(gone >= limit) {
+            OdinTraceExt("QUITWATCH561", limit, 0);
+            //Patch 563: not ExitProcess. Its cleanup of chrome.dll crashed in this thread
+            //and the process then stayed in the system until the next restart.
+            OSLibEndProcess563();
+            Sleep(60000);
+        }
+    }
+    return 0;
+}
+/* Patch 610: ODIN_ADDRFOCUS=1. After the start the browser window shall be active and the address
+ * line have the focus, so that one can type at once. The message is only a carrier, see focus610()
+ * in windowmsg.cpp; Chromium's command 39001 is what Ctrl+L does. Sent when the window has been painted, and again after one
+ * and three seconds, because the empty page takes the focus when it has been loaded; but not any
+ * more as soon as a key or a mouse button was pressed (windowmsg.cpp counts them). */
+volatile HWND  g_focusWnd610   = 0;
+volatile ULONG g_focusInput610 = 0;
+/* Patch 613: ODIN_WHEELACCEL=2..12 (off without it). The faster the wheel is turned, the more a notch
+ * counts: a single notch once, notches in quick succession up to that many times. Measured with the
+ * time PM gave the message, not with the time it is handled, so a busy browser changes nothing.
+ * dir: -1 down, 1 up; commit: 0 = the message is only looked at and will come again. */
+extern "C" int OdinWheelFactor613(ULONG time, int dir, int commit)
+{
+    static int   max = -1, lastDir = 0, factor = 1, logged = 0;
+    static ULONG last = 0;
+    if(max < 0) {
+        const char *e = getenv("ODIN_WHEELACCEL");
+        max = e ? atoi(e) : 0;
+        if(max < 2) max = 1;
+        if(max > 12) max = 12;
+    }
+    ULONG gap = time - last;                    /* since the last notch */
+    int   f   = 1;
+    if(!dir) return max;                        /* 614: only asked whether it is switched on */
+    if(max > 1 && lastDir == dir && gap < 250) {
+        int want = gap >= 150 ? 2 : (gap >= 80 ? 1 + max / 2 : max);
+        if(gap < 5) f = factor;                 /* 614: the driver makes several steps of one notch */
+        else
+        f = want > factor ? factor + 1 + (max > 6) : want;      /* up step by step, down at once */
+        if(f > want) f = want;
+    }
+    if(!commit) return f;
+    if(logged < 400 && OdinNav592On()) {
+        if(!logged) {
+            UINT lines = 0;
+            SystemParametersInfoW(0x0068, 0, &lines, 0);
+            OdinNav592("LINES", lines, max);
+        }
+        logged++;
+        OdinNav592("WHEEL", f * dir, lastDir ? gap : 0);
+    }
+    last = time; lastDir = dir; factor = f;
+    return f;
+}
+static BOOL CALLBACK FocusEnum610(HWND hwnd, LPARAM lParam)
+{
+    char  klass[64];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if(pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
+    if(GetWindowLongA(hwnd, GWL_STYLE) & (WS_CHILD | WS_POPUP)) return TRUE;
+    klass[0] = 0;
+    GetClassNameA(hwnd, klass, sizeof(klass));
+    if(stricmp(klass, "Chrome_WidgetWin_1")) return TRUE;
+    *(HWND *)lParam = hwnd;
+    return FALSE;
+}
+/* Patch 619: the command also opens the list of suggestions, a part of the browser's own window. Close
+ * it with Esc (lParam 2, focus610()); the address line keeps the focus. All this once only: the
+ * empty page is loaded long before (0.3 s), and a second time opened the list again. */
+volatile ULONG g_focusDone619 = 0;              /* windowmsg.cpp: the command has been carried out */
+/* Patch 625: the browser cannot give the focus from outside without opening the list. So the pictures
+ * drawn between the command and the closing of the list are not brought to the window: GDI32 leaves
+ * them out until this time (ms count, 0: show everything). lParam 3 ends it and draws all anew; if
+ * that never comes, it ends by itself after 0.9 s. */
+volatile ULONG g_holdUntil625 = 0;
+static DWORD WIN32API Focus610(LPVOID arg)
+{
+    HWND hwnd = 0;
+    int  k;
+    Sleep(150);                                 //627: was 700; the empty page is there before the first picture
+    for(k = 0; k < 60 && !hwnd && !g_focusInput610; k++) {
+        EnumWindows(FocusEnum610, (LPARAM)&hwnd);
+        if(!hwnd) Sleep(30);
+    }
+    if(!hwnd || g_focusInput610) return 0;
+    g_focusWnd610 = hwnd;                       //the thread of the window does the rest
+    PostMessageA(hwnd, WM_COMMAND, 39001, 1);
+    for(k = 0; k < 300 && !g_focusDone619; k++) Sleep(10);
+    if(g_focusDone619) {
+        Sleep(200);                             //the list is there about 0.1 s after the command
+        if(!g_focusInput610) {
+            PostMessageA(hwnd, WM_COMMAND, 39001, 2);
+            for(k = 0; k < 30 && g_focusDone619 != 2; k++) Sleep(10);
+            Sleep(80);                          //pictures with the list that are still on their way
+        }
+    }
+    PostMessageA(hwnd, WM_COMMAND, 39001, 3);
+    Sleep(2000);
+    g_focusWnd610 = 0;
+    return 0;
+}
+static void FocusStart610(void)
+{
+    static volatile LONG started = 0;
+    if(started || InterlockedExchange((LPLONG)&started, 1)) return;
+    const char *e = getenv("ODIN_ADDRFOCUS");
+    if(!e || *e != '1') return;
+    DWORD tid;
+    HANDLE h = CreateThread(NULL, 65536, Focus610, NULL, 0, &tid);
+    if(h) CloseHandle(h);
+}
+static void QuitWatchStart561(void)
+{
+    static volatile LONG started = 0;
+    if(started || InterlockedExchange((LPLONG)&started, 1)) return;
+    const char *e = getenv("ODIN_QUITWATCH");
+    int secs = e ? atoi(e) : 0;
+    if(secs < 5) return;
+    DWORD tid;
+    HANDLE h = CreateThread(NULL, 65536, QuitWatch561, (LPVOID)secs, 0, &tid);
+    if(h) CloseHandle(h);
+}
+
+/* GDI32 BitBlt hook: a full blit from a memory DC into a top level window
+ * (Chromium's software output device presents every frame this way). Keep the
+ * source as backing store of that window. */
+VOID WIN32API OdinNoteWindowBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, int sx, int sy)
+{
+    HWND  hwndDC, hwndTop, hwnd;
+    RECT  rc;
+    POINT org = {0, 0};
+    static int cnt = 0, cntFail = 0;
+    int   stage = 0;
+
+    if(!hdcDest && x == 599) {          //599: GDI32 asks for the address of the counter
+        if(hdcSrc) *(volatile ULONG **)hdcSrc = &g_odinPaintEpoch599;
+        return;
+    }
+    if(!hdcDest && x == 625) {          //625: ... and for the time up to which no picture is shown
+        if(hdcSrc) *(volatile ULONG **)hdcSrc = &g_holdUntil625;
+        return;
+    }
+    if(!GetCurrentObject(hdcSrc, 7 /*OBJ_BITMAP*/)) { stage = 1; goto fail; }
+    hwndDC = WindowFromDC(hdcDest);
+    hwndTop = hwndDC;
+    while(hwndTop && (GetWindowLongA(hwndTop, GWL_STYLE) & WS_CHILD) && GetParent(hwndTop))
+        hwndTop = GetParent(hwndTop);
+    if(!hwndTop || !IsWindow(hwndTop)) {
+        //no window for this DC: take the browser window of this process
+        ulwFindTop = 0;
+        EnumWindows(UlwEnumTop, 0);
+        hwndTop = ulwFindTop;
+        if(hwndTop) hwndDC = hwndTop;
+    }
+    if(!hwndTop || !IsWindow(hwndTop)) { stage = 2; goto fail; }
+    if(GetWindowLongA(hwndTop, GWL_STYLE) & WS_POPUP) { stage = 3; goto fail; }
+    if(GetWindowLongA(hwndTop, GWL_EXSTYLE) & WS_EX_LAYERED) { stage = 4; goto fail; }   //UpdateLayeredWindow keeps its own
+    GetClientRect(hwndTop, &rc);
+    if(cx < rc.right - 16 || cy < rc.bottom - 16) { stage = 5; goto fail; }              //only (nearly) complete frames
+    ClientToScreen(hwndDC ? hwndDC : hwndTop, &org);
+    UlwCacheStoreEx(hwndTop, hdcSrc, sx, sy, cx, cy, TRUE, TRUE, org.x + x, org.y + y);
+    QuitWatchStart561();            /* there is a browser window with contents now */
+    FocusStart610();
+    if(cnt++ < 6) OdinTraceExt("UI-blit-cache", (DWORD)hwndTop, ((DWORD)(WORD)cx << 16) | (WORD)cy);
+    return;
+fail:
+    if(cntFail++ < 12) OdinTraceExt("UI-blit-nocache", (DWORD)stage, (DWORD)hdcDest);
+}
+
+/* The margin around a popup's body (Chromium's shadow) is filled with the image
+ * below it once per show: doing it with every frame made the menu flicker. */
+typedef struct { HWND hwnd; int x, y, cx, cy; } ULWFILL;
+static ULWFILL ulwFill[8];
+
+/* popup hidden: it has to fill its margin again when it is shown next time */
+VOID UlwForgetFill(ULONG hwndArg)
+{
+    int i;
+    for(i = 0; i < 8; i++) if(ulwFill[i].hwnd == (HWND)hwndArg) ulwFill[i].hwnd = 0;
+}
+
+/* Called from the window's WM_PAINT (PM wants the update region painted). */
+BOOL UlwRepaintCached(ULONG hwndArg)
+{
+    HWND     hwnd = (HWND)hwndArg;
+    ULWCACHE e;
+    RECT     rcU, rcC, rcW;
+    POINT    org = {0, 0};
+    HDC      hdc;
+    int      i, ox, oy, w, h;
+    BOOL     fClientDC;
+    static int cnt = 0;
+
+    while(__sync_lock_test_and_set(&ulwCacheLock, 1)) Sleep(0);
+    for(i = 0; i < ULWCACHE_SLOTS; i++) if(ulwCache[i].hwnd == hwnd) break;
+    if(i < ULWCACHE_SLOTS) e = ulwCache[i];
+    __sync_lock_release(&ulwCacheLock);
+    if(i == ULWCACHE_SLOTS) return FALSE;
+
+    //the application may have deleted the source DC / bitmap in the meantime
+    if(!e.hbm || GetCurrentObject(e.hdc, 7 /*OBJ_BITMAP*/) != e.hbm)
+        return FALSE;
+    if(!GetUpdateRect(hwnd, &rcU, FALSE))
+        return FALSE;
+    GetClientRect(hwnd, &rcC);
+    if(!IntersectRect(&rcU, &rcU, &rcC))
+        return FALSE;
+
+    ClientToScreen(hwnd, &org);
+    GetWindowRect(hwnd, &rcW);
+    ox = org.x - rcW.left;
+    oy = org.y - rcW.top;
+
+    hdc = GetDC(hwnd);
+    if(!hdc) return FALSE;
+    fClientDC = e.fClient;
+    if(e.fScreen) {
+        //source (sx,sy) is the screen point (e.ox,e.oy)
+        w = rcU.right - rcU.left;  h = rcU.bottom - rcU.top;
+        BitBlt(hdc, rcU.left, rcU.top, w, h, e.hdc, e.sx + org.x + rcU.left - e.ox, e.sy + org.y + rcU.top - e.oy, SRCCOPY);
+    }
+    else
+    if(fClientDC && (GetWindowLongA(hwnd, GWL_STYLE) & WS_POPUP)) {
+        //popup: again only the opaque body, not the shadow margin
+        IntersectClipRect(hdc, rcU.left, rcU.top, rcU.right, rcU.bottom);
+        if(!UlwOpaqueBlit(hdc, e.cx, e.cy, e.hdc, e.sx, e.sy, NULL))
+            BitBlt(hdc, rcU.left, rcU.top, rcU.right - rcU.left, rcU.bottom - rcU.top,
+                   e.hdc, e.sx + rcU.left, e.sy + rcU.top, SRCCOPY);
+    }
+    else {
+        w = rcU.right - rcU.left;  h = rcU.bottom - rcU.top;
+        if(fClientDC) { ox = 0; oy = 0; }
+        BitBlt(hdc, rcU.left, rcU.top, w, h, e.hdc, e.sx + ox + rcU.left, e.sy + oy + rcU.top, SRCCOPY);
+    }
+    ReleaseDC(hwnd, hdc);
+    if(cnt++ < 40)
+        OdinTraceExt("UI-ulw-repaint", ((DWORD)(WORD)rcU.left << 16) | (WORD)rcU.top,
+                     ((DWORD)(WORD)rcU.right << 16) | (WORD)rcU.bottom);
+    return TRUE;
+}
+
+/*****************************************************************************
  *              UpdateLayeredWindow (USER32.@)
  */
 BOOL WIN32API UpdateLayeredWindow(HWND hwnd, HDC hdcDst, POINT *pptDst,SIZE *psize,
                                   HDC hdcSrc, POINT *pptSrc, COLORREF crKey, BLENDFUNCTION *pblend,
                                   DWORD dwFlags)
 {
-    dprintf(("USER32: UpdateLayeredWindow(%08xh, %08xh, %08xh, %08xh, %08xh, "
-             "%08xh, %08xh, %08xh, %08xh) not implemented\n",
-             hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags));
-    return FALSE;
+    //PM has no per-pixel alpha windows: move/size the window as asked and copy
+    //the source bitmap into it opaque (Chromium paints its browser window this
+    //way when it is a layered window).
+    static int cnt = 0;
+    RECT  rc;
+    HDC   hdc;
+    int   cx, cy;
+    BOOL  ret = TRUE;
+
+    if(cnt++ < 50)
+        OdinTraceExt("UI-ulw", (DWORD)hwnd, (DWORD)hdcSrc | (psize ? ((DWORD)psize->cx << 16) : 0));
+    if(!IsWindow(hwnd)) {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    GetWindowRect(hwnd, &rc);
+    cx = psize ? psize->cx : rc.right - rc.left;
+    cy = psize ? psize->cy : rc.bottom - rc.top;
+    if(pptDst || psize) {
+        SetWindowPos(hwnd, 0, pptDst ? pptDst->x : rc.left, pptDst ? pptDst->y : rc.top,
+                     cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | (pptDst ? 0 : SWP_NOMOVE) | (psize ? 0 : SWP_NOSIZE));
+    }
+    if(hdcSrc) {
+        //A frameless popup (Chromium menu) has no non-client area: the PM frame window DC
+        //excludes the client window (WS_CLIPCHILDREN) and is therefore completely clipped
+        //away (GetClipBox == NULLREGION). Draw into the client area DC instead.
+        BOOL fClientDC = !(GetWindowLongA(hwnd, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) &&
+                         !(GetWindowLongA(hwnd, GWL_EXSTYLE) & (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME));
+        hdc = fClientDC ? GetDC(hwnd) : GetWindowDC(hwnd);
+        if(hdc) {
+            static int cntDiag = 0;
+            BOOL fDiag = (cntDiag < 40 && (GetWindowLongA(hwnd, GWL_STYLE) & WS_POPUP));
+            RECT rcClip = {0,0,0,0};
+            int  clipType = 0;
+            COLORREF s1 = 0, s2 = 0;
+            if(fDiag) {
+                cntDiag++;
+                clipType = GetClipBox(hdc, &rcClip);
+                s1 = GetPixel(hdcSrc, 20, 20);
+                s2 = GetPixel(hdcSrc, cx / 2, cy / 4);
+            }
+            {
+                RECT rcBody = {0, 0, 0, 0};
+                BOOL fDone  = FALSE;
+                if(fClientDC && (GetWindowLongA(hwnd, GWL_STYLE) & WS_POPUP) && cx > 0 && cy > 0) {
+                    //Compose menu + what is below it (the shadow margin of the PM window is
+                    //rectangular) in a memory bitmap and put it on the screen with one blit:
+                    //no flicker, and everything stale under the popup gets repainted.
+                    static HDC     hdcMem = 0;
+                    static HBITMAP hbmMem = 0, hbmOld = 0;
+                    static int     memCx = 0, memCy = 0;
+                    if(hdcMem && (memCx != cx || memCy != cy)) {
+                        SelectObject(hdcMem, hbmOld);
+                        DeleteObject(hbmMem);
+                        DeleteDC(hdcMem);
+                        hdcMem = 0; hbmMem = 0;
+                    }
+                    if(!hdcMem) {
+                        hdcMem = CreateCompatibleDC(hdc);
+                        hbmMem = hdcMem ? CreateCompatibleBitmap(hdc, cx, cy) : 0;
+                        if(hbmMem) { hbmOld = (HBITMAP)SelectObject(hdcMem, hbmMem); memCx = cx; memCy = cy; }
+                        else if(hdcMem) { DeleteDC(hdcMem); hdcMem = 0; }
+                    }
+                    if(hdcMem) {
+                        POINT po = {0, 0};
+                        RECT  rcAll;
+                        static int cntFill = 0;
+                        int   nb;
+                        ClientToScreen(hwnd, &po);
+                        SetRect(&rcAll, po.x, po.y, po.x + cx, po.y + cy);
+                        PatBlt(hdcMem, 0, 0, cx, cy, BLACKNESS);
+                        nb = UlwCopyBelow(hdcMem, po.x, po.y, &rcAll, hwnd);
+                        if(cntFill++ < 20) OdinTraceExt("UI-ulw-fillbelow", (DWORD)hwnd, (DWORD)nb);
+                        if(nb > 0 && UlwOpaqueBlit(hdcMem, cx, cy, hdcSrc, pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, &rcBody)) {
+                            ret = BitBlt(hdc, 0, 0, cx, cy, hdcMem, 0, 0, SRCCOPY);
+                            fDone = TRUE;
+                        }
+                    }
+                }
+                if(!fDone) {
+                    if(fClientDC && UlwOpaqueBlit(hdc, cx, cy, hdcSrc, pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, &rcBody))
+                        ret = TRUE;
+                    else
+                        ret = BitBlt(hdc, 0, 0, cx, cy, hdcSrc, pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, SRCCOPY);
+                }
+            }
+            if(ret) UlwCacheStore(hwnd, hdcSrc, pptSrc ? pptSrc->x : 0, pptSrc ? pptSrc->y : 0, cx, cy, fClientDC);
+            if(fDiag) {
+                //diagnostics (ODIN_TRACE): is the destination clipped away / is the source empty?
+                OdinTraceExt("UI-ulw-blit", ret, clipType);
+                OdinTraceExt("UI-ulw-clip", ((DWORD)(WORD)rcClip.left << 16) | (WORD)rcClip.top,
+                             ((DWORD)(WORD)rcClip.right << 16) | (WORD)rcClip.bottom);
+                OdinTraceExt("UI-ulw-src-px", s1, s2);
+                OdinTraceExt("UI-ulw-dst-px", GetPixel(hdc, 20, 20), GetPixel(hdc, cx / 2, cy / 4));
+                {
+                    Win32BaseWindow *wnd = Win32BaseWindow::GetWindowFromHandle(hwnd);
+                    if(wnd) {
+                        HWND hwndFrame = wnd->getOS2FrameWindowHandle();
+                        HWND hwndPrev  = OSLibWinQueryPrevWindow(hwndFrame);
+                        Win32BaseWindow *wndPrev = hwndPrev ? Win32BaseWindow::GetWindowFromOS2Handle(hwndPrev) : NULL;
+                        OdinTraceExt("UI-ulw-pm", (DWORD)OSLibWinIsWindowShowing(hwndFrame), (DWORD)hwndPrev);
+                        OdinTraceExt("UI-ulw-pm-above", (DWORD)(wndPrev ? wndPrev->getWindowHandle() : 0), (DWORD)IsWindowVisible(hwnd));
+                        if(wndPrev) RELEASE_WNDOBJ(wndPrev);
+                        RELEASE_WNDOBJ(wnd);
+                    }
+                }
+            }
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+    return ret;
 }
 
 //******************************************************************************
@@ -837,6 +1539,28 @@ BOOL WIN32API ShowWindow(HWND hwnd, INT nCmdShow)
         ret = window->ShowWindow(nCmdShow);
     w95_v65_window_trace("ShowWindow/LEAVE", hwnd, nCmdShow, v39Before,
                          window->getStyle(), 0, ret);
+    if(uiTraceOk()) {
+        OdinTraceExt("UI-show", (DWORD)hwnd, nCmdShow);
+        OdinTraceExt("UI-show-style", v39Before, window->getStyle());
+        uiTraceRect("UI-show-rect", hwnd);
+        if(!(window->getStyle() & WS_CHILD)) {
+            /* patch 241 diagnostic: where PM really put the frame (PM y runs bottom-up) */
+            SWP pm241;
+            memset(&pm241, 0, sizeof(pm241));
+            if(OSLibWinQueryWindowPos(window->getOS2FrameWindowHandle(), &pm241)) {
+                OdinTraceExt("UI-pmpos241", (DWORD)pm241.x, (DWORD)pm241.y);
+                OdinTraceExt("UI-pmsize241", (DWORD)pm241.cx, (DWORD)pm241.cy);
+            }
+        }
+        if(!(window->getStyle() & WS_CHILD)) {
+            /* PM side: own frame, visible?, active PM window, topmost PM window */
+            HWND fr = window->getOS2FrameWindowHandle();
+            OdinTraceExt("UI-show-pm", (DWORD)fr, OSLibWinIsWindowVisible(fr));
+            OdinTraceExt("UI-show-pm2", (DWORD)OSLibWinQueryActiveWindow(),
+                         (DWORD)OSLibWinQueryWindow(1 /*HWND_DESKTOP*/, QWOS_TOP));
+            OdinTraceExt("UI-show-w32", (DWORD)GetActiveWindow(), (DWORD)GetForegroundWindow());
+        }
+    }
     RELEASE_WNDOBJ(window);
     return ret;
 }
@@ -889,8 +1613,18 @@ BOOL WIN32API SetWindowPos(HWND hwnd, HWND hwndInsertAfter, INT x,
         if(!(fuFlags & SWP_NOSIZE) && DDGetGameSize((ULONG)hwnd, &gw, &gh) &&
            cx == gw && cy == gh && x == 0 && y == 0 && DD_CALLER_IS_APP())
         {
-            cx = GetSystemMetrics(SM_CXSCREEN);
-            cy = GetSystemMetrics(SM_CYSCREEN);
+            /* ODIN_HLCENTER06_WINDOW */
+            char hlCenterEnv[8];
+            if(GetEnvironmentVariableA("ODIN_HL_CENTER", hlCenterEnv, sizeof(hlCenterEnv))) {
+                int hlSw = GetSystemMetrics(SM_CXSCREEN), hlSh = GetSystemMetrics(SM_CYSCREEN);
+                x = (hlSw - gw) / 2; y = (hlSh - gh) / 2;
+                cx = gw; cy = gh;
+                OdinTraceExt("HL06-app-center", ((DWORD)(WORD)x << 16) | (WORD)y,
+                             ((DWORD)(WORD)cx << 16) | (WORD)cy);
+            } else {
+                cx = GetSystemMetrics(SM_CXSCREEN);
+                cy = GetSystemMetrics(SM_CYSCREEN);
+            }
             dprintf(("SetWindowPos: game size %dx%d -> screen %dx%d", gw, gh, cx, cy));
         }
     }
@@ -925,8 +1659,8 @@ BOOL WIN32API SetWindowPos(HWND hwnd, HWND hwndInsertAfter, INT x,
         v65klass[0] = 0;
         GetClassNameA(hwnd, v65klass, sizeof(v65klass));
         if (!strncmp(v65klass, "bosa_sdm_", 9)) {
-            FILE *v65f = fopen("Z:\\WORD95_TEST.LOG", "a");
-            if (!v65f) v65f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            FILE *v65f = w95open("Z:\\WORD95_TEST.LOG");
+            if (!v65f) v65f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
             if (v65f) {
                 fprintf(v65f, "V66 CUSTOMIZE SWP_NOSIZE requested after=%08lX x=%d y=%d cx=%d cy=%d flags=%08lX\n",
                         (unsigned long)hwndInsertAfter, x, y, cx, cy,
@@ -940,6 +1674,18 @@ BOOL WIN32API SetWindowPos(HWND hwnd, HWND hwndInsertAfter, INT x,
         }
     }
     BOOL ret = window->SetWindowPos(hwndInsertAfter, x, y, cx, cy, fuFlags);
+    if(uiTraceOk()) {
+        OdinTraceExt("UI-swp", (DWORD)hwnd, fuFlags);
+        OdinTraceExt("UI-swp-req", UI_XY(x, y), UI_XY(cx, cy));
+        uiTraceRect("UI-swp-rect", hwnd);
+        if(!(window->getStyle() & WS_CHILD)) {
+            SWP pm241;
+            memset(&pm241, 0, sizeof(pm241));
+            if(OSLibWinQueryWindowPos(window->getOS2FrameWindowHandle(), &pm241)) {
+                OdinTraceExt("UI-swp-pm241", (DWORD)pm241.x, (DWORD)pm241.y);
+            }
+        }
+    }
     w95_v65_window_trace("SetWindowPos/LEAVE", hwnd, 0, v39Before, window->getStyle(), fuFlags, ret);
     RELEASE_WNDOBJ(window);
     return ret;
@@ -1198,6 +1944,16 @@ HWND WIN32API SetFocus(HWND hwnd)
 
     hwnd_O = window->getOS2WindowHandle();
     w95_v65_focus_event("SetFocus/OS2_HANDLE", hwnd, (unsigned long)hwnd_O, 0);
+    {
+        //Windows keeps the focus window per thread even while the window is
+        //hidden or the program is not in the foreground; PM refuses the focus
+        //then. Remember the request for GetFocus (Paint Shop Pro 6: dialog
+        //bars set the focus while the main frame is still hidden).
+        extern HWND hwndOdinLastFocus;
+        static int nSFTrace = 0;
+        hwndOdinLastFocus = hwnd;
+        if(nSFTrace++ < 40) OdinTraceExt("USR-setfocus", (DWORD)hwnd, 0);
+    }
     lastFocus = OSLibWinQueryFocus (OSLIB_HWND_DESKTOP);
     w95_v65_focus_event("SetFocus/OLD_OS2", hwnd, (unsigned long)lastFocus, 0);
 
@@ -1248,8 +2004,8 @@ HWND WIN32API SetFocus(HWND hwnd)
              * relationship and current Win32 activation state. No focus or
              * z-order changes are made by this diagnostic block. */
             {
-                FILE *f = fopen("Z:\\WORD95_TEST.LOG", "a");
-                if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+                FILE *f = w95open("Z:\\WORD95_TEST.LOG");
+                if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
                 if (f) {
                     fprintf(f, "V66 CUSTOMIZE CONTEXT hwnd=%08lX owner=%08lX parent=%08lX "
                                "native=%08lX oldNative=%08lX oldWin=%08lX "
@@ -1297,6 +2053,27 @@ HWND WIN32API SetFocus(HWND hwnd)
 }
 //******************************************************************************
 //******************************************************************************
+//Callback for GetFocus: finds the first unowned top-level window of the
+//thread. Gives up (returns 0 in *lParam) as soon as a visible one exists.
+static BOOL CALLBACK OdinFocusTopEnum(HWND hwnd, LPARAM lParam)
+{
+    HWND *pRes = (HWND *)lParam;
+    LONG  style = GetWindowLongA(hwnd, GWL_STYLE);
+
+    if(style & WS_CHILD) return TRUE;
+    if(style & WS_VISIBLE) {
+        *pRes = 0;
+        return FALSE;
+    }
+    //only real main windows (caption, enabled), not hidden helper windows
+    //like OLE's or DDE's
+    if((style & WS_CAPTION) == WS_CAPTION && !(style & WS_DISABLED) &&
+       GetWindow(hwnd, GW_OWNER) == 0 && *pRes == 0)
+        *pRes = hwnd;
+    return TRUE;
+}
+//******************************************************************************
+//******************************************************************************
 HWND WIN32API GetFocus()
 {
  TEB *teb;
@@ -1307,13 +2084,56 @@ HWND WIN32API GetFocus()
         DebugInt3();
         return 0;
     }
+    static int nGFTrace = 0;
     //If keystrokes are ignored (SetFocus(0)), then return 0
     if(fIgnoreKeystrokes) {
         dprintf(("GetFocus; returning 0 after SetFocus(0) call"));
+        if(nGFTrace++ < 40) OdinTraceExt("USR-getfocus-ignore", 0, 0);
         return 0;
     }
     hwnd = OSLibWinQueryFocus(OSLIB_HWND_DESKTOP);
+    if(nGFTrace < 40) {
+        extern HWND hwndOdinLastFocus;
+        nGFTrace++;
+        OdinTraceExt("USR-getfocus-pm", (DWORD)hwnd, (DWORD)OS2ToWin32Handle(hwnd));
+        OdinTraceExt("USR-getfocus-last", (DWORD)hwndOdinLastFocus, (DWORD)Win32BaseWindow::GetActiveWindow());
+        OdinTraceExt("USR-getfocus-tid", GetCurrentThreadId(),
+                     hwndOdinLastFocus ? GetWindowThreadProcessId(hwndOdinLastFocus, NULL) : 0);
+    }
     hwnd = OS2ToWin32Handle(hwnd);
+    if(hwnd == 0)
+    {
+        //No window of ours has the PM focus (yet): a just started program is
+        //not the PM foreground application while it builds its windows, or
+        //PM gave the focus to a frame we don't map. Windows keeps a focus
+        //window per thread; give back the last window of this thread that
+        //had the focus, else its active window. Paint Shop Pro 6 saves and
+        //restores the focus with GetFocus while it lays out its toolbars and
+        //crashed on the NULL window.
+        extern HWND hwndOdinLastFocus;
+        DWORD tid = GetCurrentThreadId();
+        HWND  cand = hwndOdinLastFocus;
+        if(!cand || !IsWindow(cand) || GetWindowThreadProcessId(cand, NULL) != tid)
+            cand = Win32BaseWindow::GetActiveWindow();
+        if(!cand || !IsWindow(cand) || GetWindowThreadProcessId(cand, NULL) != tid) {
+            //Still nothing: the program is building its (hidden) main window,
+            //e.g. Paint Shop Pro 6 lays out its toolbars in the main frame's
+            //WM_CREATE and saves/restores the focus without a NULL check.
+            //Use the thread's hidden, unowned top-level window then. Once a
+            //window is visible this does not apply anymore.
+            cand = 0;
+            EnumThreadWindows(tid, OdinFocusTopEnum, (LPARAM)&cand);
+            if(cand) {
+                static int nTopTrace = 0;
+                if(nTopTrace++ < 20) OdinTraceExt("USR-getfocus-hiddentop", (DWORD)cand, 0);
+            }
+        }
+        if(cand && IsWindow(cand) && GetWindowThreadProcessId(cand, NULL) == tid) {
+            static int nTrace = 0;
+            if(nTrace++ < 20) OdinTraceExt("USR-getfocus-fallback", (DWORD)cand, 0);
+            hwnd = cand;
+        }
+    }
     dprintf(("USER32: GetFocus %x\n", hwnd));
     return hwnd;
 }
@@ -1490,6 +2310,10 @@ BOOL WIN32API SetWindowTextA(HWND hwnd,  LPCSTR lpsz)
         return 0;
     }
     dprintf(("SetWindowTextA %x %s", hwnd, lpsz));
+    {
+        static int cnt = 0;
+        if(cnt++ < 400 && lpsz && *lpsz) OdinTraceStrExt("UI-settext", lpsz, (DWORD)hwnd, 0);
+    }
     BOOL ret = window->SetWindowTextA((LPSTR)lpsz);
     RELEASE_WNDOBJ(window);
     return ret;
@@ -1509,6 +2333,11 @@ BOOL WIN32API SetWindowTextW( HWND hwnd,  LPCWSTR lpsz)
     dprintf(("SetWindowTextW %x %ls", hwnd, lpsz));
     BOOL ret = window->SetWindowTextW((LPWSTR)lpsz);
     RELEASE_WNDOBJ(window);
+    if(OdinNav592On() && lpsz) {
+        ULONG len = 0, sum = 0;
+        for(; lpsz[len]; len++) sum = sum * 31 + lpsz[len];
+        OdinNav592("TITLE", len, sum);
+    }
     return ret;
 }
 /*******************************************************************
@@ -1531,6 +2360,7 @@ BOOL WIN32API SetForegroundWindow(HWND hwnd)
     dprintf((" SetForegroundWindow %x", hwnd));
     w95_v65_focus_event("SetForegroundWindow/ENTER", hwnd, 0, 0);
     BOOL v65ret = SetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    if(uiTraceOk()) OdinTraceExt("UI-setforeground", (DWORD)hwnd, v65ret);
     w95_v65_focus_event("SetForegroundWindow/LEAVE", hwnd, 0, (unsigned long)v65ret);
     return v65ret;
 }
@@ -1603,7 +2433,7 @@ BOOL WIN32API AdjustWindowRectEx( PRECT rect, DWORD style, BOOL menu, DWORD exSt
     if ((style & WS_CAPTION) == WS_CAPTION)
     {
         if (exStyle & WS_EX_TOOLWINDOW)
-            rect->top -= GetSystemMetrics(SM_CYSMCAPTION);
+            rect->top -= FRAME_CYSMCAPTION;
         else
             rect->top -= GetSystemMetrics(SM_CYCAPTION);
     }

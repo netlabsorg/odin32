@@ -1,0 +1,14 @@
+LIBRARY NCRYPT INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - ncrypt'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ NCryptOpenStorageProvider      = "_NCryptOpenStorageProvider@12"   @1
+ NCryptFreeObject               = "_NCryptFreeObject@4"   @2
+ NCryptGetProperty              = "_NCryptGetProperty@24"   @3
+ NCryptImportKey                = "_NCryptImportKey@32"   @4
+ NCryptSignHash                 = "_NCryptSignHash@32"   @5
+ NCryptDecrypt                  = "_NCryptDecrypt@32"   @6
+ NCryptSecretAgreement          = "_NCryptSecretAgreement@16"   @7
+ NCryptDeriveKey                = "_NCryptDeriveKey@28"   @8

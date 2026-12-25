@@ -13,6 +13,7 @@
  */
 #include <os2win.h>
 #include <string.h>
+#include <stdlib.h>
 #include "odintrace.h"
 
 #define FF_NOT_IMPL   ERROR_CALL_NOT_IMPLEMENTED
@@ -22,9 +23,12 @@ typedef struct {
     PVOID                  ctx;
 } FFWORKITEM;
 
+extern "C" void OdinNameThread(const char *name);      /* hangdump.cpp */
+
 static DWORD WINAPI ffWorkItemThread(LPVOID p)
 {
     FFWORKITEM item = *(FFWORKITEM *)p;
+    OdinNameThread("OdinWorkItem");
     HeapFree(GetProcessHeap(), 0, p);
     return item.func(item.ctx);
 }
@@ -96,6 +100,12 @@ BOOL WINAPI SetDllDirectoryW(LPCWSTR path)
     return TRUE;
 }
 
+/* Patch 666: installer of Java 8 */
+BOOL WINAPI SetDllDirectoryA(LPCSTR path)
+{
+    return TRUE;
+}
+
 DWORD WINAPI SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD spin)
 {
     return 0;
@@ -107,8 +117,146 @@ HANDLE WINAPI CreateMemoryResourceNotification(DWORD type)
 }
 
 /*****************************************************************************
- * Timer queues (only used by the Microsoft concurrency runtime): not supported
+ * Timer queues
+ *
+ * Patch 633: timers of the default queue work. LibreOffice drives its whole scheduler with them
+ * (vcl/win/app/saltimer.cxx): without them everything that is due "in n ms" - finishing the first
+ * picture of a window, scrolling menus, tooltips, the cursor - waited for the next message by chance,
+ * usually a mouse move. One thread serves all timers. Callbacks with WT_EXECUTEINTIMERTHREAD run in
+ * it, the others as a work item. Own queues (CreateTimerQueue, only the Microsoft concurrency runtime)
+ * are still not supported. ODIN_TIMERQUEUE=0 restores the old behaviour.
  *****************************************************************************/
+typedef VOID (WINAPI *TQ633_CALLBACK)(PVOID, BOOLEAN);
+BOOL WINAPI QueueUserWorkItem(LPTHREAD_START_ROUTINE func, PVOID ctx, ULONG flags);   /* below */
+
+typedef struct TQ633TIMER {
+    struct TQ633TIMER *next;
+    TQ633_CALLBACK cb;
+    PVOID          param;
+    DWORD          due;                   /* GetTickCount() */
+    DWORD          period;
+    ULONG          flags;
+    BOOL           active;                /* will fire (again) */
+    BOOL           deleted;               /* out of the list, freed with the last callback */
+    int            running;               /* callbacks on their way or running */
+    HANDLE         completion;            /* set after the last callback of a deleted timer */
+} TQ633TIMER;
+
+#define TQ633_INTIMERTHREAD  0x00000020
+#define TQ633_ONLYONCE       0x00000008
+
+static TQ633TIMER      *tq633List = NULL;
+static CRITICAL_SECTION tq633Lock;
+static volatile LONG    tq633Init = 0;          /* 0 no, 1 in progress, 2 ready, 3 not available */
+static HANDLE           tq633Wake = 0;          /* auto reset: the timer thread looks at the list again */
+static BOOL             tq633Waiting = FALSE;   /* timer thread waits ... */
+static BOOL             tq633Forever = FALSE;   /* ... without a limit */
+static DWORD            tq633Until   = 0;       /* ... or until then */
+
+/* under tq633Lock: end of a callback */
+static void tq633Done(TQ633TIMER *t)
+{
+    if(--t->running == 0 && t->deleted) {
+        HANDLE completion = t->completion;
+        HeapFree(GetProcessHeap(), 0, t);
+        if(completion) SetEvent(completion);
+    }
+}
+
+static DWORD WINAPI tq633Work(LPVOID p)
+{
+    TQ633TIMER *t = (TQ633TIMER *)p;
+    t->cb(t->param, TRUE);
+    EnterCriticalSection(&tq633Lock);
+    tq633Done(t);
+    LeaveCriticalSection(&tq633Lock);
+    return 0;
+}
+
+static DWORD WINAPI tq633Thread(LPVOID)
+{
+    OdinNameThread("OdinTimerQueue");
+    EnterCriticalSection(&tq633Lock);
+    for(;;) {
+        DWORD       now  = GetTickCount();
+        TQ633TIMER *t, *best = NULL;
+        for(t = tq633List; t; t = t->next)
+            if(t->active && (!best || (LONG)(t->due - best->due) < 0)) best = t;
+
+        if(best && (LONG)(best->due - now) <= 0) {
+            if(best->period && !(best->flags & TQ633_ONLYONCE)) {
+                best->due += best->period;
+                if((LONG)(best->due - now) <= 0) best->due = now + best->period;    /* fell behind */
+            }
+            else best->active = FALSE;
+            best->running++;
+            t = best;
+            BOOL inThread = (t->flags & TQ633_INTIMERTHREAD) != 0;
+            LeaveCriticalSection(&tq633Lock);
+            if(inThread || !QueueUserWorkItem(tq633Work, t, 0))
+                tq633Work(t);
+            EnterCriticalSection(&tq633Lock);
+            continue;
+        }
+        tq633Forever = (best == NULL);
+        tq633Until   = best ? best->due : 0;
+        tq633Waiting = TRUE;
+        DWORD ms = best ? best->due - now : INFINITE;
+        LeaveCriticalSection(&tq633Lock);
+        WaitForSingleObject(tq633Wake, ms);
+        EnterCriticalSection(&tq633Lock);
+        tq633Waiting = FALSE;
+    }
+    return 0;
+}
+
+static BOOL tq633Ready(void)
+{
+    while(tq633Init != 2) {
+        if(tq633Init == 3) return FALSE;
+        if(InterlockedCompareExchange((LONG *)&tq633Init, 1, 0) == 0) {
+            const char *e = getenv("ODIN_TIMERQUEUE");
+            DWORD  tid;
+            HANDLE h = 0;
+            if(!(e && *e == '0')) {
+                InitializeCriticalSection(&tq633Lock);
+                tq633Wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+                if(tq633Wake) h = CreateThread(NULL, 0x10000, tq633Thread, NULL, 0, &tid);
+            }
+            if(h) CloseHandle(h);
+            tq633Init = h ? 2 : 3;
+        }
+        else if(tq633Init == 1) Sleep(1);
+    }
+    return TRUE;
+}
+
+/* under tq633Lock: wake the thread if it would sleep past this timer */
+static void tq633Kick(TQ633TIMER *t)
+{
+    if(tq633Waiting && (tq633Forever || (LONG)(t->due - tq633Until) < 0)) {
+        tq633Waiting = FALSE;             /* one wake is enough until it waits again */
+        SetEvent(tq633Wake);
+    }
+}
+
+/* under tq633Lock; address of the link to the timer or NULL */
+static TQ633TIMER **tq633Find(HANDLE timer)
+{
+    TQ633TIMER **pp;
+    for(pp = &tq633List; *pp; pp = &(*pp)->next)
+        if((HANDLE)*pp == timer) return pp;
+    return NULL;
+}
+
+static void tq633Arm(TQ633TIMER *t, DWORD due, DWORD period)
+{
+    t->active = (due != INFINITE);
+    t->due    = GetTickCount() + (due > 0x7FFFFFFF ? 0x7FFFFFFF : due);
+    t->period = period;
+    if(t->active) tq633Kick(t);
+}
+
 HANDLE WINAPI CreateTimerQueue(void)
 {
     SetLastError(FF_NOT_IMPL);
@@ -118,25 +266,416 @@ HANDLE WINAPI CreateTimerQueue(void)
 BOOL WINAPI CreateTimerQueueTimer(PHANDLE timer, HANDLE queue, PVOID cb, PVOID param,
                                   DWORD due, DWORD period, ULONG flags)
 {
-    SetLastError(FF_NOT_IMPL);
-    return FALSE;
+    static int trace = 5;
+    TQ633TIMER *t;
+
+    if(queue || !tq633Ready()) { SetLastError(FF_NOT_IMPL); return FALSE; }
+    if(!timer || !cb) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    t = (TQ633TIMER *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*t));
+    if(!t) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    t->cb    = (TQ633_CALLBACK)cb;
+    t->param = param;
+    t->flags = flags;
+    if(trace > 0) { trace--; OdinTrace("TQ633-create", NULL, due, flags); }
+
+    EnterCriticalSection(&tq633Lock);
+    t->next   = tq633List;
+    tq633List = t;
+    *timer    = (HANDLE)t;                /* before the callback can run */
+    tq633Arm(t, due, period);
+    LeaveCriticalSection(&tq633Lock);
+    return TRUE;
 }
 
 BOOL WINAPI ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG due, ULONG period)
 {
-    SetLastError(FF_NOT_IMPL);
-    return FALSE;
+    TQ633TIMER **pp;
+
+    if(queue || !tq633Ready()) { SetLastError(FF_NOT_IMPL); return FALSE; }
+    EnterCriticalSection(&tq633Lock);
+    pp = tq633Find(timer);
+    if(pp) tq633Arm(*pp, due, period);
+    LeaveCriticalSection(&tq633Lock);
+    if(!pp) SetLastError(ERROR_INVALID_PARAMETER);
+    return pp != NULL;
 }
 
 BOOL WINAPI DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE completion)
 {
-    SetLastError(FF_NOT_IMPL);
-    return FALSE;
+    TQ633TIMER **pp, *t;
+    HANDLE       hEvent = completion, hWait = 0;
+    BOOL         pending = FALSE;
+
+    if(queue || !tq633Ready()) { SetLastError(FF_NOT_IMPL); return FALSE; }
+    if(completion == INVALID_HANDLE_VALUE) hEvent = 0;
+
+    EnterCriticalSection(&tq633Lock);
+    pp = tq633Find(timer);
+    if(!pp) {
+        LeaveCriticalSection(&tq633Lock);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    t   = *pp;
+    *pp = t->next;
+    t->active = FALSE;
+    if(t->running == 0)
+        HeapFree(GetProcessHeap(), 0, t);
+    else {
+        if(completion == INVALID_HANDLE_VALUE) hEvent = hWait = CreateEventA(NULL, TRUE, FALSE, NULL);
+        t->completion = hEvent;
+        t->deleted    = TRUE;             /* tq633Done frees it */
+        hEvent  = 0;
+        pending = TRUE;
+    }
+    LeaveCriticalSection(&tq633Lock);
+
+    if(hEvent) SetEvent(hEvent);          /* nothing was running */
+    if(hWait) {                           /* INVALID_HANDLE_VALUE: return after the callback */
+        WaitForSingleObject(hWait, INFINITE);
+        CloseHandle(hWait);
+        pending = FALSE;
+    }
+    if(pending) { SetLastError(997 /* ERROR_IO_PENDING */); return FALSE; }
+    return TRUE;
+}
+
+/*****************************************************************************
+ * Registered waits (RegisterWaitForSingleObject): one wait thread per
+ * registration.  Chromium's ObjectWatcher uses them for every socket, pipe and
+ * process event; without them a connect never completes (ERR_TIMED_OUT).
+ *****************************************************************************/
+typedef VOID (WINAPI *ODIN_WAITORTIMERCALLBACK)(PVOID, BOOLEAN);
+
+extern "C" void OdinNameThread(const char *name);      /* hangdump.cpp: name for the thread census */
+
+struct ODINWAITER;
+typedef struct {
+    HANDLE                   hObject;
+    HANDLE                   hCancel;     /* own thread: manual reset, set by UnregisterWait(Ex) */
+    HANDLE                   hThread;
+    DWORD                    tid;
+    ODIN_WAITORTIMERCALLBACK cb;
+    PVOID                    ctx;
+    DWORD                    timeout;
+    ULONG                    flags;
+    LONG                     refs;        /* wait thread + registration */
+    struct ODINWAITER       *waiter;      /* pooled: the shared wait thread, else NULL */
+    DWORD                    due;         /* pooled with timeout: GetTickCount() when it times out */
+    HANDLE                   completion;  /* 383: signal only after worker/list/callback refs drain */
+} ODINREGWAIT;
+
+#define ODIN_WT_EXECUTEINWAITTHREAD 0x00000004
+#define ODIN_WT_EXECUTEONLYONCE     0x00000008
+
+static int regWaitTrace = 60;
+
+static void regWaitRelease(ODINREGWAIT *w)
+{
+    if(InterlockedDecrement(&w->refs) == 0) {
+        HANDLE completion = w->completion;
+        if(w->hCancel) CloseHandle(w->hCancel);
+        if(w->hThread) CloseHandle(w->hThread);
+        HeapFree(GetProcessHeap(), 0, w);
+        if(completion) SetEvent(completion);
+    }
+}
+
+static DWORD WINAPI regWaitThread(LPVOID p)
+{
+    ODINREGWAIT *w = (ODINREGWAIT *)p;
+    HANDLE       h[2];
+
+    OdinNameThread("OdinRegWait");
+    h[0] = w->hCancel;
+    h[1] = w->hObject;
+    for(;;) {
+        DWORD rc = WaitForMultipleObjects(2, h, FALSE, w->timeout);
+        if(rc == WAIT_OBJECT_0 || rc == WAIT_FAILED || rc == WAIT_ABANDONED_0)
+            break;
+        if(WaitForSingleObject(w->hCancel, 0) == WAIT_OBJECT_0)
+            break;
+        w->cb(w->ctx, (BOOLEAN)(rc == WAIT_TIMEOUT));
+        if(w->flags & ODIN_WT_EXECUTEONLYONCE)
+            break;
+    }
+    regWaitRelease(w);
+    return 0;
+}
+
+/*
+ * Shared wait threads for registrations with WT_EXECUTEINWAITTHREAD (Chromium's ObjectWatcher:
+ * every socket, pipe and process event). One thread per registration cost 768 KB of the space
+ * below 512 MB each; on pages with many connections 130 of them filled it (alias failure, crash).
+ * Like Windows, one thread now waits for up to WAITER_MAX objects and runs their callbacks itself.
+ * All other registrations keep their own thread (their callbacks may block).
+ */
+#define WAITER_MAX    30
+#define WAITERS_MAX   64
+
+typedef struct ODINWAITER {
+    HANDLE       hChange;                 /* auto reset: the list changed */
+    DWORD        tid;
+    int          n;
+    ODINREGWAIT *reg[WAITER_MAX];
+    ODINREGWAIT *volatile running;        /* callback running now */
+    volatile LONG gen;                    /* +1 each time the wait list is built */
+    volatile LONG inWait;                 /* waiting on the handles of list <gen> */
+} ODINWAITER;
+
+static ODINWAITER      *waiters[WAITERS_MAX];
+static int              nWaiters = 0;
+static CRITICAL_SECTION waitLock;
+static volatile LONG    waitLockInit = 0;
+
+static void waitLockEnter(void)
+{
+    if(waitLockInit != 2) {
+        if(InterlockedCompareExchange((LONG *)&waitLockInit, 1, 0) == 0) {
+            InitializeCriticalSection(&waitLock);
+            waitLockInit = 2;
+        }
+        else while(waitLockInit != 2) Sleep(1);
+    }
+    EnterCriticalSection(&waitLock);
+}
+
+/* under waitLock: 1 if it was in the list (the caller then owns the waiter's reference) */
+static int waiterRemove(ODINWAITER *wt, ODINREGWAIT *w)
+{
+    int i;
+    for(i = 0; i < wt->n; i++) {
+        if(wt->reg[i] == w) {
+            wt->reg[i] = wt->reg[--wt->n];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI waiterThread(LPVOID p)
+{
+    ODINWAITER  *wt = (ODINWAITER *)p;
+    HANDLE       h[WAITER_MAX + 1];
+    ODINREGWAIT *r[WAITER_MAX];
+    int          n, i;
+
+    OdinNameThread("OdinWaitPool");
+    for(;;) {
+        DWORD timeout = INFINITE, now, rc;
+        ODINREGWAIT *w = NULL;
+        BOOLEAN timedOut = FALSE;
+
+        waitLockEnter();
+        now = GetTickCount();
+        wt->gen++;
+        wt->inWait = 1;
+        h[0] = wt->hChange;
+        n = wt->n;
+        for(i = 0; i < n; i++) {
+            r[i] = wt->reg[i];
+            h[i + 1] = r[i]->hObject;
+            if(r[i]->timeout != INFINITE) {
+                DWORD left = ((LONG)(r[i]->due - now) > 0) ? r[i]->due - now : 0;
+                if(left < timeout) timeout = left;
+            }
+        }
+        LeaveCriticalSection(&waitLock);
+
+        rc = WaitForMultipleObjects(n + 1, h, FALSE, timeout);
+        /* 382: publish completion only with the list lock held.  An
+         * unregister may release its list reference as soon as inWait clears. */
+        waitLockEnter();
+        wt->inWait = 0;
+        if(rc == WAIT_OBJECT_0) { LeaveCriticalSection(&waitLock); continue; }
+        if(rc > WAIT_OBJECT_0 && rc <= WAIT_OBJECT_0 + (DWORD)n)
+            w = r[rc - WAIT_OBJECT_0 - 1];
+        else if(rc >= WAIT_ABANDONED_0 + 1 && rc <= WAIT_ABANDONED_0 + (DWORD)n)
+            w = r[rc - WAIT_ABANDONED_0 - 1];
+        else if(rc == WAIT_TIMEOUT) {
+            now = GetTickCount();
+            for(i = 0; i < n; i++) {
+                int j;
+                for(j = 0; j < wt->n && wt->reg[j] != r[i]; j++) ;
+                if(j < wt->n && r[i]->timeout != INFINITE &&
+                   (LONG)(r[i]->due - now) <= 0) { w = r[i]; break; }
+            }
+            timedOut = TRUE;
+        }
+        else {
+            /* 382: Never probe waitable objects with WaitForSingleObject(0)
+             * here: a successful probe consumes auto-reset events/semaphore
+             * tokens without delivering a callback. Rebuild the wait list.
+             * Registered handles must stay valid until unregistration. */
+            LeaveCriticalSection(&waitLock);
+            Sleep(10);
+            continue;
+        }
+        /* it may have been unregistered meanwhile */
+        for(i = 0; w && i < wt->n && wt->reg[i] != w; i++) ;
+        if(!w || i == wt->n) { LeaveCriticalSection(&waitLock); continue; }
+        if(w->flags & ODIN_WT_EXECUTEONLYONCE) waiterRemove(wt, w);
+        else if(w->timeout != INFINITE) w->due = GetTickCount() + w->timeout;
+        /* 382: a recurring callback owns a reference independent of its
+         * list and registration references (UnregisterWait may run now). */
+        const BOOL once = (w->flags & ODIN_WT_EXECUTEONLYONCE) != 0;
+        if(!once) InterlockedIncrement(&w->refs);
+        wt->running = w;
+        LeaveCriticalSection(&waitLock);
+
+        w->cb(w->ctx, timedOut);
+
+        waitLockEnter();
+        wt->running = NULL;
+        LeaveCriticalSection(&waitLock);
+        regWaitRelease(w); /* once: removed list ref; recurring: callback ref */
+    }
+    return 0;
+}
+
+static BOOL waiterAdd(ODINREGWAIT *w)
+{
+    ODINWAITER *wt = NULL;
+    int i;
+
+    waitLockEnter();
+    for(i = 0; i < nWaiters; i++)
+        if(waiters[i]->n < WAITER_MAX) { wt = waiters[i]; break; }
+    if(wt == NULL && nWaiters < WAITERS_MAX) {
+        HANDLE th;
+        wt = (ODINWAITER *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ODINWAITER));
+        if(wt) wt->hChange = CreateEventA(NULL, FALSE, FALSE, NULL);
+        th = (wt && wt->hChange) ? CreateThread(NULL, 0x10000, waiterThread, wt, 0, &wt->tid) : NULL;
+        if(th == NULL) {
+            if(wt && wt->hChange) CloseHandle(wt->hChange);
+            if(wt) HeapFree(GetProcessHeap(), 0, wt);
+            wt = NULL;
+        }
+        else {
+            CloseHandle(th);
+            waiters[nWaiters++] = wt;
+        }
+    }
+    if(wt == NULL) { LeaveCriticalSection(&waitLock); return FALSE; }
+    w->waiter = wt;
+    if(w->timeout != INFINITE) w->due = GetTickCount() + w->timeout;
+    wt->reg[wt->n++] = w;
+    LeaveCriticalSection(&waitLock);
+    SetEvent(wt->hChange);
+    return TRUE;
+}
+
+BOOL WINAPI RegisterWaitForSingleObject(PHANDLE phNewWaitObject, HANDLE hObject,
+                                        PVOID Callback, PVOID Context,
+                                        ULONG dwMilliseconds, ULONG dwFlags)
+{
+    ODINREGWAIT *w;
+
+    if(phNewWaitObject == NULL || Callback == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    w = (ODINREGWAIT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ODINREGWAIT));
+    if(w == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    w->hObject = hObject;
+    w->cb      = (ODIN_WAITORTIMERCALLBACK)Callback;
+    w->ctx     = Context;
+    w->timeout = dwMilliseconds;
+    w->flags   = dwFlags;
+    w->refs    = 2;
+    if(regWaitTrace > 0) {
+        regWaitTrace--;
+        OdinTrace("RegisterWait", "", (DWORD)hObject, dwFlags);
+    }
+    *phNewWaitObject = (HANDLE)w;
+    if((dwFlags & ODIN_WT_EXECUTEINWAITTHREAD) && waiterAdd(w))
+        return TRUE;
+    w->waiter  = NULL;
+    w->hCancel = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if(w->hCancel)
+        w->hThread = CreateThread(NULL, 0x10000, regWaitThread, w, CREATE_SUSPENDED, &w->tid);
+    if(w->hCancel == NULL || w->hThread == NULL) {
+        if(w->hCancel) CloseHandle(w->hCancel);
+        HeapFree(GetProcessHeap(), 0, w);
+        *phNewWaitObject = NULL;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    /* 608: Chromium's sound output waits like this for the next empty buffer and refills it in the
+     * callback. At normal priority the thread had to queue behind the video decoder. */
+    if(dwFlags == 0 && dwMilliseconds == INFINITE)
+        SetThreadPriority(w->hThread, THREAD_PRIORITY_TIME_CRITICAL);
+    ResumeThread(w->hThread);
+    return TRUE;
+}
+
+BOOL WINAPI UnregisterWaitEx(HANDLE WaitHandle, HANDLE CompletionEvent)
+{
+    ODINREGWAIT *w = (ODINREGWAIT *)WaitHandle;
+    BOOL pending = FALSE;
+    const BOOL synchronous = CompletionEvent == INVALID_HANDLE_VALUE;
+    DWORD savedError = GetLastError();
+
+    if(w == NULL) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    /* The registration reference keeps w alive until the end of this call.
+     * The last reference, not the unregistering thread, signals completion.
+     * This avoids waiting for a callback that needs the calling thread. */
+    if(CompletionEvent != NULL && !synchronous)
+        w->completion = CompletionEvent;
+    if(w->waiter) {
+        ODINWAITER *wt = w->waiter;
+        int had, busy;
+        LONG gen;
+        waitLockEnter();
+        had = waiterRemove(wt, w);
+        busy = wt->inWait;
+        gen = wt->gen;
+        LeaveCriticalSection(&waitLock);
+        if(had) {
+            SetEvent(wt->hChange);
+            /* Preserve the 382 handle/snapshot lifetime barrier. Yield a
+             * time slice rather than spinning at the caller's priority. */
+            if(busy && GetCurrentThreadId() != wt->tid)
+                while(wt->gen == gen && wt->inWait) Sleep(1);
+            regWaitRelease(w);
+        }
+        waitLockEnter();
+        pending = wt->running == w;
+        LeaveCriticalSection(&waitLock);
+        if(synchronous && pending && GetCurrentThreadId() != wt->tid) {
+            while(wt->running == w) Sleep(1);
+            pending = FALSE;
+        }
+    }
+    else {
+        SetEvent(w->hCancel);
+        if(synchronous && GetCurrentThreadId() != w->tid) {
+            WaitForSingleObject(w->hThread, INFINITE);
+        }
+        else {
+            /* A thread handle is non-consuming when tested. A live worker
+             * may still be unwinding or executing its final callback. */
+            pending = WaitForSingleObject(w->hThread, 0) != WAIT_OBJECT_0;
+        }
+    }
+    regWaitRelease(w);
+    if(pending) {
+        SetLastError(ERROR_IO_PENDING);
+        return FALSE;
+    }
+    SetLastError(savedError);
+    return TRUE;
 }
 
 BOOL WINAPI UnregisterWait(HANDLE wait)
 {
-    return TRUE;
+    return UnregisterWaitEx(wait, NULL);
 }
 
 /*****************************************************************************
@@ -329,6 +868,7 @@ static DWORD WINAPI ffTimerThread(LPVOID p)
 {
     FFTIMERARG a = *(FFTIMERARG *)p;
     HeapFree(GetProcessHeap(), 0, p);
+    OdinNameThread("OdinTimer");
 
     if(!ffTimerSleep(a.idx, a.gen, a.due)) return 0;
     for(;;) {
@@ -431,50 +971,6 @@ VOID WINAPI GetSystemTimePreciseAsFileTime(LPFILETIME ft)
     GetSystemTimeAsFileTime(ft);
 }
 
-/* Windows 8+: process mitigation policies.  Odin has none, so setting one is accepted and ignored and
- * reading one reports "nothing enabled". */
-BOOL WINAPI SetProcessMitigationPolicy(DWORD policy, PVOID buffer, ULONG length)
-{
-    return TRUE;
-}
-
-BOOL WINAPI GetProcessMitigationPolicy(HANDLE process, DWORD policy, PVOID buffer, ULONG length)
-{
-    if(buffer && length)
-        memset(buffer, 0, length);
-    return TRUE;
-}
-
-/* Windows Vista+: process/thread attribute lists (CreateProcess with STARTUPINFOEX).  Odin's CreateProcess ignores the
- * attributes (handle lists, parent process, mitigation policies), but callers - Chromium's crashpad - need the
- * documented size negotiation: the first call with a NULL list fails with ERROR_INSUFFICIENT_BUFFER. */
-BOOL WINAPI InitializeProcThreadAttributeList(LPVOID list, DWORD count, DWORD flags, PSIZE_T size)
-{
-    SIZE_T need = 16 + (SIZE_T)count * 24;
-    if(!size) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if(!list || *size < need) {
-        *size = need;
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    memset(list, 0, need);
-    ((DWORD *)list)[1] = count;
-    return TRUE;
-}
-
-BOOL WINAPI UpdateProcThreadAttribute(LPVOID list, DWORD flags, DWORD_PTR attribute, PVOID value, SIZE_T size,
-                                      PVOID previous, PSIZE_T returnSize)
-{
-    return list ? TRUE : FALSE;
-}
-
-VOID WINAPI DeleteProcThreadAttributeList(LPVOID list)
-{
-}
-
 //Approximation: process CPU time (100ns units from GetProcessTimes) at an assumed 3 GHz.
 BOOL WINAPI QueryProcessCycleTime(HANDLE hProcess, PULONG64 cycles)
 {
@@ -489,3 +985,57 @@ BOOL WINAPI QueryProcessCycleTime(HANDLE hProcess, PULONG64 cycles)
 }
 
 } // extern "C"
+
+/* patch 647: Qt 4 asks at start for LGRPID_ARABIC and LGRPID_HEBREW (support for writing from right to left).
+ * flags: 1 = LGRPID_INSTALLED, 2 = LGRPID_SUPPORTED. Installed: the groups 1-6 (Western and Central Europe,
+ * Baltic, Greek, Cyrillic, Turkic), supported: all 17 that exist. */
+extern "C" BOOL WINAPI IsValidLanguageGroup(DWORD group, DWORD flags)
+{
+    if(flags == 1) return group >= 1 && group <= 6;
+    if(flags == 2) return group >= 1 && group <= 17;
+    return FALSE;
+}
+
+/* Patch 681: list of languages for messages, asked for by the installer of Java 8. One entry, the language of
+ * the user, as a name ("de-DE") or as a number ("0407"), ended by an empty string. cch counts all characters. */
+#define MUI681_ID    4
+#define MUI681_NAME  8
+extern "C" int WINAPI GetUserDefaultLocaleName(LPWSTR name, int cch);
+static BOOL Languages681(DWORD flags, PULONG num, LPWSTR buf, PULONG cch)
+{
+    WCHAR name[88];
+    ULONG len = 0, room;
+    int   i;
+
+    if(!num || !cch || (flags & (MUI681_ID | MUI681_NAME)) == (MUI681_ID | MUI681_NAME)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(name, 0, sizeof(name));
+    if(flags & MUI681_ID) {
+        LANGID lang = GetUserDefaultLangID();
+        for(i = 0; i < 4; i++) name[i] = "0123456789ABCDEF"[(lang >> (12 - 4*i)) & 15];
+    }
+    else if(GetUserDefaultLocaleName(name, 85) <= 0) return FALSE;
+
+    while(name[len]) len++;
+    len += 2;                                   /* end of the entry and of the list */
+    room = *cch;
+    *num = 1;
+    *cch = len;
+    if(!buf) return TRUE;                       /* only the size is wanted */
+    if(room < len) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, name, len * sizeof(WCHAR));
+    return TRUE;
+}
+extern "C" BOOL WINAPI GetThreadPreferredUILanguages(DWORD flags, PULONG num, LPWSTR buf, PULONG cch)
+{
+    return Languages681(flags, num, buf, cch);
+}
+extern "C" BOOL WINAPI GetUserPreferredUILanguages(DWORD flags, PULONG num, LPWSTR buf, PULONG cch)
+{
+    return Languages681(flags, num, buf, cch);
+}

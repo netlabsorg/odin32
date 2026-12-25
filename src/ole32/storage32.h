@@ -97,6 +97,9 @@ static const ULONG PROPERTY_NULL             = 0xFFFFFFFF;
 #define COUNT_BBDEPOTINHEADER    109
 #define LIMIT_TO_USE_SMALL_BLOCK 0x1000
 #define NUM_BLOCKS_PER_DEPOT_BLOCK 128
+/* 326: compound files version 4 use 4096 byte sectors (LibreOffice MSI) */
+#define MAX_BIG_BLOCK_SIZE       0x1000
+#define MAX_BLOCKS_PER_DEPOT_BLOCK (MAX_BIG_BLOCK_SIZE / 4)
 
 /*
  * These are signatures to detect the type of Document file.
@@ -178,6 +181,7 @@ BigBlockFile*  BIGBLOCKFILE_Construct(HANDLE hFile,
                                       ULONG blocksize,
                                       BOOL fileBased);
 void           BIGBLOCKFILE_Destructor(LPBIGBLOCKFILE This);
+void           BIGBLOCKFILE_SetBlockSize(LPBIGBLOCKFILE This, ULONG blocksize); /* 326 */
 void*          BIGBLOCKFILE_GetBigBlock(LPBIGBLOCKFILE This, ULONG index);
 void*          BIGBLOCKFILE_GetROBigBlock(LPBIGBLOCKFILE This, ULONG index);
 void           BIGBLOCKFILE_ReleaseBigBlock(LPBIGBLOCKFILE This, void *pBlock);
@@ -332,7 +336,7 @@ struct StorageImpl
   ULONG extBigBlockDepotCount;
   ULONG bigBlockDepotStart[COUNT_BBDEPOTINHEADER];
 
-  ULONG blockDepotCached[NUM_BLOCKS_PER_DEPOT_BLOCK];
+  ULONG blockDepotCached[MAX_BLOCKS_PER_DEPOT_BLOCK];
   ULONG indexBlockDepotCached;
   ULONG prevFreeBlock;
 

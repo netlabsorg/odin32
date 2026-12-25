@@ -58,6 +58,7 @@
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
+extern "C" void OdinEvent333(ULONG, ULONG, ULONG, ULONG);
 HANDLE WIN32API CreateEventA(LPSECURITY_ATTRIBUTES lpsa,
                              BOOL                  bManualReset,
                              BOOL                  bInitialState,
@@ -100,6 +101,8 @@ HANDLE WIN32API CreateEventA(LPSECURITY_ATTRIBUTES lpsa,
   else
     SetLastError(ERROR_SUCCESS); //@@@PH 1999/10/27 rc5desg requires this?
 
+  OdinEvent333((ULONG)pHandle->hmHandleData.hWin32Handle, 1, (bManualReset ? 1 : 0) | (bInitialState ? 2 : 0), (ULONG)__builtin_return_address(0));
+  SetLastError(ERROR_SUCCESS);
   OdinTrace("CreateObj-event", NULL, (DWORD)pHandle->hmHandleData.hWin32Handle, (DWORD)__builtin_return_address(0));
   return pHandle->hmHandleData.hWin32Handle;                                   /* return valid handle */
 }
@@ -197,6 +200,9 @@ HANDLE WIN32API OpenEventA(DWORD   fdwAccess,
  * Author    : Patrick Haller [Wed, 1999/06/17 20:44]
  *****************************************************************************/
 
+extern "C" void OdinSignal332(ULONG handle);
+extern "C" ULONG OdinSignal442Begin(ULONG handle,ULONG op,ULONG amount);
+extern "C" void OdinSignal442End(ULONG handle,ULONG serial,ULONG result);
 BOOL WIN32API SetEvent(HANDLE hEvent)
 {
   DWORD     dwResult;                /* result from the device handler's API */
@@ -209,7 +215,12 @@ BOOL WIN32API SetEvent(HANDLE hEvent)
     return FALSE; //last error set by HMHandleQueryPtr (ERROR_INVALID_HANDLE)
   }
 
+  DWORD before442=GetLastError();
+  ULONG signal442=OdinSignal442Begin((ULONG)hEvent,1,0);
+  SetLastError(before442);
   dwResult = pHMHandle->pDeviceHandler->SetEvent(&pHMHandle->hmHandleData);
+  if(signal442) { DWORD e=GetLastError(); OdinSignal442End((ULONG)hEvent,signal442,dwResult); SetLastError(e); }
+  if(dwResult) { DWORD e = GetLastError(); OdinSignal332((ULONG)hEvent); OdinEvent333((ULONG)hEvent, 2, 0, (ULONG)__builtin_return_address(0)); SetLastError(e); }
 
   return (dwResult);                                  /* deliver return code */
 }
@@ -239,7 +250,11 @@ BOOL WIN32API PulseEvent(HANDLE hEvent)
     return FALSE; //last error set by HMHandleQueryPtr (ERROR_INVALID_HANDLE)
   }
 
+  DWORD before442=GetLastError();
+  ULONG signal442=OdinSignal442Begin((ULONG)hEvent,3,0);
+  SetLastError(before442);
   dwResult = pHMHandle->pDeviceHandler->PulseEvent(&pHMHandle->hmHandleData);
+  if(signal442) { DWORD e=GetLastError(); OdinSignal442End((ULONG)hEvent,signal442,dwResult); SetLastError(e); }
 
   return (dwResult);                                  /* deliver return code */
 }
@@ -269,7 +284,12 @@ BOOL WIN32API ResetEvent(HANDLE hEvent)
     return FALSE; //last error set by HMHandleQueryPtr (ERROR_INVALID_HANDLE)
   }
 
+  DWORD before442=GetLastError();
+  ULONG signal442=OdinSignal442Begin((ULONG)hEvent,2,0);
+  SetLastError(before442);
   dwResult = pHMHandle->pDeviceHandler->ResetEvent(&pHMHandle->hmHandleData);
+  if(signal442) { DWORD e=GetLastError(); OdinSignal442End((ULONG)hEvent,signal442,dwResult); SetLastError(e); }
+  if(dwResult) { DWORD e = GetLastError(); OdinEvent333((ULONG)hEvent, 3, 0, (ULONG)__builtin_return_address(0)); SetLastError(e); }
 
   return (dwResult);                                  /* deliver return code */
 }

@@ -24,6 +24,7 @@ gdi32_SOURCES       = \
     font.cpp     \
     fontres.cpp     \
     text.cpp     \
+    aatext634.cpp     \
     devcontext.cpp     \
     palette.cpp     \
     line.cpp     \

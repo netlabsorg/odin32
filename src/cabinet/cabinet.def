@@ -1,0 +1,17 @@
+LIBRARY CABINET INITINSTANCE TERMINSTANCE
+DESCRIPTION 'Odin CABINET.DLL (Wine 1.0 port)'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+  DllGetVersion      = "_DllGetVersion@4"   @2
+  Extract            = "_Extract@8"         @3
+  FCICreate          = "_FCICreate"         @10
+  FCIAddFile         = "_FCIAddFile"        @11
+  FCIFlushFolder     = "_FCIFlushFolder"    @12
+  FCIFlushCabinet    = "_FCIFlushCabinet"   @13
+  FCIDestroy         = "_FCIDestroy"        @14
+  FDICreate          = "_FDICreate"         @20
+  FDIIsCabinet       = "_FDIIsCabinet"      @21
+  FDICopy            = "_FDICopy"           @22
+  FDIDestroy         = "_FDIDestroy"        @23
+  FDITruncateCabinet = "_FDITruncateCabinet" @24

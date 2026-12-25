@@ -1776,7 +1776,7 @@ char *MSVCRT_fgets(char *s, int size, MSVCRT_FILE* file)
  */
 MSVCRT_wint_t MSVCRT_fgetwc(MSVCRT_FILE* file)
 {
-  char c;
+  int c;                /* 688: was char, 0xff looked like the end of the file */
 
   if (file->_flag & _O_BINARY)
     {
@@ -1825,27 +1825,28 @@ MSVCRT_wint_t MSVCRT_getwchar(void)
  */
 MSVCRT_wchar_t *MSVCRT_fgetws(MSVCRT_wchar_t *s, int size, MSVCRT_FILE* file)
 {
-  int    cc;
+  int    cc = 0;
   MSVCRT_wchar_t * buf_start = s;
 
   TRACE(":file(%p) fd (%d) str (%p) len (%d)\n",
         file,file->_file,s,size);
 
-  for(cc = MSVCRT_fgetwc(file); cc != MSVCRT_WEOF && cc != L'\n';
-      cc = MSVCRT_fgetwc(file))
-    if (cc != L'\r')
+  /* 688: the end of the file was compared with EOF (-1), but fgetwc returns WEOF (0xffff). So this never
+   * returned 0 and "while(fgetws(...))" ran forever (eclipse.exe reading eclipse.ini). Also, when the
+   * buffer was full, the character read last got lost. */
+  while (size > 1 && (cc = MSVCRT_fgetwc(file)) != MSVCRT_WEOF && cc != '\n')
+    if (cc != '\r')
     {
-      if (--size <= 0) break;
+      size--;
       *s++ = cc;
     }
-  if ((cc == MSVCRT_EOF) && (s == buf_start)) /* If nothing read, return 0*/
+  if ((cc == MSVCRT_WEOF) && (s == buf_start)) /* If nothing read, return 0*/
   {
     TRACE(":nothing read\n");
     return 0;
   }
-  if (cc == L'\n')
-    if (--size > 0)
-      *s++ = '\n';
+  if (cc == '\n')
+    *s++ = '\n';
   *s = '\0';
 /*  TRACE(":got '%s'\n", buf_start); */
   return buf_start;

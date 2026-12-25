@@ -27,6 +27,7 @@ static int  iTraceTid = -1;        //ODIN_TRACE_TID=<hex>: every tag is logged f
 extern "C" void OdinHangDumpStart(void);
 extern "C" void OdinExitListStart(void);    //hangdump.cpp
 
+extern "C" int OdinTraceExeBase(char *out, int cb);  //hangdump.cpp
 static void traceInit(void)
 {
     USHORT sel = RestoreOS2FS();
@@ -44,16 +45,40 @@ static void traceInit(void)
     }
     p = getenv("ODIN_TRACE_TID");
     if(p && *p) iTraceTid = (int)strtoul(p, NULL, 16);
+    // ODIN_TRACE_OWNER=<program> (set by dx.cmd): other programs started from
+    // it (Acrobat 5 starts AOM.EXE) write <program>.log next to it instead of
+    // mixing their lines into the owner's file
+    {
+        const char *owner = getenv("ODIN_TRACE_OWNER");
+        char base[64];
+        if(szTraceFile[0] && owner && *owner &&
+           OdinTraceExeBase(base, sizeof(base) - 5) && stricmp(base, owner))
+        {
+            char *slash = strrchr(szTraceFile, '\\');
+            char *dir = slash ? slash + 1 : szTraceFile;
+            if((dir - szTraceFile) + strlen(base) + 5 < sizeof(szTraceFile)) {
+                static char envTrace[300];
+                strcpy(dir, base);
+                strcat(dir, ".log");
+                // hang dump and exit list read ODIN_TRACE themselves
+                strcpy(envTrace, "ODIN_TRACE=");
+                strncat(envTrace, szTraceFile, sizeof(envTrace) - 12);
+                putenv(envTrace);
+            }
+        }
+    }
     SetFS(sel);
     fTraceInit = 1;
     if(szTraceFile[0])
-        { OdinExitListStart(); OdinHangDumpStart(); }
+        OdinExitListStart();
+    OdinHangDumpStart();        /* checks ODIN_HANGDUMP / ODIN_PROFILE itself; the profiler also runs without logs */
 }
 
 extern "C" unsigned long OdinCurrentTid(void);      //hangdump.cpp
 extern "C++" void OdinTraceLockAcquire(void);
 extern "C++" void OdinTraceLockRelease(void);
 
+static DWORD hTraceFile = 0;
 static void OdinTraceInner(const char *tag, const char *str, DWORD a, DWORD b)
 {
     char  buf[400];
@@ -91,12 +116,26 @@ static void OdinTraceInner(const char *tag, const char *str, DWORD a, DWORD b)
     buf[n++] = 13; buf[n++] = 10;
 
     OdinTraceLockAcquire();
-    h = OSLibDosCreateFile(szTraceFile, 0x40000000 /*GENERIC_WRITE*/, 3 /*share r/w*/, NULL,
-                           4 /*OPEN_ALWAYS*/, 0x80 /*NORMAL*/, 0);
-    if(h == 0 || h == (DWORD)-1) { OdinTraceLockRelease(); return; }
-    OSLibDosSetFilePtr(h, 0, 2 /*FILE_END*/);
-    OSLibDosWrite(h, buf, n, &wr);
-    OSLibDosClose(h);
+    // Keep the file open: opening and closing it for every line made runs
+    // with logs several times slower. Each line still goes to the file
+    // system right away (no buffering here), so nothing is lost on a crash.
+    if(hTraceFile == 0 || hTraceFile == (DWORD)-1) {
+        hTraceFile = OSLibDosCreateFile(szTraceFile, 0x40000000 /*GENERIC_WRITE*/, 3 /*share r/w*/, NULL,
+                                        4 /*OPEN_ALWAYS*/, 0x80 /*NORMAL*/, 0);
+        if(hTraceFile == 0 || hTraceFile == (DWORD)-1) { hTraceFile = 0; OdinTraceLockRelease(); return; }
+    }
+    h = hTraceFile;
+    OSLibDosSetFilePtr(h, 0, 2 /*FILE_END*/);    //other threads/processes may append too
+    if(!OSLibDosWrite(h, buf, n, &wr)) {
+        //handle gone bad (e.g. file deleted): reopen once
+        OSLibDosClose(h);
+        hTraceFile = OSLibDosCreateFile(szTraceFile, 0x40000000, 3, NULL, 4, 0x80, 0);
+        if(hTraceFile == 0 || hTraceFile == (DWORD)-1) hTraceFile = 0;
+        else {
+            OSLibDosSetFilePtr(hTraceFile, 0, 2);
+            OSLibDosWrite(hTraceFile, buf, n, &wr);
+        }
+    }
     OdinTraceLockRelease();
 }
 
@@ -138,9 +177,64 @@ void OdinTraceW(const char *tag, const WCHAR *wstr, DWORD a, DWORD b)
     tmp[i] = 0;
     OdinTrace(tag, tmp, a, b);
 }
+extern "C" void OdinUI328Record(unsigned long tid, unsigned long kind, unsigned long ms, unsigned long requested);
+extern "C" void OdinPaint338Record(ULONG, ULONG, ULONG, ULONG);
+extern "C" void OdinKey333(ULONG, ULONG, ULONG);
+extern "C" void OdinKey334Scope(ULONG, ULONG);
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b)
 {
+    if(tag && !strcmp(tag, "S339")) {
+        if(a >= 50) {
+            TEB *teb = GetThreadTEB();
+            if(teb && teb->o.odin.threadId != 0xffffffffUL)
+                OdinKey333(teb->o.odin.threadId & 0xffff, a, b);
+        }
+        return;
+    }
+    if(tag && !strncmp(tag, "P338", 4) && tag[4] && !tag[5]) {
+        unsigned long k = tag[4] == 'A' ? 10 : (unsigned long)(tag[4] - '0');
+        TEB *teb = GetThreadTEB();
+        if(k < 11 && teb && teb->o.odin.threadId != 0xffffffffUL)
+            OdinPaint338Record(teb->o.odin.threadId & 0xffff, k, a, b);
+        return;
+    }
+    if(tag && !strncmp(tag, "NET334", 6) && tag[6] >= '0' && tag[6] <= '4' && !tag[7]) {
+        TEB *teb = GetThreadTEB();
+        if(teb && teb->o.odin.threadId != 0xffffffffUL)
+            OdinUI328Record(teb->o.odin.threadId & 0xffff, 30 + tag[6] - '0', a, b);
+        return;
+    }
+    if(tag && !strcmp(tag, "KEY334SCOPE")) {
+        TEB *teb = GetThreadTEB();
+        if(teb && teb->o.odin.threadId != 0xffffffffUL) OdinKey334Scope(teb->o.odin.threadId & 0xffff, a);
+        return;
+    }
+    if(tag && !strcmp(tag, "KEY333")) {
+        TEB *teb = GetThreadTEB();
+        if(teb && teb->o.odin.threadId != 0xffffffffUL) OdinKey333(teb->o.odin.threadId & 0xffff, a, b);
+        return;
+    }
+    // Reserved internal aggregate tags: no file I/O in the calling UI thread.
+    if(tag && !strncmp(tag, "UI328", 5) && tag[5] >= '0' && tag[5] <= '8' && !tag[6]) {
+        TEB *teb = GetThreadTEB();
+        if(teb && teb->o.odin.threadId != 0xffffffffUL)
+            OdinUI328Record(teb->o.odin.threadId & 0xffff, tag[5] - '0', a, b);
+        return;
+    }
+    // Patch 331: additional user32 stages, indexed into the same statistics.
+    if(tag && !strncmp(tag, "UI331", 5) && tag[5] >= '0' && tag[5] <= '7' && !tag[6]) {
+        TEB *teb = GetThreadTEB();
+        if(teb && teb->o.odin.threadId != 0xffffffffUL) {
+            unsigned long kind = tag[5] == '7' ? 22 : 9 + tag[5] - '0';
+            OdinUI328Record(teb->o.odin.threadId & 0xffff, kind, a, b);
+        }
+        return;
+    }
     OdinTrace(tag, NULL, a, b);
+}
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b)
+{
+    OdinTrace(tag, str, a, b);
 }
 
 //Logs (at most 60 times) when the FS selector is not the thread's Win32 TIB, i.e. an

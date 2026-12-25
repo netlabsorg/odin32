@@ -54,9 +54,14 @@ kernel32_SOURCES    = \
     vistacompat.cpp \
     win7compat.cpp \
     ffcompat.cpp \
+    w7compat.cpp \
+    pathcch.c \
+    fiber.cpp \
     iocp.cpp \
     odintrace.cpp \
+    progcfg636.cpp \
     hangdump.cpp \
+    regstore_os2.cpp \
     heapstring.cpp \
     os2heap.cpp \
     vmutex.cpp \

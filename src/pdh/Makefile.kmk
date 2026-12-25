@@ -1,0 +1,21 @@
+## @file
+# PDH library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,pdh)
+
+DLLS               += pdh
+pdh_TEMPLATE   = OdinSimpleDLL
+
+pdh_SOURCES    = \
+    pdh.cpp \
+    pdhrsrc.orc \
+    pdh.def
+
+pdh_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

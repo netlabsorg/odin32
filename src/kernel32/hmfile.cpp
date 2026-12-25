@@ -30,6 +30,8 @@ inline void ignore_dprintf(...){}
 
 #include <os2win.h>
 #include "odintrace.h"
+#include <os2sel.h>
+#include <stdlib.h>
 #include <string.h>
 #include "HandleManager.h"
 #include "HMFile.h"
@@ -38,6 +40,8 @@ extern "C" BOOL WIN32API OdinIocpComplete(HANDLE hFile, LPOVERLAPPED ov, DWORD b
 extern "C" VOID WIN32API OdinIocpRemove(HANDLE hFile);
 #include "mmap.h"
 #include "oslibdos.h"
+extern char OdinSyncPipe421Marker;
+extern "C" BOOL OdinPipe421IO(DWORD, LPVOID, DWORD, DWORD *, BOOL);
 #include <customloader.h>
 
 #define DBG_LOCALLOG    DBG_hmfile
@@ -93,8 +97,10 @@ DWORD HMDeviceFileClass::CreateFile (LPCSTR        lpFileName,
 
   ParsePath(lpFileName, filepath, sizeof(filepath));
 
-  //convert to long file name if in 8.3 hashed format
-  GetLongPathNameA(filepath, filepath, sizeof(filepath));
+  //convert to long file name if in 8.3 hashed format (such names contain '~');
+  //GetLongPathNameA checks every directory of the path on disk (slow: databases open many files)
+  if(strchr(filepath, '~'))
+      GetLongPathNameA(filepath, filepath, sizeof(filepath));
   lpFileName = filepath;
 
   // create from template
@@ -114,8 +120,10 @@ DWORD HMDeviceFileClass::CreateFile (LPCSTR        lpFileName,
 
   if (hFile != INVALID_HANDLE_ERROR)
   {
+        DWORD exists616 = GetLastError();       //616: ERROR_ALREADY_EXISTS or 0, for HMCreateFile
         pHMHandleData->dwUserData = (DWORD) new HMFileInfo(hFile, (LPSTR)lpFileName, lpSecurityAttributes);
         pHMHandleData->hHMHandle  = hFile;
+        SetLastError(exists616);
         return (NO_ERROR);
   }
   else {
@@ -483,6 +491,7 @@ BOOL HMDeviceFileClass::CloseHandle(PHMHANDLEDATA pHMHandleData)
 }
 
 
+extern "C" LPVOID OdinMojoMarker534(void);        // patch 534, hmnpipe.cpp
 /*****************************************************************************
  * Name      : BOOL HMDeviceFileClass::ReadFile
  * Purpose   : read data from handle / device
@@ -499,6 +508,27 @@ BOOL HMDeviceFileClass::CloseHandle(PHMHANDLEDATA pHMHandleData)
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
+/* 622 (log only): reads of 60 ms or more: SLOWREAD <end of the name>, size, ms in DosRead << 16 |
+ * ms before it, DosRead calls in pieces << 16 | 64 KB blocks of the offset */
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+extern volatile unsigned long g_readTries622;
+static void slowRead622(const char *name, DWORD size, DWORD before, DWORD in, DWORD tries, DWORD pos)
+{
+  static volatile LONG n = 0;
+  char tag[64];
+  int  len = name ? strlen(name) : 0, i;
+  if(n >= 60) return;
+  InterlockedIncrement((LPLONG)&n);
+  strcpy(tag, "SLOWREAD:");
+  if(len > 50) { name += len - 50; len = 50; }
+  for(i = 0; i < len; i++) tag[9 + i] = (name[i] == ' ' || name[i] == '%') ? '_' : name[i];
+  tag[9 + i] = 0;
+  if(before > 0xFFFF) before = 0xFFFF;
+  if(tries  > 0xFFFF) tries  = 0xFFFF;
+  DWORD err = GetLastError();
+  OdinEvent348(tag, size, (in << 16) | before, (tries << 16) | ((pos >> 16) & 0xFFFF));
+  SetLastError(err);
+}
 BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
                                  LPCVOID       lpBuffer,
                                  DWORD         nNumberOfBytesToRead,
@@ -510,6 +540,12 @@ BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
   Win32MemMap *map;
   DWORD        offset, bytesread;
   BOOL         bRC;
+  // Only short control transfers on explicitly named Chromium SyncSockets.
+  const BOOL sync421 = (pHMHandleData->lpHandlerData == &OdinSyncPipe421Marker &&
+                        nNumberOfBytesToRead > 0 && nNumberOfBytesToRead <= 16);
+  // patch 534: a Mojo pipe cannot seek and is not a file behind a mapping
+  const BOOL mojo534 = (pHMHandleData->lpHandlerData == OdinMojoMarker534());
+  DWORD t0_622 = GetTickCount(), t1_622, tries622;
 
   dprintfl(("KERNEL32: HMDeviceFileClass::ReadFile %s(%08x,%08x,%08x,%08x,%08x) - stub?\n",
            lpHMDeviceName,
@@ -557,9 +593,8 @@ BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
   else
   if(map) {
        lpRealBuf = (LPVOID)((ULONG)map->getMappingAddr() + offset);
-       DWORD nrpages = nNumberOfBytesToRead/4096;
-       if((nNumberOfBytesToRead+offset) & 0xfff)
-           nrpages++;
+       //623: the old count missed the last page if the buffer began in the middle of one
+       DWORD nrpages = ((offset & 0xfff) + nNumberOfBytesToRead + 0xfff) >> 12;
 
        map->commitRange((ULONG)lpBuffer, offset & ~0xfff, TRUE, nrpages);
        map->Release();
@@ -568,7 +603,7 @@ BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
 
   //If this file is also used in a memory map somewhere, then we need
   //to tell the map to flush all modified contents to disk right NOW
-  map = Win32MemMap::findMapByFile(pHMHandleData->hWin32Handle);
+  map = (sync421 || mojo534) ? NULL : Win32MemMap::findMapByFile(pHMHandleData->hWin32Handle);
   if(map) {
       DWORD curpos = SetFilePointer(pHMHandleData, 0, NULL, FILE_CURRENT);
 
@@ -580,7 +615,7 @@ BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
   //An OVERLAPPED structure carries the file offset to read from (also for handles
   //opened without FILE_FLAG_OVERLAPPED); the file pointer is moved there first.
   //The request completes synchronously.
-  if(lpOverlapped) {
+  if(lpOverlapped && !sync421 && !mojo534) {
     LONG lHigh = (LONG)lpOverlapped->OffsetHigh;
 
     if(SetFilePointer(pHMHandleData, (LONG)lpOverlapped->Offset, &lHigh, FILE_BEGIN) == 0xFFFFFFFF &&
@@ -590,10 +625,43 @@ BOOL HMDeviceFileClass::ReadFile(PHMHANDLEDATA pHMHandleData,
     }
   }
 
-  bRC = OSLibDosRead(pHMHandleData->hHMHandle,
+  //read trace (ODIN_TRACE_READ=1): position, sizes and a checksum of the data,
+  //to compare a program's file reads with the real file contents
+  static int fReadTrace = -1;
+  DWORD dwReadPos = 0;
+  if(fReadTrace < 0) {
+      USHORT sel = RestoreOS2FS();
+      const char *e = getenv("ODIN_TRACE_READ");
+      fReadTrace = (e && *e == '1');
+      SetFS(sel);
+  }
+  if(fReadTrace && !sync421)
+      dwReadPos = SetFilePointer(pHMHandleData, 0, NULL, FILE_CURRENT);
+
+  t1_622   = GetTickCount();
+  tries622 = g_readTries622;
+  if(sync421)
+    bRC = OdinPipe421IO(pHMHandleData->hHMHandle, lpRealBuf,
+                        nNumberOfBytesToRead, lpNumberOfBytesRead, FALSE);
+  else
+    bRC = OSLibDosRead(pHMHandleData->hHMHandle,
                      (PVOID)lpRealBuf,
                      nNumberOfBytesToRead,
                      lpNumberOfBytesRead);
+  if(!sync421 && !mojo534) {
+      DWORD t2_622 = GetTickCount();
+      if(t2_622 - t0_622 >= 60 && pHMHandleData->dwUserData)
+          slowRead622(((HMFileInfo *)pHMHandleData->dwUserData)->lpszFileName, nNumberOfBytesToRead, t1_622 - t0_622,
+                      t2_622 - t1_622, g_readTries622 - tries622, lpOverlapped ? lpOverlapped->Offset : 0);
+  }
+
+  if(fReadTrace && !sync421) {
+      DWORD i, sum = 0, n = bRC ? *lpNumberOfBytesRead : 0;
+      const unsigned char *pb = (const unsigned char *)lpRealBuf;
+      for(i = 0; i < n; i++) sum = sum * 31 + pb[i];
+      OdinTrace("RD", NULL, dwReadPos, nNumberOfBytesToRead);
+      OdinTrace("RD-res", NULL, bRC ? n : 0xFFFFFFFF, sum);
+  }
 
   if(lpOverlapped && bRC) {
     if((pHMHandleData->dwFlags & FILE_FLAG_OVERLAPPED) && *lpNumberOfBytesRead == 0 && nNumberOfBytesToRead != 0) {
@@ -648,6 +716,11 @@ BOOL HMDeviceFileClass::WriteFile(PHMHANDLEDATA pHMHandleData,
   Win32MemMap *map;
   DWORD        offset, byteswritten;
   BOOL         bRC;
+  // Only short control transfers on explicitly named Chromium SyncSockets.
+  const BOOL sync421 = (pHMHandleData->lpHandlerData == &OdinSyncPipe421Marker &&
+                        nNumberOfBytesToWrite > 0 && nNumberOfBytesToWrite <= 16);
+  // patch 534: a Mojo pipe cannot seek and is not a file behind a mapping
+  const BOOL mojo534 = (pHMHandleData->lpHandlerData == OdinMojoMarker534());
 
   dprintfl(("KERNEL32: HMDeviceFileClass::WriteFile %s(%08x,%08x,%08x,%08x,%08x) - stub?\n",
            lpHMDeviceName,
@@ -690,9 +763,7 @@ BOOL HMDeviceFileClass::WriteFile(PHMHANDLEDATA pHMHandleData,
   else
   if(map) {
        lpRealBuf = (LPVOID)((ULONG)map->getMappingAddr() + offset);
-       DWORD nrpages = nNumberOfBytesToWrite/4096;
-       if((nNumberOfBytesToWrite+offset) & 0xfff)
-           nrpages++;
+       DWORD nrpages = ((offset & 0xfff) + nNumberOfBytesToWrite + 0xfff) >> 12;    //623: as in ReadFile
 
        map->commitRange((ULONG)lpBuffer, offset & ~0xfff, FALSE, nrpages);
        map->Release();
@@ -703,7 +774,7 @@ BOOL HMDeviceFileClass::WriteFile(PHMHANDLEDATA pHMHandleData,
   //Offset and OffsetHigh both 0xFFFFFFFF mean "append to the end of the file"
   //(the Java runtime appends this way; the negative seek failed with
   //"IOException: Negative seek", e.g. log4j files opened in append mode).
-  if(lpOverlapped) {
+  if(lpOverlapped && !sync421 && !mojo534) {
     LONG lHigh = (LONG)lpOverlapped->OffsetHigh;
     DWORD dwMethod = FILE_BEGIN;
 
@@ -723,10 +794,29 @@ BOOL HMDeviceFileClass::WriteFile(PHMHANDLEDATA pHMHandleData,
     }
   }
 
-  bRC = OSLibDosWrite(pHMHandleData->hHMHandle,
+  //append-only handle (FILE_APPEND_DATA without write access, see HMCreateFile):
+  //Windows writes at the end of the file whatever the file position is
+  if(!sync421 && !lpOverlapped && (pHMHandleData->dwAccess & 0x00800000)) {
+    LONG lHigh = 0;
+    SetFilePointer(pHMHandleData, 0, &lHigh, FILE_END);
+  }
+
+  if(sync421)
+    bRC = OdinPipe421IO(pHMHandleData->hHMHandle, lpRealBuf,
+                        nNumberOfBytesToWrite, lpNumberOfBytesWritten, TRUE);
+  else
+    bRC = OSLibDosWrite(pHMHandleData->hHMHandle,
                       (PVOID)lpRealBuf,
                       nNumberOfBytesToWrite,
                       lpNumberOfBytesWritten);
+
+  //Patch 330: DosWrite reports a full disk as NO_ERROR with fewer bytes
+  //written. Windows fails WriteFile on a disk file with ERROR_DISK_FULL.
+  if(bRC && !sync421 && !mojo534 && *lpNumberOfBytesWritten < nNumberOfBytesToWrite) {
+    OdinTrace("WF330-short", NULL, nNumberOfBytesToWrite, *lpNumberOfBytesWritten);
+    SetLastError(ERROR_DISK_FULL);
+    bRC = FALSE;
+  }
 
   if(lpOverlapped && bRC) {
     lpOverlapped->Internal     = 0;                             //STATUS_SUCCESS
@@ -737,17 +827,15 @@ BOOL HMDeviceFileClass::WriteFile(PHMHANDLEDATA pHMHandleData,
       OdinIocpComplete(pHMHandleData->hWin32Handle, lpOverlapped, *lpNumberOfBytesWritten, 0);
   }
 
-  if (bRC) {
-    //If this file is also used in a memory map somewhere, then we need
-    //to invalidate memory pages that we just wrote
-    DWORD curfilepos;
-    map = Win32MemMap::findMapByFile(pHMHandleData->hWin32Handle);
-    if(map) {
-        curfilepos = SetFilePointer(pHMHandleData, 0, NULL, FILE_CURRENT);
-
-        dprintf(("Invalidate memory map after file writing!!"));
-        map->invalidatePages(curfilepos, *lpNumberOfBytesWritten);
-        map->Release();
+  if (bRC && !sync421 && !mojo534) {
+    //If this file is also used in memory maps, the pages we just wrote must
+    //be read again. The file position is now behind the written data.
+    if(*lpNumberOfBytesWritten) {
+        DWORD curfilepos = SetFilePointer(pHMHandleData, 0, NULL, FILE_CURRENT);
+        if(curfilepos != 0xFFFFFFFF && curfilepos >= *lpNumberOfBytesWritten)
+            Win32MemMap::invalidateFileRange(pHMHandleData->hWin32Handle,
+                                             curfilepos - *lpNumberOfBytesWritten,
+                                             *lpNumberOfBytesWritten);
     }
   }
 
@@ -1282,8 +1370,10 @@ DWORD HMDeviceInfoFileClass::CreateFile (LPCSTR        lpFileName,
 
   ParsePath(lpFileName, filepath, sizeof(filepath));
 
-  //convert to long file name if in 8.3 hashed format
-  GetLongPathNameA(filepath, filepath, sizeof(filepath));
+  //convert to long file name if in 8.3 hashed format (such names contain '~');
+  //GetLongPathNameA checks every directory of the path on disk (slow: databases open many files)
+  if(strchr(filepath, '~'))
+      GetLongPathNameA(filepath, filepath, sizeof(filepath));
   lpFileName = filepath;
 
 

@@ -5,3 +5,4 @@ DATA MULTIPLE NONSHARED
 EXPORTS
 
  AlphaBlend                     = "_AlphaBlend@44"   @1
+ GradientFill                   = "_GradientFill@24" @2

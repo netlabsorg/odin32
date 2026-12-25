@@ -436,10 +436,9 @@ LCID WINAPI ConvertDefaultLocale (LCID lcid)
  * Return: length of resource + 1 to distinguish absent resources
  * from the resources with zero length.
  */
-static INT NLS_LoadStringExW(HMODULE hModule, LANGID lang_id, UINT res_id, LPWSTR buffer, INT buflen)
+extern WCHAR *Odin397LocaleBlock(unsigned int, unsigned int);
+static INT NLS_LoadStringExW(LANGID lang_id, UINT res_id, LPWSTR buffer, INT buflen)
 {
-    HRSRC hrsrc;
-    HGLOBAL hmem;
     WCHAR *p;
     int string_num;
     int i;
@@ -448,13 +447,8 @@ static INT NLS_LoadStringExW(HMODULE hModule, LANGID lang_id, UINT res_id, LPWST
     if(SUBLANGID(lang_id) == SUBLANG_NEUTRAL)
         lang_id = MAKELANGID(PRIMARYLANGID(lang_id), SUBLANG_DEFAULT);
 
-    hrsrc = FindResourceExW(hModule, RT_STRINGW, (LPCWSTR)((res_id >> 4) + 1), lang_id);
-
-    if(!hrsrc) return 0;
-    hmem = LoadResource(hModule, hrsrc);
-    if(!hmem) return 0;
-
-    p = LockResource(hmem);
+    p = Odin397LocaleBlock(lang_id, (res_id >> 4) + 1);
+    if(!p) return 0;
     string_num = res_id & 0x000f;
     for(i = 0; i < string_num; i++)
     p += *p + 1;
@@ -471,7 +465,7 @@ static INT NLS_LoadStringExW(HMODULE hModule, LANGID lang_id, UINT res_id, LPWST
         buffer[0] = (WCHAR) 0;
     }
 
-    FreeResource(hmem);
+
     TRACE("%s loaded!\n", debugstr_w(buffer));
     return (i + 1);
 }
@@ -546,10 +540,10 @@ INT WINAPI GetLocaleInfoA(LCID lcid,LCTYPE LCType,LPSTR buf,INT len)
 
     /* check if language is registered in the kernel32 resources */
 #ifdef __WIN32OS2__
-    if((res_size = NLS_LoadStringExW(GetModuleHandleA("KERNEL32"), LANGIDFROMLCID(lcid),
+    if((res_size = NLS_LoadStringExW(LANGIDFROMLCID(lcid),
         LCType, wcBuffer, sizeof(wcBuffer)/sizeof(wcBuffer[0]))) > 1) {
 #else
-    if((res_size = NLS_LoadStringExW(GetModuleHandleA("KERNEL32"), LANGIDFROMLCID(lcid),
+    if((res_size = NLS_LoadStringExW(LANGIDFROMLCID(lcid),
         LCType, wcBuffer, sizeof(wcBuffer)/sizeof(wcBuffer[0])))) {
 #endif
         WideCharToMultiByte(CP_ACP, 0, wcBuffer, res_size, acBuffer, dwBufferSize, NULL, NULL);
@@ -559,7 +553,7 @@ INT WINAPI GetLocaleInfoA(LCID lcid,LCTYPE LCType,LPSTR buf,INT len)
 
 #ifdef __WIN32OS2__
     /* nls not found: try with English (United States) */
-    if(!found && (res_size = NLS_LoadStringExW(GetModuleHandleA("KERNEL32"), LANGIDFROMLCID(0x0409),
+    if(!found && (res_size = NLS_LoadStringExW(LANGIDFROMLCID(0x0409),
         LCType, wcBuffer, sizeof(wcBuffer)/sizeof(wcBuffer[0])))>1) {
         WideCharToMultiByte(CP_ACP, 0, wcBuffer, res_size, acBuffer, dwBufferSize, NULL, NULL);
         retString = acBuffer;

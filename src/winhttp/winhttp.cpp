@@ -13,10 +13,29 @@ PVOID WINAPI WinHttpOpen(LPCWSTR agent, DWORD access, LPCWSTR proxy, LPCWSTR byp
     return NULL;
 }
 
+/* No proxy, no automatic detection: a direct connection. Chromium treats a
+ * failure here as "detect the proxy automatically" (WPAD) and then spent about
+ * 20 seconds on lookups that run into the void before every new site. */
+typedef struct {
+    BOOL   fAutoDetect;
+    LPWSTR lpszAutoConfigUrl;
+    LPWSTR lpszProxy;
+    LPWSTR lpszProxyBypass;
+} ODIN_WINHTTP_IE_PROXY_CONFIG;
+
 BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser(PVOID config)
 {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    ODIN_WINHTTP_IE_PROXY_CONFIG *c = (ODIN_WINHTTP_IE_PROXY_CONFIG *)config;
+    if(c == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    c->fAutoDetect       = FALSE;
+    c->lpszAutoConfigUrl = NULL;
+    c->lpszProxy         = NULL;
+    c->lpszProxyBypass   = NULL;
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
 }
 
 BOOL WINAPI WinHttpGetProxyForUrl(PVOID session, LPCWSTR url, PVOID options, PVOID proxyInfo)

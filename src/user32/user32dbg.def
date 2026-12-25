@@ -776,3 +776,9 @@ EXPORTS
     AddClipboardFormatListener       = "_AddClipboardFormatListener@4"        @2052
     RemoveClipboardFormatListener    = "_RemoveClipboardFormatListener@4"     @2053
     GetMenuBarInfo                   = "_GetMenuBarInfo@16"                   @2054
+    OdinNoteWindowBlit               = "_OdinNoteWindowBlit@32"               @2614
+    GetClipboardSequenceNumber       = "_GetClipboardSequenceNumber@0"        @2615
+    GetGuiResources                  = "_GetGuiResources@8"                   @2616
+    AllowSetForegroundWindow         = "_AllowSetForegroundWindow@4"          @2617
+    GetUpdatedClipboardFormats       = "_GetUpdatedClipboardFormats@12"       @2618
+    CloseGestureInfoHandle           = "_CloseGestureInfoHandle@4"            @2619

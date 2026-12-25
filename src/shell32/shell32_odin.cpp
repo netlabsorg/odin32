@@ -1128,6 +1128,27 @@ HINSTANCE WIN32API ShellExecuteA(HWND hWnd, LPCSTR lpOperation,
 #ifdef __WIN32OS2__
     if (0 == cmd[0])
     {
+      // odin: no association and the file is plain text (readme.txt of an
+      // installer and the like): open it in the OS/2 editor e.exe, so that
+      // it works even if no editor is associated.
+      static const char *textExt[] = { ".txt", ".log", ".ini", ".nfo", ".diz", ".asc", NULL };
+      LPSTR lpstrExt = strrchr(lpFile, '.');
+      if (lpstrExt && (!stricmp(lpOperation, "open") || !stricmp(lpOperation, "edit")) &&
+          strlen(lpFile) < sizeof(cmd) - 10)
+      {
+        for (int i = 0; textExt[i]; i++)
+        {
+          if (!stricmp(lpstrExt, textExt[i]))
+          {
+            sprintf(cmd, "e.exe \"%s\"", lpFile);
+            dprintf(("ShellExecuteA: no association for %s, using e.exe", lpFile));
+            break;
+          }
+        }
+      }
+    }
+    if (0 == cmd[0])
+    {
       // OS/2 specific addon:
       // if no windows association is found, pass on to the workplace shell
       // eventually.

@@ -305,3 +305,44 @@ BOOL WINAPI QueryWorkingSet(HANDLE hProcess, LPVOID pv, DWORD cb)
 
   return TRUE;
 }
+
+/***********************************************************************
+ *           QueryWorkingSetEx (PSAPI): committed pages are reported resident
+ *           (same as kernel32 K32QueryWorkingSetEx)
+ */
+typedef struct { PVOID VirtualAddress; ULONG_PTR VirtualAttributes; } PS_WS_EX_INFO;
+
+BOOL WINAPI QueryWorkingSetEx(HANDLE hProcess, PVOID pv, DWORD cb)
+{
+  PS_WS_EX_INFO *e = (PS_WS_EX_INFO *)pv;
+  DWORD n, i;
+  MEMORY_BASIC_INFORMATION mbi;
+  ULONG lo = 1, hi = 0;
+
+  if(!pv || cb < sizeof(PS_WS_EX_INFO)) {
+    SetLastError(ERROR_BAD_LENGTH);
+    return FALSE;
+  }
+  n = cb / sizeof(PS_WS_EX_INFO);
+  memset(&mbi, 0, sizeof(mbi));
+  for(i = 0; i < n; i++) {
+    ULONG a = (ULONG)e[i].VirtualAddress & ~0xFFF;
+    ULONG attr = 0;
+    if(!(a >= lo && a < hi)) {
+      if(VirtualQuery((LPVOID)a, &mbi, sizeof(mbi)) == 0) {
+        lo = 1; hi = 0;
+        e[i].VirtualAttributes = 0;
+        continue;
+      }
+      lo = (ULONG)mbi.BaseAddress;
+      hi = lo + mbi.RegionSize;
+    }
+    if(mbi.State == MEM_COMMIT) {
+      attr  = 1;
+      attr |= (mbi.Protect & 0x7FF) << 4;
+      if(mbi.Type == MEM_MAPPED) attr |= (1 << 15) | (1 << 1);
+    }
+    e[i].VirtualAttributes = attr;
+  }
+  return TRUE;
+}

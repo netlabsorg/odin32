@@ -16,19 +16,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include "odintrace.h"
+#include "iocp444.h"
+
+/* Older ODIN SDK headers omit this Win32 error code. */
+#ifndef ERROR_ABANDONED_WAIT_0
+#define ERROR_ABANDONED_WAIT_0 735L
+#endif
 
 typedef struct IocpPacket {
     DWORD              bytes;
     DWORD              key;
     LPOVERLAPPED       ov;
     DWORD              status;
+    ULONG              stamp444, seq444;
     struct IocpPacket *next;
 } IocpPacket;
 
 typedef struct IocpPort {
     HANDLE             hSem;
+    BOOL               closed;
+    LONG               users; /* active GetQueuedCompletionStatus calls */
     IocpPacket        *head;
     IocpPacket        *tail;
+    Iocp444Stats       stat444;
+    ULONG              seq444;
     struct IocpPort   *next;
 } IocpPort;
 
@@ -42,16 +53,84 @@ typedef struct IocpAssoc {
 static IocpPort  *ports  = NULL;
 static IocpAssoc *assocs = NULL;
 static volatile LONG iocpLock = 0;
-
-static void lock(void)
+static volatile ULONG enabled444=1;
+static ULONG serial444=0, lockStamp444=0;
+extern "C" ULONG OdinIocp444Configure(ULONG enabled)
 {
-    while(__sync_lock_test_and_set(&iocpLock, 1))
-        Sleep(0);
+    enabled444=enabled?1:0;
+    return enabled444;
+}
+/* Read-only watchdog snapshot. Never wait for the application's IOCP lock,
+ * allocate memory, perform I/O or call a Win32 API under the snapshot lock. */
+extern "C" ULONG OdinIocp444Snapshot(Iocp444Stats *out, ULONG capacity, ULONG *more)
+{
+    if(more) *more=0;
+    if(!enabled444 || !out || !capacity) return 0;
+    if(!__sync_bool_compare_and_swap(&iocpLock,0,1)) return 0xffffffffUL;
+    ULONG n=0;
+    IocpPort *p=ports;
+    while(p && n<capacity) {
+        out[n]=p->stat444;
+        out[n].users=p->users;
+        out[n].headSeq=p->head?p->head->seq444:0;
+        ++n; p=p->next;
+    }
+    if(more && p) *more=1;
+    __sync_lock_release(&iocpLock);
+    return n;
 }
 
+
+extern "C" unsigned long long OdinUI331Begin(void);
+extern "C" void OdinUI331End(unsigned long long, unsigned long, unsigned long);
+
+/* 392: contention attribution; trace after releasing the IOCP lock. */
+static volatile DWORD owner392 = 0, site392 = 0;
+static DWORD wait392 = 0, observedOwner392 = 0, observedSite392 = 0, waiter392 = 0, waiterSite392 = 0;
+static DWORD backoff399 = 0;
+static void lock(DWORD site)
+{
+    unsigned long long start = OdinUI331Begin();
+    DWORD saved=GetLastError();
+    DWORD begin = GetTickCount(), self = GetCurrentThreadId(), owner = 0, heldSite = 0;
+    DWORD retries=0, backoffs=0;
+    while(__sync_lock_test_and_set(&iocpLock, 1)) {
+        owner = owner392; heldSite = site392;
+        /* 399: a zero-duration yield alone can keep waiters runnable
+         * while the semaphore publisher is being scheduled. After four
+         * short yields, block briefly on retries. Uncontended behavior
+         * and the FIFO/semaphore transaction remain unchanged. */
+        if(retries<4) { ++retries; Sleep(0); }
+        else { ++backoffs; Sleep(1); }
+    }
+    lockStamp444=GetTickCount();
+    wait392 = lockStamp444 - begin;
+    backoff399 = backoffs;
+    observedOwner392 = owner; observedSite392 = heldSite;
+    waiter392 = self; waiterSite392 = site;
+    owner392 = self; site392 = site;
+    if(start) OdinUI331End(start, 28, 0);
+    SetLastError(saved);
+}
 static void unlock(void)
 {
+    DWORD waited = wait392, owner = observedOwner392, heldSite = observedSite392;
+    DWORD waiter = waiter392, site = waiterSite392, backoffs = backoff399;
+    DWORD saved = GetLastError();
+    owner392 = 0; site392 = 0;
     __sync_lock_release(&iocpLock);
+    {
+        static volatile LONG marker393 = 0;
+        if(__sync_bool_compare_and_swap(&marker393, 0, 1))
+            OdinTrace("IOCP399-ACTIVE", NULL, 399, 0);
+    }
+    if(waited >= 100) {
+        OdinTrace("IOCP392-WAIT", NULL, waited, waiter);
+        OdinTrace("IOCP392-SITES", NULL, site, heldSite);
+        OdinTrace("IOCP392-OWNER", NULL, owner, 0);
+        OdinTrace("IOCP399-BACKOFF", NULL, backoffs, waited);
+    }
+    SetLastError(saved);
 }
 
 //lock must be held
@@ -65,23 +144,87 @@ static IocpPort *findPort(HANDLE h)
     return NULL;
 }
 
-static void enqueue(IocpPort *port, DWORD bytes, DWORD key, LPOVERLAPPED ov, DWORD status)
+static IocpPacket *makePacket(DWORD bytes, DWORD key, LPOVERLAPPED ov, DWORD status)
 {
     IocpPacket *pkt = (IocpPacket *)malloc(sizeof(IocpPacket));
 
     if(!pkt)
-        return;
+        return NULL;
     pkt->bytes  = bytes;
     pkt->key    = key;
     pkt->ov     = ov;
     pkt->status = status;
+    pkt->stamp444=pkt->seq444=0;
     pkt->next   = NULL;
+    return pkt;
+}
+
+/* 335: only FIFO pointer updates under the global lock. */
+static void enqueue(IocpPort *port, IocpPacket *pkt)
+{
     if(port->tail)
         port->tail->next = pkt;
     else
         port->head = pkt;
     port->tail = pkt;
-    ReleaseSemaphore(port->hSem, 1, NULL);
+}
+
+static BOOL signalPort(IocpPort *port)
+{
+    unsigned long long start = OdinUI331Begin();
+    BOOL ret = ReleaseSemaphore(port->hSem, 1, NULL);
+    DWORD error = GetLastError();
+    if(start) OdinUI331End(start, ret ? 35 : 36, 0);
+    SetLastError(error);
+    return ret;
+}
+
+/* 385: publish the semaphore token and FIFO entry as one transaction.
+ * A woken consumer takes iocpLock before reading the FIFO.  If signaling
+ * fails, the caller retains ownership of pkt and no phantom packet remains. */
+static BOOL publishPacket385(IocpPort *port, IocpPacket *pkt, BOOL file444)
+{
+    const ULONG begin=lockStamp444;
+    if(!signalPort(port)) {
+        if(enabled444) ++port->stat444.signalFail;
+        return FALSE;
+    }
+    DWORD saved=GetLastError();
+    if(enabled444) {
+        Iocp444Stats *a=&port->stat444;
+        ULONG now=GetTickCount(), delay=now-begin;
+        if(delay>a->publishMax) a->publishMax=delay;
+        pkt->stamp444=now;
+        if(!++port->seq444) ++port->seq444;
+        pkt->seq444=port->seq444;
+        if(file444) ++a->files; else ++a->posts;
+        if(++a->depth>a->peakDepth) a->peakDepth=a->depth;
+        a->producerTid=waiter392&0xffffUL;
+    }
+    enqueue(port, pkt);
+    SetLastError(saved);
+    return TRUE;
+}
+/* All statistics are protected by iocpLock. No new wait, retry or signal. */
+static void dequeue444(IocpPort *port,IocpPacket *pkt,ULONG waited)
+{
+    if(!enabled444) return;
+    Iocp444Stats *a=&port->stat444;
+    a->consumerTid=waiter392&0xffffUL;
+    if(waited>a->waitSuccessMax) a->waitSuccessMax=waited;
+    if(!pkt) { ++a->emptyWake; return; }
+    if(a->depth) --a->depth;
+    ++a->dequeues;
+    if(pkt->status) ++a->failedIO;
+    if(!pkt->seq444) return;
+    ULONG age=lockStamp444-pkt->stamp444;
+    a->ageSum+=age; a->ageLast=age;
+    if(age>a->ageMax) a->ageMax=age;
+    if(age<=1) ++a->age0to1;
+    else if(age<=15) ++a->age2to15;
+    else if(age<=63) ++a->age16to63;
+    else if(age<=249) ++a->age64to249;
+    else ++a->age250plus;
 }
 
 extern "C" {
@@ -104,7 +247,10 @@ HANDLE WIN32API CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingComplet
             return NULL;
         }
         port->hSem = hSem;
-        lock();
+        lock(1);
+        if(!++serial444) ++serial444;
+        port->stat444.serial=serial444;
+        port->stat444.handle=(ULONG)hSem;
         port->next = ports;
         ports = port;
         unlock();
@@ -112,13 +258,16 @@ HANDLE WIN32API CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingComplet
     }
     if(FileHandle != INVALID_HANDLE_VALUE)
     {
-        IocpAssoc *a;
+        IocpAssoc *a, *fresh;
+        fresh = (IocpAssoc *)malloc(sizeof(IocpAssoc));
+        if(!fresh) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
 
-        lock();
+        lock(2);
         port = findPort(ExistingCompletionPort);
         if(!port) {
             OdinTrace("IOCP-CREATE-noport", NULL, (DWORD)FileHandle, (DWORD)ExistingCompletionPort);
             unlock();
+            free(fresh);
             SetLastError(ERROR_INVALID_PARAMETER);
             return NULL;
         }
@@ -128,58 +277,65 @@ HANDLE WIN32API CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingComplet
         if(a) {
             OdinTrace("IOCP-CREATE-dup", NULL, (DWORD)FileHandle, (DWORD)ExistingCompletionPort);
             unlock();                                   //already associated
+            free(fresh);
             SetLastError(ERROR_INVALID_PARAMETER);
             return NULL;
         }
-        a = (IocpAssoc *)malloc(sizeof(IocpAssoc));
-        if(a) {
-            a->hFile = FileHandle;
-            a->port  = port;
-            a->key   = CompletionKey;
-            a->next  = assocs;
-            assocs   = a;
-        }
+        fresh->hFile = FileHandle;
+        fresh->port = port;
+        fresh->key = CompletionKey;
+        fresh->next = assocs;
+        assocs = fresh;
         unlock();
-        if(!a) {
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return NULL;
-        }
     }
     OdinTrace("IOCP-CREATE", NULL, (DWORD)FileHandle, (DWORD)ExistingCompletionPort);
     return ExistingCompletionPort;
 }
 
-BOOL WIN32API PostQueuedCompletionStatus(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
+static BOOL PostQueuedCompletionStatus334Inner(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
                                          DWORD dwCompletionKey, LPOVERLAPPED lpOverlapped)
 {
     IocpPort *port;
-
-    lock();
-    port = findPort(CompletionPort);
-    if(port)
-        enqueue(port, dwNumberOfBytesTransferred, dwCompletionKey, lpOverlapped, 0);
-    unlock();
-    OdinTrace("IOCP-POST", NULL, (DWORD)CompletionPort, port ? 1 : 0);
-    if(!port) {
-        SetLastError(ERROR_INVALID_HANDLE);
+    IocpPacket *pkt = makePacket(dwNumberOfBytesTransferred, dwCompletionKey, lpOverlapped, 0);
+    if(!pkt) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    return TRUE;
+    lock(3);
+    port = findPort(CompletionPort);
+    BOOL ok = port ? publishPacket385(port, pkt, FALSE) : FALSE;
+    DWORD error = port ? GetLastError() : ERROR_INVALID_HANDLE;
+    unlock();
+    if(!ok) free(pkt);
+    SetLastError(error);
+    return ok;
 }
 
-BOOL WIN32API GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberOfBytesTransferred,
+BOOL WIN32API PostQueuedCompletionStatus(HANDLE port, DWORD bytes, DWORD key, LPOVERLAPPED ov)
+{
+    unsigned long long start = OdinUI331Begin();
+    BOOL ret = PostQueuedCompletionStatus334Inner(port, bytes, key, ov);
+    DWORD error = GetLastError();
+    if(start) OdinUI331End(start, 27, 0);
+    SetLastError(error);
+    return ret;
+}
+
+static BOOL GetQueuedCompletionStatus334Inner(HANDLE CompletionPort, LPDWORD lpNumberOfBytesTransferred,
                                         LPDWORD lpCompletionKey, LPOVERLAPPED *lpOverlapped,
                                         DWORD dwMilliseconds)
 {
     IocpPort   *port;
     IocpPacket *pkt;
     DWORD       wr;
+    ULONG waitStart444=0;
 
     if(lpOverlapped)
         *lpOverlapped = NULL;
 
-    lock();
+    lock(4);
     port = findPort(CompletionPort);
+    if(port) { ++port->users; waitStart444=lockStamp444; }
     unlock();
     if(!port) {
         SetLastError(ERROR_INVALID_HANDLE);
@@ -188,19 +344,34 @@ BOOL WIN32API GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberO
 
     OdinTrace("IOCP-GET", NULL, (DWORD)CompletionPort, dwMilliseconds);
     wr = WaitForSingleObject(CompletionPort, dwMilliseconds);
-    OdinTrace("IOCP-GET-wr", NULL, (DWORD)CompletionPort, wr);
-    if(wr != WAIT_OBJECT_0) {
-        SetLastError(wr == WAIT_TIMEOUT ? WAIT_TIMEOUT : ERROR_INVALID_HANDLE);
+    lock(5);
+    if(port->closed || wr != WAIT_OBJECT_0) {
+        if(enabled444 && !port->closed) {
+            Iocp444Stats *a=&port->stat444;
+            a->consumerTid=waiter392&0xffffUL;
+            if(wr==WAIT_TIMEOUT) {
+                ++a->timeouts;
+                if(port->head) ++a->timeoutQueued; // FIFO nonempty after return; not proof of missed wake
+                ULONG waited=lockStamp444-waitStart444;
+                if(waited>a->waitTimeoutMax) a->waitTimeoutMax=waited;
+            } else ++a->waitErrors;
+        }
+        BOOL closed = port->closed;
+        BOOL destroy = (--port->users == 0 && closed);
+        unlock();
+        if(destroy) free(port);
+        SetLastError(closed ? ERROR_ABANDONED_WAIT_0 :
+                     (wr == WAIT_TIMEOUT ? WAIT_TIMEOUT : ERROR_INVALID_HANDLE));
         return FALSE;
     }
-
-    lock();
     pkt = port->head;
     if(pkt) {
         port->head = pkt->next;
         if(!port->head)
             port->tail = NULL;
     }
+    dequeue444(port,pkt,lockStamp444-waitStart444);
+    --port->users;
     unlock();
     if(!pkt) {                                          //semaphore signalled without a packet: treat as timeout
         SetLastError(WAIT_TIMEOUT);
@@ -218,6 +389,17 @@ BOOL WIN32API GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberO
     return TRUE;
 }
 
+BOOL WIN32API GetQueuedCompletionStatus(HANDLE port, LPDWORD bytes,
+                                        LPDWORD key, LPOVERLAPPED *ov, DWORD timeout)
+{
+    unsigned long long start = OdinUI331Begin();
+    BOOL ret = GetQueuedCompletionStatus334Inner(port, bytes, key, ov, timeout);
+    DWORD error = GetLastError();
+    if(start) OdinUI331End(start, ret ? 24 : (error == WAIT_TIMEOUT ? 25 : 26), timeout);
+    SetLastError(error);
+    return ret;
+}
+
 /*
  * Called by the file device when an overlapped request on hFile has completed.
  * Returns TRUE when a packet was queued (the handle is associated with a port).
@@ -225,20 +407,26 @@ BOOL WIN32API GetQueuedCompletionStatus(HANDLE CompletionPort, LPDWORD lpNumberO
 BOOL WIN32API OdinIocpComplete(HANDLE hFile, LPOVERLAPPED ov, DWORD bytes, DWORD status)
 {
     IocpAssoc *a;
-    BOOL       queued = FALSE;
-
-    if(assocs == NULL)
-        return FALSE;
-    lock();
+    IocpPort *port = NULL;
+    IocpPacket *pkt;
+    pkt = makePacket(bytes, 0, ov, status);
+    if(!pkt) return FALSE;
+    BOOL ok = FALSE;
+    DWORD error = GetLastError();
+    lock(6);
     for(a = assocs; a; a = a->next) {
         if(a->hFile == hFile) {
-            enqueue(a->port, bytes, a->key, ov, status);
-            queued = TRUE;
+            port = a->port;
+            pkt->key = a->key;
+            ok = publishPacket385(port, pkt, TRUE);
+            error = GetLastError();
             break;
         }
     }
     unlock();
-    return queued;
+    if(!ok) free(pkt);
+    SetLastError(error);
+    return ok;
 }
 
 /* The file handle is closed: forget its port association. */
@@ -246,17 +434,46 @@ VOID WIN32API OdinIocpRemove(HANDLE hFile)
 {
     IocpAssoc **pp, *a;
 
-    if(assocs == NULL)
-        return;
-    lock();
+    lock(7);
     for(pp = &assocs; (a = *pp) != NULL; pp = &a->next) {
         if(a->hFile == hFile) {
             *pp = a->next;
-            free(a);
             break;
         }
     }
     unlock();
+    if(a) free(a);
+}
+
+/* Called after the native handle has closed, before the handle table slot
+ * can be reused. Remove the port and its associations; active getters own
+ * a reference until they return. No native handle operations in this hook. */
+VOID WIN32API OdinIocpPortClosed385(HANDLE h)
+{
+    IocpPort **pp, *p;
+    IocpAssoc **aa, *a, *removed = NULL;
+    IocpPacket *pkt, *next;
+    BOOL destroy;
+    lock(8);
+    for(pp = &ports; (p = *pp) != NULL; pp = &p->next)
+        if(p->hSem == h) break;
+    if(!p) { unlock(); return; }
+    *pp = p->next;
+    p->closed = TRUE;
+    for(aa = &assocs; (a = *aa) != NULL;) {
+        if(a->port == p) {
+            *aa = a->next;
+            a->next = removed;
+            removed = a;
+        } else aa = &a->next;
+    }
+    pkt = p->head;
+    p->head = p->tail = NULL;
+    destroy = (p->users == 0);
+    unlock();
+    while(pkt) { next = pkt->next; free(pkt); pkt = next; }
+    while(removed) { a = removed->next; free(removed); removed = a; }
+    if(destroy) free(p);
 }
 
 } // extern "C"

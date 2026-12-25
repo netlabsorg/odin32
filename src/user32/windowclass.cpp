@@ -58,7 +58,8 @@ ATOM WIN32API RegisterClassA(CONST WNDCLASSA *lpWndClass)
     wc.cbSize = sizeof(wc);
     memcpy(&wc.style, lpWndClass, sizeof(WNDCLASSA));
     wc.hIconSm = 0;
- 
+
+
     wclass = Win32WndClass::FindClass(wc.hInstance, (LPSTR)wc.lpszClassName);
     if(wclass) {
         RELEASE_CLASSOBJ(wclass);
@@ -276,6 +277,17 @@ BOOL WIN32API UnregisterClassW(LPCWSTR lpszClassName, HINSTANCE hinst)
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// Like Windows: after the classes of the given module, look at the
+// application-global classes (CS_GLOBALCLASS) of all modules.
+//******************************************************************************
+static Win32WndClass *FindClassOrGlobal(HINSTANCE hInstance, LPSTR name)
+{
+    Win32WndClass *found = Win32WndClass::FindClass(hInstance, name);
+    if (!found && name) found = Win32WndClass::FindGlobalClass(name);
+    return found;
+}
+//******************************************************************************
 BOOL WIN32API GetClassInfoA(HINSTANCE hInstance, LPCSTR lpszClass,
                             WNDCLASSA *lpwc)
 {
@@ -288,7 +300,7 @@ BOOL WIN32API GetClassInfoA(HINSTANCE hInstance, LPCSTR lpszClass,
   }
   else  dprintf(("USER32: GetClassInfoA %x %x %x", hInstance, lpszClass, lpwc));
 
-  wndclass = Win32WndClass::FindClass(hInstance, (LPSTR)lpszClass);
+  wndclass = FindClassOrGlobal(hInstance, (LPSTR)lpszClass);
   if(wndclass) {
         wndclass->getClassInfo(&wc);
         RELEASE_CLASSOBJ(wndclass);
@@ -315,7 +327,7 @@ BOOL WIN32API GetClassInfoW(HINSTANCE hinst, LPCWSTR lpszClass, WNDCLASSW *lpwc)
   }
   else  astring = (char *)lpszClass;
 
-  wndclass = Win32WndClass::FindClass(hinst, astring);
+  wndclass = FindClassOrGlobal(hinst, astring);
   if(HIWORD(astring) != 0)
         FreeAsciiString((char *)astring);
 
@@ -357,7 +369,7 @@ BOOL WIN32API GetClassInfoExA(HINSTANCE hInstance, LPCTSTR lpszClass,
   else dprintf(("USER32:GetClassInfoExA (%08xh,%x,%08x)",
                  hInstance, lpszClass, lpwcx));
 
-  wndclass = Win32WndClass::FindClass(hInstance, (LPSTR)lpszClass);
+  wndclass = FindClassOrGlobal(hInstance, (LPSTR)lpszClass);
   if(wndclass) {
         wndclass->getClassInfo(lpwcx);
         RELEASE_CLASSOBJ(wndclass);
@@ -405,7 +417,7 @@ BOOL WIN32API GetClassInfoExW(HINSTANCE hInstance, LPCWSTR lpszClass,
   }
   else  astring = (char *)lpszClass;
 
-  wndclass = Win32WndClass::FindClass(hInstance, astring);
+  wndclass = FindClassOrGlobal(hInstance, astring);
   if(HIWORD(astring) != 0)
         FreeAsciiString((char *)astring);
 

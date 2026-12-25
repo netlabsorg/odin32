@@ -138,3 +138,25 @@ ODINFUNCTION2(NET_API_STATUS, OS2NetApiBufferSize,
   *lpByteCount = HEAP_size(buffer);
   return (NERR_OK);
 }
+
+
+/*****************************************************************************
+ * NetGetJoinInformation: the machine is never in a domain. Reported as member
+ * of the workgroup "WORKGROUP" (Supermium/Chromium delay-loads it and aborts
+ * when it is missing). The name is freed with NetApiBufferFree.
+ *****************************************************************************/
+extern "C" NET_API_STATUS WIN32API OS2NetGetJoinInformation(LPCWSTR lpServer,
+                                                          LPWSTR *lpNameBuffer,
+                                                          DWORD *BufferType)
+{
+  static const WCHAR wg[] = { 'W','O','R','K','G','R','O','U','P',0 };
+
+  if(!lpNameBuffer || !BufferType)
+      return ERROR_INVALID_PARAMETER;
+  *lpNameBuffer = (LPWSTR)HEAP_malloc(sizeof(wg));
+  if(!*lpNameBuffer)
+      return ERROR_NOT_ENOUGH_MEMORY;
+  memcpy(*lpNameBuffer, wg, sizeof(wg));
+  *BufferType = 2;                  /* NetSetupWorkgroupName */
+  return (NERR_OK);
+}

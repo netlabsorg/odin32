@@ -77,6 +77,9 @@
 #include "winuser.h"
 #include "wine/unicode.h"
 #include "win.h"
+#ifdef __WIN32OS2__
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+#endif
 #include "heap.h"
 #include "controls.h"
 #include "user.h"
@@ -705,6 +708,9 @@ static void MDI_SwitchActiveChild( HWND clientHwnd, HWND childHwnd,
 static LRESULT MDIDestroyChild( HWND parent, MDICLIENTINFO *ci,
                                 HWND child, BOOL flagDestroy )
 {
+#ifdef __WIN32OS2__
+    OdinTraceExt("MDI-destroy", (DWORD)child, (DWORD)ci->hwndActiveChild);
+#endif
     if( child == ci->hwndActiveChild )
     {
         MDI_SwitchActiveChild(parent, child, TRUE);
@@ -751,7 +757,10 @@ static LONG MDI_ChildActivate( HWND client, HWND child )
     BOOL isActiveFrameWnd;
 
 #ifdef __WIN32OS2__
-    if (!IsWindowEnabled( child )) {
+    /* child == 0: the last child is being destroyed; it must still get its
+     * WM_MDIACTIVATE (deactivate) below (MFC/Paint Shop Pro 6 clear their
+     * "active view" pointer there and crashed on the stale one) */
+    if (child && !IsWindowEnabled( child )) {
         clientInfo->hwndActiveChild = 0;
         return 0;
     }
@@ -759,6 +768,9 @@ static LONG MDI_ChildActivate( HWND client, HWND child )
     if (!IsWindowEnabled( child )) return 0;
 #endif
 
+#ifdef __WIN32OS2__
+    OdinTraceExt("MDI-activate", (DWORD)child, (DWORD)prevActiveWnd);
+#endif
     /* Don't activate if it is already active. Might happen 
        since ShowWindow DOES activate MDI children */
     if (clientInfo->hwndActiveChild == child) return 0;
@@ -773,6 +785,9 @@ static LONG MDI_ChildActivate( HWND client, HWND child )
         SetWindowLongA( prevActiveWnd, GWL_STYLE,
                         GetWindowLongA( prevActiveWnd, GWL_STYLE ) | WS_SYSMENU );
 	SendMessageA( prevActiveWnd, WM_NCACTIVATE, FALSE, 0L );
+#ifdef __WIN32OS2__
+        OdinTraceExt("MDI-deactivate-sent", (DWORD)prevActiveWnd, (DWORD)child);
+#endif
         SendMessageA( prevActiveWnd, WM_MDIACTIVATE, (WPARAM)prevActiveWnd, (LPARAM)child);
         /* uncheck menu item */
        	if( clientInfo->hWindowMenu )

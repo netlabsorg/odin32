@@ -1,0 +1,21 @@
+## @file
+# D2D1 library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,d2d1)
+
+DLLS               += d2d1
+d2d1_TEMPLATE   = OdinSimpleDLL
+
+d2d1_SOURCES    = \
+    d2d1.cpp \
+    d2d1rsrc.orc \
+    d2d1.def
+
+d2d1_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

@@ -291,6 +291,7 @@ ODINFUNCTION3(SOCKET,OS2socket,
 }
 //******************************************************************************
 //******************************************************************************
+#include "net609.h"
 ODINFUNCTION1(int,OS2closesocket,SOCKET, s)
 {
  int ret;
@@ -304,12 +305,12 @@ ODINFUNCTION1(int,OS2closesocket,SOCKET, s)
       	WSASetLastError(WSAEINPROGRESS);
       	return SOCKET_ERROR;
    }
-   //Close WSAAsyncSelect thread if one was created for this socket
-   FindAndSetAsyncEvent(s, WSA_SELECT_HWND, 0, 0, 0);
+   //Stop watching this socket for WSAAsyncSelect/WSAEventSelect
+   if(FindAndSetAsyncEvent(s, WSA_SELECT_HWND, 0, 0, 0))
+       AsyncSelectSync();      //the poller must not still be selecting on it
 
-   // wait thread termination
-   DosSleep(10);
    ret = soclose(s);
+   net609(s, 'X', 0, NULL);
 
    if(ret == SOCKET_ERROR) {
  	WSASetLastError(wsaErrno());
@@ -337,6 +338,7 @@ ODINFUNCTION3(int,OS2connect,
    }
    dprintf(("connect to %s", inet_ntoa(((sockaddr_in*)name)->sin_addr)));
 
+   net609(s, 'C', 0, (const unsigned char *)name);
    ret = connect(s, (sockaddr *)name, namelen);
    // map BSD error codes
    if(ret == SOCKET_ERROR) {
@@ -667,6 +669,7 @@ ODINFUNCTION4(int,OS2recv,
       	return SOCKET_ERROR;
    }
    ret = recv(s, buf, len, flags);
+   if(ret >= 0) net609(s, 'R', ret, NULL);
 
    if(ret == SOCKET_ERROR) {
         if(wsaErrno() == WSAEWOULDBLOCK) {
@@ -814,6 +817,7 @@ ODINFUNCTION4(int,OS2send,
    }
 #endif
    ret = send(s, (char *)buf, len, flags);
+   if(ret > 0) net609(s, 'S', ret, NULL);
 
    if(ret == SOCKET_ERROR) {
         if(wsaErrno() == WSAEWOULDBLOCK) {

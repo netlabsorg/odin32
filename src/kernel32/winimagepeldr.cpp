@@ -57,6 +57,7 @@ static FILE *_privateLogFile = NULL;
 #include "windllpeldr.h"
 #include "windlllx.h"
 #include "winexebase.h"
+extern "C" void OdinFillProcessParameters(const char *exepath);
 #include <pefile.h>
 #include <unicode.h>
 #include "oslibmisc.h"
@@ -75,6 +76,42 @@ static FILE *_privateLogFile = NULL;
 //#endif
 
 char szErrorModule[260] = "";
+extern "C" void OdinTime543(const char *what);      // patch 543, kobjects.cpp
+extern "C" ULONG OdinMs553(void);                    // patch 553, oslibdos.cpp
+extern "C" void  OdinMark553(const char *tag, const char *name, ULONG start, ULONG minms, ULONG a, ULONG b);
+
+// patch 541: with ODIN_XPROC=1 the code of a very big image (chrome.dll: 194 MB)
+// is read page by page when it is used, not completely by every process.
+// ODIN_LAZYCODE=0: load everything at once as before.
+#define LAZY541_MIN (32*1024*1024)
+static BOOL lazy541()
+{
+    static int f = -1;
+    if(f < 0) {
+        const char *x = getenv("ODIN_XPROC"), *l = getenv("ODIN_LAZYCODE");
+        f = (x && !strcmp(x, "1") && !(l && l[0] == '0'));
+    }
+    return f;
+}
+static inline unsigned long long tsc541()
+{
+    unsigned long lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | lo;
+}
+// statistics, written by kobjects.cpp: images read, ms for that; page faults and
+// millions of CPU cycles spent on them
+extern "C" ULONG OdinLazy541[4];
+ULONG OdinLazy541[4] = {0};
+static ULONG ms541()
+{
+    ULONG ms = 0;
+    DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &ms, sizeof(ms));
+    return ms;
+}
+// where the relocations of each MB of the big image start
+static void *fixOwner541 = NULL;
+static PIMAGE_BASE_RELOCATION fixStart541[512];
 
 ULONG WIN32API MissingApiOrd(char *parentimage, char *dllname, int ordinal);
 ULONG WIN32API MissingApiName(char *parentimage, char *dllname, char *functionname);
@@ -186,6 +223,8 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
  char   szFullPath[CCHMAXPATH] = "";
  IMAGE_DOS_HEADER doshdr;
  ULONG  signature;
+ ULONG  t556;
+ BOOL   al556;
  DWORD  lasterror = LDRERROR_INTERNAL;
 
     //offset in executable image where real PE file starts (default 0)
@@ -251,7 +290,10 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
 
     imageSize = oh.SizeOfImage;
     //Allocate memory to hold the entire image
-    if(allocSections(reservedMem) == FALSE) {
+    t556 = OdinMs553();
+    al556 = allocSections(reservedMem);
+    OdinMark553("alloc", szFileName, t556, 3, imageSize, al556);
+    if(al556 == FALSE) {
         dprintf((LOG, "Failed to allocate image memory for %s at %x, rc %d", szFileName, oh.ImageBase, errorState));;
         lasterror = LDRERROR_MEMORY;
         goto failure;
@@ -259,12 +301,14 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
 
     OdinTrace("PE-LOAD", szFileName, realBaseAddress, imageSize);
 
+    t556 = OdinMs553();
     memmap = new Win32MemMap(this, realBaseAddress, imageSize);
     if(memmap == NULL || !memmap->Init()) {
         lasterror = LDRERROR_MEMORY;
         goto failure;
     }
     peview = memmap->mapViewOfFile(0, 0, 2);
+    OdinMark553("memmap", szFileName, t556, 3, imageSize, 0);
 
     if(DosQueryPathInfo(szFileName, FIL_QUERYFULLNAME, szFullPath, sizeof(szFullPath)) == 0) {
         setFullPath(szFullPath);
@@ -571,7 +615,7 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
                 //There might be fixups for the TLS structure, so search the sections
                 //by the OS/2 virtual address too
                 if(sect == NULL) {
-                    sect = findSectionByOS2Addr((ULONG)tlsDir->AddressOfIndex);
+                    sect = findSectionByOS2Addr((ULONG)tlsDir->AddressOfCallBacks);
                     fTLSFixups = TRUE;
                 }
                 if(sect == NULL) {
@@ -594,15 +638,19 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
                 int i = 0;
                 while(tlsCallBackAddr[i])
                 {
-                    fTLSFixups = FALSE;
-
-                    sect = findSectionByAddr((ULONG)tlsCallBackAddr[i]);
-                    //There might be fixups for the TLS structure, so search the sections
-                    //by the OS/2 virtual address too
+                    //The callback array is read from the loaded image, where the
+                    //base relocations have already been applied: test the real
+                    //(OS/2) address first. With a big image loaded near its
+                    //preferred base both ranges overlap (Supermium chrome.dll:
+                    //preferred 1A000000, loaded 21A00000, 221 MB) and a relocated
+                    //callback was relocated a second time -> call into nowhere.
+                    fTLSFixups = TRUE;
+                    sect = findSectionByOS2Addr((ULONG)tlsCallBackAddr[i]);
                     if(sect == NULL) {
-                        sect = findSectionByOS2Addr((ULONG)tlsCallBackAddr[i]);
-                        fTLSFixups = TRUE;
+                        sect = findSectionByAddr((ULONG)tlsCallBackAddr[i]);
+                        fTLSFixups = FALSE;
                     }
+                    OdinTrace("TLS-callback", NULL, (DWORD)tlsCallBackAddr[i], fTLSFixups);
                     if(sect == NULL) {
                         dprintf((LOG, "Couldn't find TLS callback section!!" ));
                         lasterror = LDRERROR_INVALID_HEADER;
@@ -652,9 +700,17 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
 #endif
 
 #ifdef COMMIT_ALL
+        ULONG t541 = ms541();
+        OdinMark553("pe-map", szFileName, OdinMs553(), 0, imageSize, realBaseAddress);
         for (i=0; i<nSections; i++) {
+            if(lazy541() && section[i].type == SECTION_CODE && section[i].rawsize >= LAZY541_MIN)
+                continue;                       // patch 541: on demand
             commitPage((ULONG)section[i].realvirtaddr, FALSE, COMPLETE_SECTION);
         }
+        OdinLazy541[0]++;
+        OdinLazy541[1] += ms541() - t541;
+        if(imageSize >= LAZY541_MIN) OdinTime543("bigimage");
+        if(entryPoint && lazy541()) commitPage((ULONG)entryPoint, FALSE);
 #else
         for (i=0; i<nSections; i++) {
             switch(section[i].type)
@@ -681,6 +737,18 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
     }
 #endif
 
+    //Images loaded as data file (LoadLibraryEx LOAD_LIBRARY_AS_DATAFILE,
+    //GetFileVersionInfo) skip the section commit above. The resource lookup
+    //checks the directory with IsBadReadPtr, which fails for uncommitted
+    //pages -> every FindResource returned "type not found". Commit them now.
+    if(dwFlags & FLAG_PELDR_LOADASDATAFILE) {
+        for (i=0; i<nSections; i++) {
+            if(section[i].type != SECTION_DEBUG && section[i].type != SECTION_UNINITDATA)
+                commitPage((ULONG)section[i].realvirtaddr, FALSE, COMPLETE_SECTION);
+        }
+        OdinTrace("PE-datafile-commit", szFileName, nSections, realBaseAddress);
+    }
+
     //PH: get pResRootDir pointer correct first, since processImports may
     //    implicitly call functions depending on it.
     if(oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress && oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size)
@@ -689,6 +757,9 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
         pResRootDir = (PIMAGE_RESOURCE_DIRECTORY)(oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress + realBaseAddress);
         ulRVAResourceSection = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
     }
+
+    OdinTrace("PL269-tls", NULL, (DWORD)tlsAddress, tlsInitSize);   //patch 269: where does the load stop?
+    OdinTrace("PL269-tls2", NULL, tlsTotalSize, (DWORD)this);
 
     //The TLS template is copied for the main thread right below, with the
     //Win32 TIB active (no page-commit exception handler), so make sure the
@@ -706,18 +777,33 @@ DWORD Win32PeLdrImage::init(ULONG reservedMem, ULONG ulPEOffset)
     {
       USHORT sel = SetWin32TIB(TIB_SWITCH_FORCE_WIN32);
       tlsAlloc();
-      tlsAttachThread();  //setup TLS (main thread)
+      //patch 341: TLS callbacks run later (tlsProcessAttach), after processImports
+      //ODIN_TLSCB=0 restores the old behaviour (callbacks run here)
+      static int fOld341 = -1;
+      if(fOld341 < 0) {
+          const char *env = getenv("ODIN_TLSCB");
+          fOld341 = (env && env[0] == '0') ? 1 : 0;
+      }
+      tlsAttachThread(fOld341 ? TRUE : FALSE);  //setup TLS (main thread)
       SetFS(sel);
     }
 
+    OdinTrace("PL269-tlsdone", NULL, 0, 0);
+
     if(!(dwFlags & (FLAG_PELDR_LOADASDATAFILE | FLAG_PELDR_SKIPIMPORTS)))
     {
-        if(processImports() == FALSE) {
+        if((Win32ImageBase *)WinExe == (Win32ImageBase *)this)
+            OdinFillProcessParameters(getFullPath());   /* NT PEB->ProcessParameters */
+        ULONG t553 = OdinMs553();
+        BOOL  imp553 = processImports();
+        OdinMark553("imports", szFileName, t553, 0, 0, 0);
+        if(imp553 == FALSE) {
             dprintf((LOG, "Failed to process imports!" ));
             lasterror = LDRERROR_IMPORTS;
             goto failure;
         }
     }
+    OdinTrace("PL269-ret", NULL, 0, 0);
     return LDRERROR_SUCCESS;
 
 failure:
@@ -803,6 +889,86 @@ static inline APIRET _Optlink fastDosRead(HFILE hFile,
 //                        pages with a lower addr.
 //
 //******************************************************************************
+//******************************************************************************
+// patch 542: bring in code of a very big image, possibly while many threads run.
+// File access and relocation happen in a buffer; only the short moment in which
+// the pages appear needs the other threads stopped. Every step is retried: in
+// practice they fail now and then while threads are being started.
+//******************************************************************************
+#include "lazyfix542.h"
+#define LAZYBUF542 (DEFAULT_NR_PAGES*PAGE_SIZE)
+static unsigned char lazyBuf542[LAZYBUF542 + 16];
+static volatile int  lazyLock542 = 0;
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+
+static void lazyNote542(ULONG step, ULONG rc, ULONG addr)
+{
+    static int n = 0;
+    if(n < 20) { n++; OdinEvent348("LAZY542", step, rc, addr); }
+}
+
+static BOOL lazyCommit542(HFILE hf, ULONG peoff, Section *sect, ULONG va, ULONG base,
+                          PIMAGE_BASE_RELOCATION rel, ULONG relEnd, ULONG delta)
+{
+    ULONG  range, attr, len, off, raw, pre, post, want, got, pos, rva, tries;
+    APIRET rc = 0;
+    BOOL   ok = FALSE;
+
+    va &= ~0xFFF;
+    for(tries = 0; __sync_lock_test_and_set(&lazyLock542, 1) && tries < 10000; tries++) DosSleep(1);
+
+    off   = va - sect->realvirtaddr;
+    range = min((ULONG)LAZYBUF542, ((sect->virtualsize - off) + 0xFFF) & ~0xFFF);
+    rc = DosQueryMem((PVOID)va, &range, &attr);
+    if(rc) { lazyNote542(1, rc, va); goto done; }
+    if(attr & PAG_COMMIT) { ok = TRUE; goto done; }     // another thread was faster
+    len = min(range, min((ULONG)LAZYBUF542, ((sect->virtualsize - off) + 0xFFF) & ~0xFFF));
+
+    // the file part of these pages and 4 bytes more on both sides
+    raw  = off < sect->rawsize ? min(len, sect->rawsize - off) : 0;
+    pre  = off >= 4 ? 4 : 0;
+    post = off + raw + 4 <= sect->rawsize ? 4 : 0;
+    want = raw ? pre + raw + post : 0;
+    memset(lazyBuf542, 0, sizeof(lazyBuf542));
+    for(tries = 0; want && tries < 200; tries++) {
+        got = 0;
+        rc = DosSetFilePtr(hf, peoff + sect->rawoffset + off - pre, FILE_BEGIN, &pos);
+        if(!rc) rc = fastDosRead(hf, lazyBuf542, want, &got);
+        if(!rc && got == want) break;
+        lazyNote542(2, rc, va);
+        DosSleep(5);
+    }
+    if(want && tries == 200) goto done;
+
+    rva = va - base;
+    if(want && delta && rel) {
+        ULONG first = rva >= 0x2000 ? rva - 0x2000 : 0;
+        lazyFix542(lazyBuf542, rva - pre, want, delta,
+                   fixOwner541 && (first >> 20) < 512 ? fixStart541[first >> 20] : rel, relEnd);
+    }
+
+    for(tries = 0; tries < 200 && !ok; tries++) {
+        BOOL crit = FALSE;
+        for(int i = 0; i < 100 && !crit; i++) {
+            rc = DosEnterCritSec();
+            if(!rc) crit = TRUE;
+            else { lazyNote542(3, rc, va); DosSleep(1); }
+        }
+        rc = DosSetMem((PVOID)va, len, PAG_READ|PAG_WRITE|PAG_COMMIT);
+        if(!rc) {
+            memcpy((PVOID)va, lazyBuf542 + pre, len);
+            rc = DosSetMem((PVOID)va, len, sect->pageflags);
+            ok = TRUE;
+        }
+        if(crit) DosExitCritSec();
+        if(rc) { lazyNote542(ok ? 5 : 4, rc, va); if(!ok) DosSleep(10); }
+    }
+done:
+    __sync_lock_release(&lazyLock542);
+    return ok;
+}
+//******************************************************************************
+//******************************************************************************
 BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPageCmd)
 {
  Section *section;
@@ -810,6 +976,8 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
  ULONG    ulNewPos, ulRead, orgVirtAddress = virtAddress;
  APIRET   rc;
  BOOL     fCriticalSection = FALSE;
+ int      tries598 = 0;
+ unsigned long long c541 = lazy541() ? tsc541() : 0;
 
     dprintf((LOG, "Win32PeLdrImage::commitPage %x %d %d", virtAddress, fWriteAccess, fPageCmd));
     if(virtAddress == 0) {
@@ -857,8 +1025,25 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
         }
         if(fWriteAccess & !(section->pageflags & PAG_WRITE)) {
             dprintf((LOG, "Win32PeLdrImage::commitPage: No write access to 0%x!", virtAddress));
+            //patch 340: diagnostic (cause of a failed commit); a=RVA of the page, b=section characteristics
+            OdinTrace("PL340-nowrite", NULL, virtAddress - realBaseAddress, section->flags);
+            OdinTrace("PL340-nowrite-sec", NULL, section->virtaddr - originalBaseAddress, (section->virtualsize));
+            OdinTrace("PL340-nowrite-type", NULL, section->type, section->pageflags);
             return FALSE;
         }
+    }
+    if(section && c541 && section->type == SECTION_CODE && section->rawsize >= LAZY541_MIN &&
+       fPageCmd != COMPLETE_SECTION)
+    {   // patch 542
+        setFixups(0, 0);                    // only builds the index of the relocations
+        BOOL ok542 = lazyCommit542(hFile, ulPEOffset, section, virtAddress, realBaseAddress,
+                                   pFixups, (ULONG)pFixups + dwFixupSize,
+                                   realBaseAddress - originalBaseAddress);
+        static unsigned long long sum542 = 0;
+        sum542 += tsc541() - c541;
+        OdinLazy541[2]++;
+        OdinLazy541[3] = (ULONG)(sum542 / 1000000);
+        return ok542;
     }
     if(fPageCmd == COMPLETE_SECTION && (section && section->type == SECTION_DEBUG)) {//ignore
 #ifdef DEBUG
@@ -870,10 +1055,14 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
 #endif
         return TRUE;
     }
+    //Patch 598: as in lazyCommit542, these calls fail now and then while threads are being
+    //started. Giving up at once left the page empty and the program crashed (powrprof.dll).
+again598:
     rc = DosEnterCritSec();
     if(rc) {
         dprintf((LOG, "DosEnterCritSec failed with rc %d", rc));
-        { OdinTrace("PE-COMMIT-FAIL", NULL, virtAddress, ((DWORD)rc << 16) | __LINE__); OdinTrace("PE-COMMIT-FAIL2", NULL, sectionsize, range); goto fail; }
+        if(++tries598 < 200) { DosSleep(tries598 < 100 ? 1 : 10); goto again598; }
+        goto fail;
     }
     //tell fail handler to call DosExitCritSec
     fCriticalSection = TRUE;
@@ -909,7 +1098,15 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
     sectionsize = min(sectionsize, range);
 
     if(size && fileoffset != -1) {
+        ULONG t553 = size >= 0x100000 ? OdinMs553() : 0;
         rc = DosSetMem((PVOID)virtAddress, sectionsize, PAG_READ|PAG_WRITE|PAG_COMMIT);
+        OdinMark553("commit", szFileName, t553, 0, sectionsize, 0);
+        if(rc && ++tries598 < 200) {            //598
+            DosExitCritSec();
+            fCriticalSection = FALSE;
+            DosSleep(tries598 < 100 ? 1 : 10);
+            goto again598;
+        }
         if(rc) {
             dprintf((LOG, "Win32PeLdrImage::commitPage: DosSetMem failed (%d)!", rc));
             { OdinTrace("PE-COMMIT-FAIL", NULL, virtAddress, ((DWORD)rc << 16) | __LINE__); OdinTrace("PE-COMMIT-FAIL2", NULL, sectionsize, range); goto fail; }
@@ -923,7 +1120,10 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
         // 2001-05-31 PH
         // ensure DosRead() does not have to read more
         // than 65535 bytes, otherwise split into two requests!
+        if(t553) t553 = OdinMs553();
         rc = fastDosRead(hFile, (PVOID)virtAddress, size, &ulRead);
+        OdinMark553("read", szFileName, t553, 0, size, 0);
+        if(t553) t553 = OdinMs553();
 #else
         rc = DosRead(hFile, (PVOID)virtAddress, size, &ulRead);
 #endif
@@ -936,6 +1136,7 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
             { OdinTrace("PE-COMMIT-FAIL", NULL, virtAddress, ((DWORD)rc << 16) | __LINE__); OdinTrace("PE-COMMIT-FAIL2", NULL, sectionsize, range); goto fail; }
         }
         setFixups(virtAddress, sectionsize);
+        OdinMark553("fixup", szFileName, t553, 0, sectionsize, 0);
 
         rc = DosSetMem((PVOID)virtAddress, sectionsize, protflags);
         if(rc) {
@@ -945,6 +1146,12 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
     }
     else {
         rc = DosSetMem((PVOID)virtAddress, sectionsize, PAG_READ|PAG_WRITE|PAG_COMMIT);
+        if(rc && ++tries598 < 200) {            //598
+            DosExitCritSec();
+            fCriticalSection = FALSE;
+            DosSleep(tries598 < 100 ? 1 : 10);
+            goto again598;
+        }
         if(rc) {
             dprintf((LOG, "Win32PeLdrImage::commitPage: DosSetMem failed (%d)!", rc));
             { OdinTrace("PE-COMMIT-FAIL", NULL, virtAddress, ((DWORD)rc << 16) | __LINE__); OdinTrace("PE-COMMIT-FAIL2", NULL, sectionsize, range); goto fail; }
@@ -958,10 +1165,24 @@ BOOL Win32PeLdrImage::commitPage(ULONG virtAddress, BOOL fWriteAccess, int fPage
         }
     }
     DosExitCritSec();
+    if(tries598) {
+        static int n598 = 0;
+        if(n598++ < 20) OdinEvent348("PAGERETRY598", tries598, virtAddress, sectionsize);
+    }
+    if(fPageCmd == SECTION_PAGES && c541) {
+        static unsigned long long sum541 = 0;
+        sum541 += tsc541() - c541;
+        OdinLazy541[2]++;
+        OdinLazy541[3] = (ULONG)(sum541 / 1000000);
+    }
     return TRUE;
 
 fail:
     if(fCriticalSection) DosExitCritSec();
+    OdinEvent348("PAGEFAIL598", rc, virtAddress, tries598);
+    //patch 340: diagnostic; a=OS/2 return code, b=RVA of the page
+    OdinTrace("PL340-fail", NULL, rc, virtAddress - realBaseAddress);
+    OdinTrace("PL340-fail-size", NULL, size, sectionsize);
     return FALSE;
 }
 //******************************************************************************
@@ -1170,9 +1391,12 @@ BOOL Win32PeLdrImage::setMemFlags()
             section[i].pageflags = PAG_READ;
             break;
         }
-        if(section[i].flags & (IMAGE_SCN_CNT_INITIALIZED_DATA|IMAGE_SCN_CNT_UNINITIALIZED_DATA)) {
+        if((section[i].flags & (IMAGE_SCN_CNT_INITIALIZED_DATA|IMAGE_SCN_CNT_UNINITIALIZED_DATA)) &&
+           section[i].type != SECTION_READONLYDATA) {
             //SvL: sometimes i.e. import/export sections also contain data
             //     must make them read/write
+            //Plain read-only data sections stay read-only as on Windows
+            //(Chromium's protected memory section "prot" is checked for it).
             section[i].pageflags = PAG_WRITE;
         }
   }
@@ -1192,11 +1416,32 @@ BOOL Win32PeLdrImage::setFixups(ULONG virtAddress, ULONG size)
         return(TRUE);
   }
 
+  BOOL index542 = (size == 0);              // 542: only build the index below
+  if(index542) {
+        if(fixOwner541 == this) return TRUE;
+        virtAddress = realBaseAddress;
+        size = PAGE_SIZE;
+  }
   virtAddress -= realBaseAddress;
   //round size to next page boundary
   size  = (size-1) & ~0xFFF;
   size += PAGE_SIZE;
 
+  if(prel && dwFixupSize >= 0x100000 && lazy541()) {
+        // 541: do not walk through all relocations for every few pages
+        if(fixOwner541 != this) {
+            PIMAGE_BASE_RELOCATION p = pFixups;
+            ULONG mb = 0;
+            while((ULONG)p < (ULONG)pFixups+dwFixupSize && p->VirtualAddress && p->SizeOfBlock) {
+                while(mb < 512 && (mb << 20) <= p->VirtualAddress) fixStart541[mb++] = p;
+                p = (PIMAGE_BASE_RELOCATION)((char*)p + p->SizeOfBlock);
+            }
+            while(mb < 512) fixStart541[mb++] = p;
+            fixOwner541 = this;
+        }
+        if((virtAddress >> 20) < 512) prel = fixStart541[virtAddress >> 20];
+  }
+  if(index542) return TRUE;
   if(prel) {
         j = 1;
         while(((ULONG)prel < (ULONG)pFixups+dwFixupSize) &&
@@ -1397,6 +1642,7 @@ void Win32PeLdrImage::StoreImportByOrd(Win32ImageBase *WinImage, ULONG ordinal, 
                  ordinal));
 
         dprintf((LOG, "--->>> NOT FOUND!" ));
+        OdinTrace("IMP382-missing-ord", WinImage->getModuleName(), ordinal, 0);
         char *code = (char *)_cmalloc(sizeof(missingapicode));
 
 #ifdef DEBUG
@@ -1427,6 +1673,9 @@ void Win32PeLdrImage::StoreImportByName(Win32ImageBase *WinImage, char *impname,
                 impname));
 
         dprintf((LOG, "--->>> NOT FOUND!" ));
+        //382: unresolved imports in the release trace (a=0: by name)
+        OdinTrace("IMP382-missing", impname, 0, 0);
+        OdinTrace("IMP382-from", WinImage->getModuleName(), 0, 0);
 
         char *code = (char *)_cmalloc(sizeof(missingapicode));
 
@@ -1587,6 +1836,70 @@ BOOL Win32PeLdrImage::loadForwarder(ULONG virtaddr, char *apiname, ULONG ordinal
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// Private side-by-side assemblies (what Windows XP+ does with an application
+// manifest): the EXE's manifest names a dependent assembly without
+// publicKeyToken, e.g. name="150.0.7871.289"; Windows then finds the DLLs of
+// that assembly in <exe folder>\<name>\. Chrome/Supermium load chrome_elf.dll
+// this way. Odin has no activation contexts; this probe covers the common
+// private case only.
+//******************************************************************************
+static BOOL sxsFindPrivate(Win32ImageBase *self, const char *dllname, char *out, size_t cap)
+{
+    // while the EXE itself is being loaded, WinExe is not set yet
+    Win32ImageBase *exe = WinExe ? (Win32ImageBase *)WinExe : self;
+    HRSRC  hres;
+    char  *man, *exepath, *slash;
+    ULONG  size;
+    char   text[8192];
+    const char *p;
+
+    if (!exe || !(exepath = exe->getFullPath()) || !(slash = strrchr(exepath, '\\')))
+        return FALSE;
+    hres = exe->findResourceA((LPSTR)1, (LPSTR)24 /* RT_MANIFEST */);
+    if (!hres) return FALSE;
+    man  = exe->getResourceAddr(hres);
+    size = exe->getResourceSize(hres);
+    if (!man || !size) return FALSE;
+    if (size >= sizeof(text)) size = sizeof(text) - 1;
+    memcpy(text, man, size);
+    text[size] = 0;
+
+    p = strstr(text, "dependentAssembly");
+    while (p && (p = strstr(p, "assemblyIdentity")) != NULL)
+    {
+        const char *end = strchr(p, '>');
+        const char *nm  = strstr(p, "name=");
+        const char *tok = strstr(p, "publicKeyToken");
+        if (!end) break;
+        if (nm && nm < end && !(tok && tok < end) && (nm[5] == '"' || nm[5] == '\''))
+        {
+            char  q = nm[5];
+            const char *n0 = nm + 6, *n1 = strchr(n0, q);
+            size_t dirlen = slash - exepath + 1;
+            if (n1 && n1 < end && n1 > n0 &&
+                dirlen + (n1 - n0) + strlen(dllname) + 6 < cap)
+            {
+                HFILE hf;
+                memcpy(out, exepath, dirlen);
+                memcpy(out + dirlen, n0, n1 - n0);
+                out[dirlen + (n1 - n0)] = '\\';
+                out[dirlen + (n1 - n0) + 1] = 0;
+                strcat(out, dllname);
+                if (!strchr(dllname, '.')) strcat(out, ".DLL");
+                hf = OSLibDosOpen(out, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+                if (hf) {
+                    OSLibDosClose(hf);
+                    OdinTrace("loadDll-sxs", out, 0, 0);
+                    return TRUE;
+                }
+            }
+        }
+        p = end;
+    }
+    return FALSE;
+}
+//******************************************************************************
 Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
 {
  Win32DllBase *WinDll = NULL;
@@ -1599,9 +1912,56 @@ Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
 
     char szModName2[CCHMAXPATH];
     strcpy(szModName2, modname);
-    if (!Win32ImageBase::findDll(szModName2, modname, sizeof(modname)))
+    BOOL fFound = Win32ImageBase::findDll(szModName2, modname, sizeof(modname));
+    if (!fFound && !strchr(szModName2, '\\'))
+    {
+        // the folder of the importing DLL (what LoadLibraryEx with
+        // LOAD_WITH_ALTERED_SEARCH_PATH does on Windows; Corel's filter DLLs
+        // in ...\programs import WSTR9.DLL from the same folder)
+        char *imgpath = getFullPath();
+        char *slash   = imgpath ? strrchr(imgpath, '\\') : NULL;
+        if (slash && (slash - imgpath) + strlen(szModName2) + 6 < sizeof(modname))
+        {
+            HFILE hf;
+            memcpy(modname, imgpath, slash - imgpath + 1);
+            modname[slash - imgpath + 1] = 0;
+            strcat(modname, szModName2);
+            if (!strchr(szModName2, '.')) strcat(modname, ".DLL");
+            hf = OSLibDosOpen(modname, OSLIB_ACCESS_READONLY|OSLIB_ACCESS_SHAREDENYNONE);
+            if (hf) {
+                OSLibDosClose(hf);
+                fFound = TRUE;
+                OdinTrace("loadDll-importerdir", modname, 0, 0);
+            }
+        }
+        if (!fFound)
+            fFound = sxsFindPrivate(this, szModName2, modname, sizeof(modname));
+        if (!fFound) strcpy(modname, szModName2);
+    }
+    if (!fFound)
+    {
+        //Patch 338: Windows API set name without a file of its own: use the
+        //Odin DLL that has the functions. Already loaded -> share the instance.
+        char szTarget[CCHMAXPATH];
+        if (Win32DllBase::mapApiSet(szModName2, szTarget, sizeof(szTarget)))
+        {
+            OdinTrace("APISET338-import", szModName2, 0, 0);
+            Win32DllBase *pDll = Win32DllBase::findModule(szTarget);
+            if (pDll)
+            {
+                pDll->AddRef();
+                return pDll;
+            }
+            strcpy(modname, szTarget);
+            Win32DllBase::renameDll(modname);
+            strcpy(szModName2, modname);
+            fFound = Win32ImageBase::findDll(szModName2, modname, sizeof(modname));
+        }
+    }
+    if (!fFound)
     {
             dprintf((LOG, "Module %s not found!", modname));
+            OdinTrace("loadDll231-notfound", szModName2, 0, 0);
             sprintf(szErrorModule, "%s", modname);
             errorState = 2;
             return NULL;
@@ -1613,7 +1973,9 @@ Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
         char   szModuleFailure[CCHMAXPATH] = "";
         ULONG  hInstanceNewDll;
 
+        ULONG t553 = OdinMs553();
         rc = DosLoadModule(szModuleFailure, sizeof(szModuleFailure), modname, (HMODULE *)&hInstanceNewDll);
+        OdinMark553("os2dll", modname, t553, 3, rc, 1);
         if(rc) {
             OdinTrace("DosLoadModule-FAIL", szModuleFailure, rc, 0);
             dprintf((LOG, "DosLoadModule returned %X for %s", rc, szModuleFailure));
@@ -1625,6 +1987,7 @@ Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
         WinDll = Win32DllBase::findModuleByOS2Handle(hInstanceNewDll);
         if (WinDll == NULL) {//shouldn't happen!
             dprintf((LOG, "Just loaded the dll, but can't find it anywhere?!!?"));
+            OdinTrace("loadDll231-nohandle", modname, hInstanceNewDll, 0);
             errorState = ERROR_INTERNAL;
             return NULL;
         }
@@ -1656,6 +2019,7 @@ Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
             dprintf((LOG, "**********************************************************************" ));
             if(pedll->init(0) != LDRERROR_SUCCESS) {
                 dprintf((LOG, "Internal WinDll error ", pedll->getError() ));
+                OdinTrace("loadDll231-peinit", modname, pedll->getError(), 0);
                 delete pedll;
                 return NULL;
             }
@@ -1666,6 +2030,7 @@ Win32DllBase *Win32PeLdrImage::loadDll(char *pszCurModule)
 #endif
             if(pedll->attachProcess() == FALSE) {
                 dprintf((LOG, "attachProcess failed!" ));
+                OdinTrace("loadDll231-attach", modname, 0, 0);
                 delete pedll;
                 errorState = ERROR_INTERNAL;
                 return NULL;
@@ -1837,7 +2202,7 @@ BOOL Win32PeLdrImage::processImports()
 
                 WinDll = loadDll(pszCurModule);
                 if(WinDll == NULL) {
-                    OdinTrace("processImports-loadDll-FAIL", pszCurModule, GetLastError(), 0);
+                    OdinTrace("processImports-loadDll-FAIL", pszCurModule, GetLastError(), errorState);
                     return FALSE;
                 }
             }
@@ -1979,6 +2344,7 @@ ULONG WIN32API MissingApi(char *message)
  int r;
 
     dprintf((LOG, "Missing api called!\n"));
+    OdinTrace("IMP382-called", message, 0, 0);
     if(fIgnore)
         return(0);
 

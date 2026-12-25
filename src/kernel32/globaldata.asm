@@ -44,6 +44,41 @@ _globalmapcritsect          DD 6 DUP (0)
 ; /*static*/ Win32MemMap *Win32MemMap::memmaps; // = NULL
 __ZN11Win32MemMap7memmapsE  DD 0
 
+;
+; patch 533 (kobjects.cpp): handles handed to a child process
+; 64 entries of 10 DWORDs: pid, handle, size, protect, name[24 bytes]
+;
+                PUBLIC _OdinXbox533
+                PUBLIC _OdinXboxNext533
+_OdinXbox533                DD 640 DUP (0)
+_OdinXboxNext533            DD 0
+
+;
+; patch 538 (kobjects.cpp), entries of 10 DWORDs: pid, handle, size, protect, name[24]
+; OdinDir538:  1024 entries, every section handle of every process
+; OdinMail538:  512 entries, handles given to a running process, not fetched yet
+;
+                PUBLIC _OdinDir538
+                PUBLIC _OdinMail538
+                PUBLIC _OdinXval538
+_OdinDir538                 DD 10240 DUP (0)
+_OdinMail538                DD 5120 DUP (0)
+_OdinXval538                DD 0
+
+;
+; patch 539 (kobjects.cpp): files given to a running process, 64 entries of
+; 72 DWORDs: pid, handle, access, share, flags, position low/high, 0, path[256]
+;
+                PUBLIC _OdinFile539
+_OdinFile539                DD 4608 DUP (0)
+
+;
+; patch 650 (progcfg636.cpp): running programs for ODINCFG.EXE, 64 entries of
+; 66 DWORDs: pid, path[260]
+;
+                PUBLIC _OdinRun650
+_OdinRun650                 DD 4224 DUP (0)
+
 _GLOBALDATA     ENDS
 
                 END

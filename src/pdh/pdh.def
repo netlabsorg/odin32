@@ -1,0 +1,22 @@
+LIBRARY PDH INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - pdh'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ PdhOpenQueryW                    = "_PdhOpenQueryW@12" @1
+ PdhOpenQueryA                    = "_PdhOpenQueryA@12" @2
+ PdhOpenQuery                     = "_PdhOpenQueryA@12" @3
+ PdhAddCounterW                   = "_PdhAddCounterW@16" @4
+ PdhAddCounterA                   = "_PdhAddCounterA@16" @5
+ PdhAddEnglishCounterW            = "_PdhAddEnglishCounterW@16" @6
+ PdhAddEnglishCounterA            = "_PdhAddEnglishCounterA@16" @7
+ PdhCollectQueryData              = "_PdhCollectQueryData@4" @8
+ PdhGetFormattedCounterValue      = "_PdhGetFormattedCounterValue@16" @9
+ PdhGetRawCounterValue            = "_PdhGetRawCounterValue@12" @10
+ PdhRemoveCounter                 = "_PdhRemoveCounter@4" @11
+ PdhCloseQuery                    = "_PdhCloseQuery@4" @12
+ PdhValidatePathW                 = "_PdhValidatePathW@4" @13
+ PdhValidatePathA                 = "_PdhValidatePathA@4" @14
+ PdhLookupPerfNameByIndexW        = "_PdhLookupPerfNameByIndexW@16" @15
+ PdhLookupPerfNameByIndexA        = "_PdhLookupPerfNameByIndexA@16" @16

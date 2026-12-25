@@ -218,6 +218,28 @@ static BOOL BIGBLOCKFILE_FileInit(LPBIGBLOCKFILE This, HANDLE hFile)
   if (This->hfile == INVALID_HANDLE_VALUE)
     return FALSE;
 
+  /* A zero-length writable file has no mappable bytes yet.  Keep it
+   * empty until the first block write, which grows it via SetSize.
+   * In particular do not prefill a fake header: StorageImpl relies on
+   * a failed initial header read to initialize the compound-file magic. */
+  This->hfilemap = 0;
+  This->filesize.DUMMYSTRUCTNAME_DOT HighPart = 0;
+  SetLastError(NO_ERROR);
+  This->filesize.DUMMYSTRUCTNAME_DOT LowPart = GetFileSize(This->hfile,
+                         &This->filesize.DUMMYSTRUCTNAME_DOT HighPart);
+  if (This->filesize.DUMMYSTRUCTNAME_DOT LowPart == INVALID_FILE_SIZE &&
+      GetLastError() != NO_ERROR)
+  {
+    CloseHandle(This->hfile);
+    return FALSE;
+  }
+  if (This->filesize.DUMMYSTRUCTNAME_DOT LowPart == 0 &&
+      This->filesize.DUMMYSTRUCTNAME_DOT HighPart == 0 &&
+      This->flProtect == PAGE_READWRITE)
+  {
+    return TRUE;
+  }
+
   /* create the file mapping object
    */
   This->hfilemap = CreateFileMappingA(This->hfile,
@@ -291,7 +313,8 @@ void BIGBLOCKFILE_Destructor(
 
   if (This->fileBased)
   {
-    CloseHandle(This->hfilemap);
+    if (This->hfilemap)
+      CloseHandle(This->hfilemap);
     CloseHandle(This->hfile);
   }
   else
@@ -303,6 +326,18 @@ void BIGBLOCKFILE_Destructor(
   /* destroy this
    */
   HeapFree(GetProcessHeap(), 0, This);
+}
+
+/******************************************************************************
+ *      BIGBLOCKFILE_SetBlockSize   (326)
+ *
+ * Switch to the sector size found in the header (4096 for version 4 files).
+ * Called once after the header was read with the default size; the mapped
+ * pages stay valid, they are PAGE_SIZE aligned.
+ */
+void BIGBLOCKFILE_SetBlockSize(LPBIGBLOCKFILE This, ULONG blocksize)
+{
+  This->blocksize = blocksize;
 }
 
 /******************************************************************************
@@ -369,6 +404,9 @@ void* BIGBLOCKFILE_GetBigBlock(LPBIGBLOCKFILE This, ULONG index)
     BIGBLOCKFILE_SetSize(This, newSize);
   }
 
+  if (This->fileBased && !This->hfilemap)
+    return NULL;
+
   return BIGBLOCKFILE_GetBigBlockPointer(This, index, FILE_MAP_WRITE);
 }
 
@@ -402,6 +440,38 @@ void BIGBLOCKFILE_SetSize(LPBIGBLOCKFILE This, ULARGE_INTEGER newSize)
 {
   if (This->filesize.DUMMYSTRUCTNAME_DOT LowPart == newSize.DUMMYSTRUCTNAME_DOT LowPart)
     return;
+
+  /* First growth of an empty file: use an explicit nonzero size for the
+   * mapping.  The normal resize path below is unchanged for existing maps. */
+  if (This->fileBased && !This->hfilemap &&
+      This->filesize.DUMMYSTRUCTNAME_DOT LowPart == 0 &&
+      This->filesize.DUMMYSTRUCTNAME_DOT HighPart == 0 &&
+      newSize.DUMMYSTRUCTNAME_DOT HighPart == 0 &&
+      newSize.DUMMYSTRUCTNAME_DOT LowPart != 0 &&
+      This->flProtect == PAGE_READWRITE)
+  {
+    DWORD pos;
+    BOOL grown;
+    DWORD err;
+    SetLastError(NO_ERROR);
+    pos = SetFilePointer(This->hfile, newSize.DUMMYSTRUCTNAME_DOT LowPart,
+                         NULL, FILE_BEGIN);
+    err = GetLastError();
+    if (pos != newSize.DUMMYSTRUCTNAME_DOT LowPart ||
+        (pos == INVALID_SET_FILE_POINTER && err != NO_ERROR))
+      return;
+    grown = SetEndOfFile(This->hfile);
+    err = GetLastError();
+    if (!grown)
+      return;
+    This->hfilemap = CreateFileMappingA(This->hfile, NULL, This->flProtect,
+                              0, newSize.DUMMYSTRUCTNAME_DOT LowPart, NULL);
+    err = GetLastError();
+    if (!This->hfilemap)
+      return;
+    This->filesize = newSize;
+    return;
+  }
 
   TRACE("from %lu to %lu\n", This->filesize.DUMMYSTRUCTNAME_DOT LowPart, newSize.DUMMYSTRUCTNAME_DOT LowPart);
   /*
@@ -526,8 +596,9 @@ static void* BIGBLOCKFILE_GetBigBlockPointer(
   ULONG          block_index,
   DWORD          desired_access)
 {
-    DWORD page_index = block_index / BLOCKS_PER_PAGE;
-    DWORD block_on_page = block_index % BLOCKS_PER_PAGE;
+    DWORD blocks_per_page = PAGE_SIZE / This->blocksize; /* 326: 512 or 4096 */
+    DWORD page_index = block_index / blocks_per_page;
+    DWORD block_on_page = block_index % blocks_per_page;
 
     MappedPage *page = BIGBLOCKFILE_GetMappedView(This, page_index);
     if (!page || !page->lpBytes) return NULL;
@@ -658,6 +729,12 @@ static BOOL BIGBLOCKFILE_MapPage(LPBIGBLOCKFILE This, MappedPage *page)
 	DWORD numBytesToMap;
 	DWORD desired_access;
 
+        if (!This->hfilemap || lowoffset >= This->filesize.DUMMYSTRUCTNAME_DOT LowPart)
+        {
+            page->lpBytes = NULL;
+            return FALSE;
+        }
+
 	if (lowoffset + PAGE_SIZE > This->filesize.DUMMYSTRUCTNAME_DOT LowPart)
 	    numBytesToMap = This->filesize.DUMMYSTRUCTNAME_DOT LowPart - lowoffset;
 	else
@@ -696,7 +773,11 @@ static MappedPage *BIGBLOCKFILE_CreatePage(LPBIGBLOCKFILE This,
     page->next = NULL;
     page->prev = NULL;
 
-    BIGBLOCKFILE_MapPage(This, page);
+    if (!BIGBLOCKFILE_MapPage(This, page))
+    {
+        HeapFree(GetProcessHeap(), 0, page);
+        return NULL;
+    }
 
     BIGBLOCKFILE_Zero(&page->readable_blocks);
     BIGBLOCKFILE_Zero(&page->writable_blocks);

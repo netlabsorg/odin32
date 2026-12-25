@@ -136,6 +136,7 @@ public:
               BOOL  isDirty()                { return fDirty;   }
               void  setInvalid();
               BOOL  isInvalid()              { return fInvalid; };
+              BOOL  isTopDown()              { return (fFlip & FLIP_VERT) != 0; };   //patch 634
 
         DWORD GetBitmapHandle()              { return hBitmap; };
               void  SetBitmapHandle(DWORD bmphandle) { hBitmap = bmphandle; };
@@ -159,6 +160,13 @@ public:
                int  SetDIBColorTable(int startIdx, int cEntries, PALETTEENTRY *rgb);
 
                int  GetDIBSection(int iSize , void *lpBuffer);
+
+               // Patch 693: 1 bpp picture of a part, a bit is set where the color is 'color'
+              BOOL  MonoBits693(int x, int y, int w, int h, DWORD color, void *bits);    // 695: no BYTE, it is char with the OS/2 headers
+
+               // SetDIBits of 8 bit data into an 8 bit DIB section, done in memory
+               int  SetDIBits8(UINT startscan, UINT numlines, const void *pBits,
+                               const BITMAPINFO_W *pbmi, UINT usage);
 
  static DIBSection *getSection() { return section; } ;
  static DIBSection *findObj(HBITMAP hBitmap);

@@ -21,6 +21,7 @@
 #define INCL_DOSEXCEPTIONS
 #define INCL_DOSMEMMGR
 #define INCL_DOSPROCESS
+#define INCL_DOSSEMAPHORES
 #define INCL_DOSFILEMGR
 #define INCL_DOSERRORS
 #define INCL_DOSDEVIOCTL
@@ -33,6 +34,9 @@
 #include <ctype.h>
 #include <win32api.h>
 #include "odintrace.h"
+/* 381: pipe create/open results (ODIN_TRACE), limited so a retry loop cannot flood the log */
+static volatile LONG pipe381Budget = 300;
+#define PIPE381(tag, name, a, b) do { if(pipe381Budget > 0) { pipe381Budget--; OdinTrace(tag, name, (DWORD)(a), (DWORD)(b)); } } while(0)
 #include <winconst.h>
 #include <win/winioctl.h>
 #include <misc.h>
@@ -79,11 +83,239 @@ typedef struct DriveLetter_Data
 /*******************************************************************************
 *   Global Variables                                                           *
 *******************************************************************************/
+extern "C" int Odin363TryLow(DWORD (*fn)(void *),void *arg,DWORD *result,ULONG tag);
+struct Odin356PathArgs { const char *path; ULONG level; PVOID buf; ULONG size; };
+static DWORD Odin356QueryPathLow(void *arg)
+{
+    Odin356PathArgs *a=(Odin356PathArgs *)arg;
+    char path[CCHMAXPATH];
+    ULONG words[1024];
+    ULONG len=0;
+    if(!a->path || !a->buf || a->size>sizeof(words) || !a->size)
+        return ERROR_INVALID_PARAMETER;
+    while(len<sizeof(path) && a->path[len]) ++len;
+    if(len==sizeof(path)) return ERROR_INVALID_PARAMETER;
+    memcpy(path,a->path,len+1);
+    memset(words,0,sizeof(words));
+    /* Only plain output structures are bridged; EA levels contain pointers. */
+    APIRET rc=DosQueryPathInfo(path,a->level,words,a->size);
+    if(rc==NO_ERROR) memcpy(a->buf,words,a->size);
+    return rc;
+}
+static APIRET Odin356QueryPath(const char *path,ULONG level,PVOID buf,ULONG size)
+{
+    Odin356PathArgs a; DWORD rc;
+    if(level==FIL_STANDARD || level==FIL_STANDARDL || level==FIL_QUERYFULLNAME) {
+        a.path=path; a.level=level; a.buf=buf; a.size=size;
+        if(Odin363TryLow(Odin356QueryPathLow,&a,&rc,0x10)) return rc;
+    }
+    return DosQueryPathInfo(path,level,buf,size);
+}
+#undef DosQueryPathInfo
+#define DosQueryPathInfo Odin356QueryPath
+
 static PROC_DosSetFileSizeL  DosSetFileSizeLProc = 0;
 static PROC_DosSetFilePtrL   DosSetFilePtrLProc   = 0;
 static PROC_DosSetFileLocksL DosSetFileLocksLProc = 0;
 static PROC_DosOpenL         DosOpenLProc = 0;
 static BOOL f64BitIO = FALSE;
+
+/* HS357: native file-open thunks require a tiled stack and low arguments. */
+struct Odin357OpenArgs {
+    const char *path; PHFILE handle; PULONG action;
+    ULONG attr, flags, mode, size; LONGLONG size64; BOOL large;
+};
+static DWORD Odin357OpenLow(void *arg)
+{
+    Odin357OpenArgs *a=(Odin357OpenArgs *)arg;
+    char path[CCHMAXPATH]; HFILE handle=0; ULONG action=0, len=0;
+    if(!a->path || !a->handle || !a->action) return ERROR_INVALID_PARAMETER;
+    while(len<sizeof(path) && a->path[len]) ++len;
+    if(len==sizeof(path)) return ERROR_INVALID_PARAMETER;
+    memcpy(path,a->path,len+1);
+    APIRET rc;
+    USHORT sel=RestoreOS2FS();
+    if(a->large && DosOpenLProc)
+        rc=DosOpenLProc(path,&handle,&action,a->size64,a->attr,a->flags,a->mode,NULL);
+    else
+        rc=DosOpen(path,&handle,&action,a->size,a->attr,a->flags,a->mode,NULL);
+    SetFS(sel);
+    if(rc==NO_ERROR) { *a->handle=handle; *a->action=action; }
+    return rc;
+}
+static APIRET Odin357Open(const char *path,PHFILE handle,PULONG action,ULONG size,
+                          ULONG attr,ULONG flags,ULONG mode,PEAOP2 ea)
+{
+    Odin357OpenArgs a; DWORD rc;
+    if(!ea) {
+        a.path=path; a.handle=handle; a.action=action; a.size=size;
+        a.attr=attr; a.flags=flags; a.mode=mode; a.large=FALSE;
+        if(Odin363TryLow(Odin357OpenLow,&a,&rc,0x11)) return rc;
+    }
+    return DosOpen((PSZ)path,handle,action,size,attr,flags,mode,ea);
+}
+#undef DosOpen
+#define DosOpen Odin357Open
+
+
+/* HS358: query file information on the native tiled stack. */
+struct Odin358FileInfoArgs { HFILE handle; ULONG level; PVOID buf; ULONG size; };
+static DWORD Odin358FileInfoLow(void *arg)
+{
+    Odin358FileInfoArgs *a=(Odin358FileInfoArgs *)arg;
+    ULONG words[128];
+    if(!a->buf || !a->size || a->size>sizeof(words)) return ERROR_INVALID_PARAMETER;
+    memset(words,0,sizeof(words));
+    USHORT sel=RestoreOS2FS();
+    APIRET rc=DosQueryFileInfo(a->handle,a->level,words,a->size);
+    SetFS(sel);
+    if(rc==NO_ERROR) memcpy(a->buf,words,a->size);
+    return rc;
+}
+static APIRET Odin358FileInfo(HFILE handle,ULONG level,PVOID buf,ULONG size)
+{
+    Odin358FileInfoArgs a; DWORD rc;
+    if((level==FIL_STANDARD || level==FIL_STANDARDL) && size<=512) {
+        a.handle=handle; a.level=level; a.buf=buf; a.size=size;
+        if(Odin363TryLow(Odin358FileInfoLow,&a,&rc,0x12)) return rc;
+    }
+    return DosQueryFileInfo(handle,level,buf,size);
+}
+#undef DosQueryFileInfo
+#define DosQueryFileInfo Odin358FileInfo
+
+/* HS359: directory enumeration on the native tiled stack. */
+struct Odin359FindArgs {
+    const char *path; PHDIR dir; HDIR handle; ULONG attrs;
+    PVOID buf; ULONG size; PULONG count; ULONG level; ULONG op;
+};
+static DWORD Odin359FindLow(void *arg)
+{
+    Odin359FindArgs *a=(Odin359FindArgs *)arg;
+    ULONG words[2048]; char path[CCHMAXPATH];
+    HDIR dir=a->handle; ULONG count=0,len=0; APIRET rc;
+    if(a->op==2) {
+        USHORT sel=RestoreOS2FS();
+        rc=DosFindClose(dir); SetFS(sel); return rc;
+    }
+    if(!a->buf || !a->count || !a->size || a->size>sizeof(words))
+        return ERROR_INVALID_PARAMETER;
+    count=*a->count;
+    if(a->op==0) {
+        if(!a->path || !a->dir || a->level!=FIL_STANDARD) return ERROR_INVALID_PARAMETER;
+        while(len<sizeof(path) && a->path[len]) ++len;
+        if(len==sizeof(path)) return ERROR_INVALID_PARAMETER;
+        memcpy(path,a->path,len+1); dir=*a->dir;
+    }
+    memset(words,0,a->size);
+    USHORT sel=RestoreOS2FS();
+    if(a->op==0) rc=DosFindFirst(path,&dir,a->attrs,words,a->size,&count,a->level);
+    else rc=DosFindNext(dir,words,a->size,&count);
+    SetFS(sel);
+    if(a->op==0) *a->dir=dir;
+    *a->count=count;
+    if(rc==NO_ERROR) memcpy(a->buf,words,a->size);
+    return rc;
+}
+static APIRET Odin359FindFirst(const char *path,PHDIR dir,ULONG attrs,PVOID buf,ULONG size,PULONG count,ULONG level)
+{
+    Odin359FindArgs a; DWORD rc;
+    a.path=path; a.dir=dir; a.handle=0; a.attrs=attrs; a.buf=buf;
+    a.size=size; a.count=count; a.level=level; a.op=0;
+    if(Odin363TryLow(Odin359FindLow,&a,&rc,0x14)) return rc;
+    return DosFindFirst((PSZ)path,dir,attrs,buf,size,count,level);
+}
+static APIRET Odin359FindNext(HDIR dir,PVOID buf,ULONG size,PULONG count)
+{
+    Odin359FindArgs a; DWORD rc;
+    a.handle=dir; a.buf=buf; a.size=size; a.count=count; a.op=1;
+    if(Odin363TryLow(Odin359FindLow,&a,&rc,0x15)) return rc;
+    return DosFindNext(dir,buf,size,count);
+}
+static APIRET Odin359FindClose(HDIR dir)
+{
+    Odin359FindArgs a; DWORD rc;
+    a.handle=dir; a.op=2;
+    if(Odin363TryLow(Odin359FindLow,&a,&rc,0x16)) return rc;
+    return DosFindClose(dir);
+}
+#undef DosFindFirst
+#undef DosFindNext
+#undef DosFindClose
+#define DosFindFirst Odin359FindFirst
+#define DosFindNext Odin359FindNext
+#define DosFindClose Odin359FindClose
+
+/* HS362: keep scalar output arguments on the native stack.  Preserve
+ * single-call read/write semantics; the 32-bit data buffer stays unchanged. */
+struct Odin362IOArgs { HFILE h; PVOID buf; ULONG size; PULONG actual; ULONG op; LONG offset; ULONG method; };
+static DWORD Odin362IOLow(void *arg)
+{
+    Odin362IOArgs *a=(Odin362IOArgs *)arg;
+    ULONG actual=0;
+    APIRET rc;
+    USHORT sel=RestoreOS2FS();
+    if(a->op==0) rc=DosRead(a->h,a->buf,a->size,&actual);
+    else if(a->op==1) rc=DosWrite(a->h,a->buf,a->size,&actual);
+    else if(a->op==2) rc=DosSetFilePtr(a->h,a->offset,a->method,&actual);
+    else if(a->op==3) rc=DosClose(a->h);
+    else rc=DosResetBuffer(a->h);
+    SetFS(sel);
+    if(a->actual && (a->op<2 || rc==NO_ERROR)) *a->actual=actual;
+    return rc;
+}
+static APIRET Odin362Read(HFILE h,PVOID buf,ULONG size,PULONG actual)
+{
+    Odin362IOArgs a={h,buf,size,actual,0,0,0}; DWORD rc;
+    if(actual && Odin363TryLow(Odin362IOLow,&a,&rc,0x30+a.op)) return rc;
+    return DosRead(h,buf,size,actual);
+}
+static APIRET Odin362Write(HFILE h,PVOID buf,ULONG size,PULONG actual)
+{
+    Odin362IOArgs a={h,buf,size,actual,1,0,0}; DWORD rc;
+    if(actual && Odin363TryLow(Odin362IOLow,&a,&rc,0x30+a.op)) return rc;
+    return DosWrite(h,buf,size,actual);
+}
+static APIRET Odin362Seek(HFILE h,LONG offset,ULONG method,PULONG actual)
+{
+    Odin362IOArgs a={h,0,0,actual,2,offset,method}; DWORD rc;
+    if(actual && Odin363TryLow(Odin362IOLow,&a,&rc,0x30+a.op)) return rc;
+    return DosSetFilePtr(h,offset,method,actual);
+}
+static APIRET Odin362Close(HFILE h)
+{
+    Odin362IOArgs a={h,0,0,0,3,0,0}; DWORD rc;
+    if(Odin363TryLow(Odin362IOLow,&a,&rc,0x30+a.op)) return rc;
+    return DosClose(h);
+}
+static APIRET Odin362Flush(HFILE h)
+{
+    Odin362IOArgs a={h,0,0,0,4,0,0}; DWORD rc;
+    if(Odin363TryLow(Odin362IOLow,&a,&rc,0x30+a.op)) return rc;
+    return DosResetBuffer(h);
+}
+#undef DosRead
+#undef DosWrite
+#undef DosSetFilePtr
+#undef DosClose
+#undef DosResetBuffer
+#define DosRead Odin362Read
+#define DosWrite Odin362Write
+#define DosSetFilePtr Odin362Seek
+#define DosClose Odin362Close
+#define DosResetBuffer Odin362Flush
+
+struct Odin362SeekLArgs { HFILE h; LONGLONG offset; ULONG method; PLONGLONG actual; };
+static DWORD Odin362SeekLLow(void *arg)
+{
+    Odin362SeekLArgs *a=(Odin362SeekLArgs *)arg;
+    LONGLONG actual;
+    USHORT sel=RestoreOS2FS();
+    APIRET rc=DosSetFilePtrLProc(a->h,a->offset,a->method,&actual);
+    SetFS(sel);
+    if(rc==NO_ERROR) *a->actual=actual;
+    return rc;
+}
 
 /* first user queries the data */
 static  CDDRVLTR    cdDrvLtr = {0xffff, 0xffff};
@@ -124,6 +356,101 @@ LPCSTR ODINHelperStripUNC(LPCSTR strUNC)
     return retStr;
 }
 
+
+//******************************************************************************
+// Win32 accepts doubled path separators ("C:\\\\file.ext", Paint Shop Pro
+// builds such names); OS/2 answers ERROR_PATH_NOT_FOUND. Collapse them after
+// the OEM conversion (a leading UNC "\\\\server" stays as it is).
+//******************************************************************************
+//******************************************************************************
+// Patch 323: Odin hands out 8.3 aliases (FindFirstFile cAlternateFileName,
+// GetShortPathName) like "PROG~FBU" that do not exist on HPFS/JFS. Map such an
+// alias component back to the real name: only for a path that does not exist
+// and only for components that have '~' at position 4 (the alias format).
+// dst must hold 260 chars (all callers).
+//******************************************************************************
+extern "C" void OdinShortAlias323(LPCSTR name, LPSTR alias);
+static int Same323(const char *a, const char *b, int l)
+{
+    while(l--) { if(toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0; a++; b++; }
+    return 1;
+}
+static void ResolveAlias323(LPSTR path)
+{
+    char out[260], pat[270], ansi[CCHMAXPATH], alias[16];
+    const char *p = path, *e;
+    int  o = 0, found = 0;
+    FILESTATUS3 fs;
+
+    if(DosQueryPathInfo(path, FIL_STANDARD, &fs, sizeof(fs)) == NO_ERROR) return;
+    while(*p) {
+        if(*p == '\\' || *p == '/') {
+            if(o >= (int)sizeof(out) - 1) return;
+            out[o++] = *p++;
+            continue;
+        }
+        e = p;
+        while(*e && *e != '\\' && *e != '/') e++;
+        if(e - p >= 6 && p[4] == '~' && o > 0) {
+            HDIR hdir = HDIR_CREATE;
+            FILEFINDBUF3 ffb;
+            ULONG cnt = 1;
+            APIRET rc;
+            int match = 0, l = e - p;
+
+            memcpy(pat, out, o);
+            pat[o] = '*'; pat[o+1] = 0;
+            rc = DosFindFirst(pat, &hdir, FILE_DIRECTORY | FILE_ARCHIVED | FILE_READONLY | FILE_HIDDEN | FILE_SYSTEM,
+                              &ffb, sizeof(ffb), &cnt, FIL_STANDARD);
+            while(rc == NO_ERROR && cnt == 1) {
+                OemToCharA(ffb.achName, ansi);
+                OdinShortAlias323(ansi, alias);
+                if((int)strlen(alias) == l && Same323(alias, p, l)) {
+                    int n = strlen(ffb.achName);
+                    if(o + n >= (int)sizeof(out) - 1) break;
+                    memcpy(out + o, ffb.achName, n);
+                    o += n;
+                    match = 1;
+                    break;
+                }
+                cnt = 1;
+                rc = DosFindNext(hdir, &ffb, sizeof(ffb), &cnt);
+            }
+            if(hdir != HDIR_CREATE) DosFindClose(hdir);
+            if(match) { found = 1; p = e; continue; }
+        }
+        if(o + (e - p) >= (int)sizeof(out) - 1) return;
+        memcpy(out + o, p, e - p);
+        o += e - p;
+        p = e;
+    }
+    out[o] = 0;
+    if(found) {
+        OdinTrace("ALIAS323", out, 0, 0);
+        strcpy(path, out);
+    }
+}
+
+static void OdinPathToOem(LPCSTR src, LPSTR dst)
+{
+    char *r, *w;
+    CharToOemA(src, dst);
+    r = w = dst;
+    if((r[0] == '\\' || r[0] == '/') && (r[1] == '\\' || r[1] == '/')) {
+        r += 2;
+        w += 2;
+    }
+    while(*r) {
+        if((*r == '\\' || *r == '/') && w > dst && (w[-1] == '\\' || w[-1] == '/') &&
+           !(w - dst == 2 && (dst[0] == '\\' || dst[0] == '/'))) {
+            r++;
+            continue;
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+    if(strchr(dst, '~')) ResolveAlias323(dst);
+}
 //******************************************************************************
 //******************************************************************************
 void OSLibInitWSeBFileIO()
@@ -164,6 +491,9 @@ APIRET OdinDosSetFileSizeL(HFILE hFile, LONGLONG cbSize)
 APIRET OdinDosSetFilePtrL(HFILE hFile, LONGLONG ib, ULONG method, PLONGLONG ibActual)
 {
  APIRET yyrc;
+ DWORD bridgeRC;
+ Odin362SeekLArgs a={hFile,ib,method,ibActual};
+ if(ibActual && DosSetFilePtrLProc && Odin363TryLow(Odin362SeekLLow,&a,&bridgeRC,0x35)) return bridgeRC;
  USHORT sel = RestoreOS2FS();
 
     yyrc = DosSetFilePtrLProc(hFile, ib, method, ibActual);
@@ -198,8 +528,17 @@ APIRET APIENTRY OdinDosOpenL(PCSZ  pszFileName,
  APIRET yyrc;
  USHORT sel = RestoreOS2FS();
  char OemFileName[260];
- CharToOemA(ODINHelperStripUNC((char*)pszFileName), OemFileName);
+ OdinPathToOem(ODINHelperStripUNC((char*)pszFileName), OemFileName);
 
+    if(!peaop2) {
+        Odin357OpenArgs a; DWORD rc;
+        a.path=OemFileName; a.handle=phf; a.action=pulAction;
+        a.size=cbFile.ulLo; a.size64=cbFile; a.attr=ulAttribute;
+        a.flags=fsOpenFlags; a.mode=fsOpenMode; a.large=TRUE;
+        SetFS(sel);
+        if(Odin363TryLow(Odin357OpenLow,&a,&rc,0x11)) return rc;
+        sel=RestoreOS2FS();
+    }
     if(DosOpenLProc) {
         yyrc = DosOpenLProc(OemFileName, phf, pulAction, cbFile, ulAttribute, fsOpenFlags,
                             fsOpenMode, peaop2);
@@ -472,7 +811,7 @@ DWORD OSLibDosOpen(LPCSTR lpszFileName, DWORD flags)
  DWORD  os2flags = OPEN_FLAGS_NOINHERIT; //default is not inherited by child processes
  char lOemFileName[260];
 
-  CharToOemA(ODINHelperStripUNC(lpszFileName), lOemFileName);
+  OdinPathToOem(ODINHelperStripUNC(lpszFileName), lOemFileName);
 
   if(flags & OSLIB_ACCESS_READONLY)
         os2flags |= OPEN_ACCESS_READONLY;
@@ -526,8 +865,17 @@ tryopen:
 }
 //******************************************************************************
 //******************************************************************************
+// patch 540: Mojo pipes in shared memory, see the end of this file
+#define XPH540(h) (((h) & 0xFF000000UL) == 0x58000000UL)
+static BOOL  xpClose(ULONG h);
+static BOOL  xpRead(ULONG h, LPVOID buffer, ULONG size, ULONG *done);
+static BOOL  xpWrite(ULONG h, const void *buffer, ULONG size, ULONG *done);
+static ULONG xpDup(ULONG h);
+static ULONG xpAvail(ULONG h, ULONG *avail, ULONG *state);
+
 BOOL OSLibDosClose(DWORD hFile)
 {
+  if(XPH540(hFile)) return xpClose(hFile);
  APIRET rc;
 
   rc = DosClose(hFile);
@@ -541,10 +889,21 @@ BOOL OSLibDosCopyFile(LPCSTR lpszOldFile, LPCSTR lpszNewFile, BOOL fFailIfExist)
  APIRET rc;
  char lOemOldFile[260], lOemNewFile[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpszOldFile), lOemOldFile);
-  CharToOemA(ODINHelperStripUNC((char*)lpszNewFile), lOemNewFile);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszOldFile), lOemOldFile);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszNewFile), lOemNewFile);
 
   rc = DosCopy((PSZ)lOemOldFile, (PSZ)lOemNewFile, fFailIfExist ? 0: DCPY_EXISTING);
+  if(rc == ERROR_ACCESS_DENIED && fFailIfExist)
+  {
+      // Patch 722: without DCPY_EXISTING DosCopy reports an existing target as
+      // "access denied"; Windows says "file exists" and applications rely on it
+      FILESTATUS3 fs722;
+      if(DosQueryPathInfo((PSZ)lOemNewFile, FIL_STANDARD, &fs722, sizeof(fs722)) == NO_ERROR)
+      {
+          SetLastError(80); //ERROR_FILE_EXISTS
+          return FALSE;
+      }
+  }
   SetLastError(error2WinError(rc));
   return (rc == NO_ERROR);
 }
@@ -555,8 +914,8 @@ BOOL OSLibDosMoveFile(LPCSTR lpszOldFile, LPCSTR lpszNewFile)
  APIRET rc;
  char lOemOldFile[260], lOemNewFile[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpszOldFile), lOemOldFile);
-  CharToOemA(ODINHelperStripUNC((char*)lpszNewFile), lOemNewFile);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszOldFile), lOemOldFile);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszNewFile), lOemNewFile);
 
   // we need to know the current drive for relative paths
   ULONG diskNum, logicalBitmap;
@@ -607,7 +966,7 @@ BOOL OSLibDosRemoveDir(LPCSTR lpszDir)
  APIRET rc;
  char lOemDir[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpszDir), lOemDir);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszDir), lOemDir);
 
   rc = DosDeleteDir((PSZ)lOemDir);
   SetLastError(error2WinError(rc));
@@ -620,7 +979,7 @@ BOOL OSLibDosCreateDirectory(LPCSTR lpszDir)
  APIRET rc;
  char lOemDir[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpszDir), lOemDir);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpszDir), lOemDir);
 
   rc = DosCreateDir((PSZ)lOemDir, NULL);
   SetLastError(error2WinError(rc));
@@ -673,8 +1032,10 @@ DWORD OSLibDosSetInitialMaxFileHandles(DWORD maxhandles)
 }
 //******************************************************************************
 //******************************************************************************
+volatile unsigned long g_readTries622 = 0;     //622 (log only): DosRead calls after a refused one
 BOOL OSLibDosRead(DWORD hFile, LPVOID lpBuffer, DWORD size, DWORD *nrBytesRead)
 {
+  if(XPH540(hFile)) return xpRead(hFile, lpBuffer, size, (ULONG *)nrBytesRead);
  APIRET rc;
 
   rc = DosRead(hFile, lpBuffer, size, nrBytesRead);
@@ -707,6 +1068,7 @@ BOOL OSLibDosRead(DWORD hFile, LPVOID lpBuffer, DWORD size, DWORD *nrBytesRead)
               if(end > (ULONG)(p + total))
                   want = end - (ULONG)(p + total);
           }
+          g_readTries622++;
           rc = DosRead(hFile, p + total, want, &got);
           if(rc != NO_ERROR)
           {
@@ -732,11 +1094,64 @@ BOOL OSLibDosRead(DWORD hFile, LPVOID lpBuffer, DWORD size, DWORD *nrBytesRead)
 //******************************************************************************
 BOOL OSLibDosWrite(DWORD hFile, LPVOID lpBuffer, DWORD size, DWORD *nrBytesWritten)
 {
+  if(XPH540(hFile)) return xpWrite(hFile, lpBuffer, size, (ULONG *)nrBytesWritten);
  APIRET rc;
 
   rc = DosWrite(hFile, lpBuffer, size, nrBytesWritten);
   SetLastError(error2WinError(rc));
   return (rc == NO_ERROR);
+}
+//******************************************************************************
+//******************************************************************************
+// PIPE421: only explicitly marked small Chromium SyncSocket operations.
+// No mode changes, retries, or new event/IOCP behavior.
+extern "C" ULONG OdinPipe440Begin(ULONG handle,ULONG size,ULONG writing);
+extern "C" void OdinPipe440End(ULONG token,ULONG rc,ULONG done);
+extern "C" unsigned long OdinCurrentTid(void);
+static volatile ULONG pipe503[1024];             //503 (diagnostic): handle|0x80000000 while a thread is inside DosRead/DosWrite
+extern "C" ULONG OdinPipe503Busy(ULONG tid) { return tid < 1024 ? pipe503[tid] : 0; }
+extern "C" BOOL OdinPipe421IO(DWORD hPipe, LPVOID buffer, DWORD size,
+                               DWORD *done, BOOL writing)
+{
+    if(XPH540(hPipe)) return writing ? xpWrite(hPipe, buffer, size, (ULONG *)done)
+                                     : xpRead(hPipe, buffer, size, (ULONG *)done);
+    static volatile unsigned long reads = 0, writes = 0, errors = 0;
+    unsigned long serial = __sync_fetch_and_add(writing ? &writes : &reads, 1);
+    BOOL sample = serial < 64;
+    if(sample)
+        OdinTrace(writing ? "PIPE421-W-IN" : "PIPE421-R-IN", NULL, hPipe, size);
+    *done = 0;
+    /* 440: no new pipe semantics, no payload logging, no lock around I/O.
+     * Only the ordinary ODINMEM watcher reads these in-memory counters. */
+    ULONG pipe440 = OdinPipe440Begin(hPipe,size,writing?1:0);
+    ULONG tid503 = OdinCurrentTid();
+    if(tid503 < 1024) pipe503[tid503] = hPipe | 0x80000000UL | (writing ? 0x40000000UL : 0);
+    APIRET rc = writing ? DosWrite(hPipe, buffer, size, done)
+                        : DosRead(hPipe, buffer, size, done);
+    if(tid503 < 1024) pipe503[tid503] = 0;
+    OdinPipe440End(pipe440,rc,*done);
+    DWORD winerr = error2WinError(rc);
+    if(sample || ((rc != NO_ERROR || *done != size) &&
+                  __sync_fetch_and_add(&errors, 1) < 64)) {
+        OdinTrace(writing ? "PIPE421-W-RESULT" : "PIPE421-R-RESULT", NULL, rc, *done);
+        if(rc != NO_ERROR)
+            OdinTrace("PIPE421-ERR", NULL, hPipe, winerr);
+    }
+    SetLastError(winerr);
+    return rc == NO_ERROR;
+}
+//******************************************************************************
+// 504: bytes waiting in a named pipe (0 = none) and its OS/2 pipe state
+extern "C" ULONG OdinPipeAvail504(DWORD hPipe, ULONG *avail, ULONG *state)
+{
+    if(XPH540(hPipe)) return xpAvail(hPipe, avail, state);
+    AVAILDATA ad = {0};
+    ULONG     st = 0, rd = 0;
+    char      dummy;
+    APIRET    rc = DosPeekNPipe(hPipe, &dummy, 0, &rd, &ad, &st);
+    *avail = ad.cbpipe;
+    *state = st;
+    return rc;
 }
 //******************************************************************************
 //******************************************************************************
@@ -777,7 +1192,7 @@ BOOL OSLibDosDelete(LPCSTR lpszFileName)
     APIRET rc;
     char lOemFileName[260];
 
-    CharToOemA(ODINHelperStripUNC(lpszFileName), lOemFileName);
+    OdinPathToOem(ODINHelperStripUNC(lpszFileName), lOemFileName);
 
     rc = DosDelete(lOemFileName);
     if(rc) {
@@ -824,7 +1239,9 @@ inline DWORD pm2WinFileAttributes(DWORD attrFile)
 {
   DWORD res = 0;
 
-  if (!(attrFile & NOT_NORMAL))
+  //patch 321: never NORMAL together with DIRECTORY (Windows doesn't; Word 2000
+  //rejected every folder without the archive bit as template folder)
+  if (!(attrFile & (NOT_NORMAL | FILE_DIRECTORY)))
     res |= FILE_ATTRIBUTE_NORMAL_W;
   if (attrFile & FILE_READONLY)
     res |= FILE_ATTRIBUTE_READONLY_W;
@@ -856,7 +1273,7 @@ BOOL OSLibDosGetFileAttributesEx(LPSTR pszName,
   char        pszOemName[CCHMAXPATH];
 
   //Convert file name from Windows to OS/2 codepage
-  CharToOemA(ODINHelperStripUNC(pszName), pszOemName);
+  OdinPathToOem(ODINHelperStripUNC(pszName), pszOemName);
 
   // Treat 'x:' as 'x:\' and 'some\path\' as 'some\path' -- this is what
   // GetFileAttributesEx() does on Win32 -- instead of returning an error as
@@ -968,7 +1385,7 @@ DWORD OSLibDosQueryPathInfo(CHAR *pszPathName,
     char        pszOemPathName[CCHMAXPATH];
 
     //Convert file name from Windows to OS/2 codepage
-    CharToOemA(ODINHelperStripUNC(pszPathName), pszOemPathName);
+    OdinPathToOem(ODINHelperStripUNC(pszPathName), pszOemPathName);
 
     rc = DosQueryPathInfo(pszOemPathName, ulInfoLevel,
                           pInfoBuf, cbInfoBuf);
@@ -986,6 +1403,32 @@ DWORD OSLibDosQueryPathInfo(CHAR *pszPathName,
 }
 //******************************************************************************
 //******************************************************************************
+/* Patch 616: the index of Chromium's disk cache (file "index", magic 0xC103CAC3). As long as the browser
+ * has it open, the crash mark in it (offset 32) is set on the disk as well; the browser clears it
+ * when it closes the cache, and that gets to the disk when the mapping is written back. If it is
+ * still set when the file is opened, the last run did not end properly and the index does not match
+ * the data files: then say that the file is new, and the browser starts the cache afresh, as it did
+ * at every start before this patch. Returns TRUE if the file can be used as it is. */
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+volatile unsigned long g_cacheTid621 = 0;     //621 (log only): HandleManager.cpp notes what this thread does next
+static BOOL cacheIndex616(LPCSTR name, HFILE hFile, ULONG openMode)
+{
+    ULONG head[9], n = 0, pos = 0, one = 1;
+    BOOL  ok = TRUE;
+    int   len = strlen(name);
+
+    if(len < 7 || stricmp(name + len - 6, "\\index")) return TRUE;
+    if((openMode & 7) != OPEN_ACCESS_READWRITE) return TRUE;
+    if(DosRead(hFile, head, sizeof(head), &n) == 0 && n == sizeof(head) && head[0] == 0xC103CAC3) {
+        ok = (head[8] == 0 || head[8] == 2);       //2: 622, mmap.cpp
+        OdinEvent348("CACHEIDX616", ok, head[2], head[4]);
+        if(ok && head[2]) g_cacheTid621 = GetCurrentThreadId();
+        if(ok && DosSetFilePtr(hFile, 32, FILE_BEGIN, &pos) == 0)
+            DosWrite(hFile, &one, sizeof(one), &n);
+    }
+    DosSetFilePtr(hFile, 0, FILE_BEGIN, &pos);
+    return ok;
+}
 DWORD OSLibDosCreateFile(CHAR *lpszFile,
                          DWORD fuAccess,
                          DWORD fuShare,
@@ -1071,6 +1514,7 @@ DWORD OSLibDosCreateFile(CHAR *lpszFile,
    if(fuShare & FILE_SHARE_WRITE_W)
         openMode |= OPEN_SHARE_DENYREAD;
 
+   //other bits (DELETE, SYNCHRONIZE, ...) must not turn read/write into read only
    if((fuAccess & (GENERIC_READ_W | GENERIC_WRITE_W)) == (GENERIC_READ_W | GENERIC_WRITE_W))
         openMode |= OPEN_ACCESS_READWRITE;
    else
@@ -1181,6 +1625,13 @@ DWORD OSLibDosCreateFile(CHAR *lpszFile,
       SetLastError(winError);
       return INVALID_HANDLE_VALUE_W;
    }
+   //616: Windows tells with ERROR_ALREADY_EXISTS that the file was there before. Without it Chromium
+   //took its cache for a new one at every start and emptied the index
+   if((fuCreate == OPEN_ALWAYS_W || fuCreate == CREATE_ALWAYS_W) &&
+      (actionTaken == FILE_EXISTED || actionTaken == FILE_TRUNCATED) &&
+      (fuCreate != OPEN_ALWAYS_W || cacheIndex616(lpszFileLoc, hFile, openMode)))
+        SetLastError(ERROR_ALREADY_EXISTS_W);
+   else
    SetLastError(ERROR_SUCCESS_W);
    return hFile;
 }
@@ -1521,7 +1972,7 @@ BOOL OSLibDosGetFileInformationByHandle(LPCSTR lpFileName, DWORD hFile, BY_HANDL
         if(rc == NO_ERROR)
         {
             pInfo->dwFileAttributes = 0;
-            if(!(statusL.attrFile & NOT_NORMAL))
+            if(!(statusL.attrFile & (NOT_NORMAL | FILE_DIRECTORY))) //patch 321
                 pInfo->dwFileAttributes |= FILE_ATTRIBUTE_NORMAL_W;
             if(statusL.attrFile & FILE_READONLY)
                     pInfo->dwFileAttributes |= FILE_ATTRIBUTE_READONLY_W;
@@ -1564,7 +2015,7 @@ BOOL OSLibDosGetFileInformationByHandle(LPCSTR lpFileName, DWORD hFile, BY_HANDL
         if(rc == NO_ERROR)
         {
             pInfo->dwFileAttributes = 0;
-            if(!(status.attrFile & NOT_NORMAL))
+            if(!(status.attrFile & (NOT_NORMAL | FILE_DIRECTORY))) //patch 321
                 pInfo->dwFileAttributes |= FILE_ATTRIBUTE_NORMAL_W;
             if(status.attrFile & FILE_READONLY)
                     pInfo->dwFileAttributes |= FILE_ATTRIBUTE_READONLY_W;
@@ -1632,14 +2083,19 @@ BOOL OSLibDosSetFileTime(DWORD hFile,  LPFILETIME pFT1,
   APIRET      rc;
 
   rc = DosQueryFileInfo(hFile, FIL_STANDARD, &fileInfo, sizeof(fileInfo));
+  if (rc) OdinTrace("FT310-query-fail", NULL, rc, hFile);
 
   if (rc == NO_ERROR)
   {
-	if (pFT1) pmFileTimeToDateTime(pFT1, &fileInfo.fdateCreation,  &fileInfo.ftimeCreation);
-	if (pFT2) pmFileTimeToDateTime(pFT2, &fileInfo.fdateLastAccess,&fileInfo.ftimeLastAccess);
-	if (pFT3) pmFileTimeToDateTime(pFT3, &fileInfo.fdateLastWrite, &fileInfo.ftimeLastWrite);
+	if (pFT1 && !pmFileTimeToDateTime(pFT1, &fileInfo.fdateCreation,  &fileInfo.ftimeCreation))
+	    OdinTrace("FT310-conv-fail-create", NULL, pFT1->dwHighDateTime, pFT1->dwLowDateTime);
+	if (pFT2 && !pmFileTimeToDateTime(pFT2, &fileInfo.fdateLastAccess,&fileInfo.ftimeLastAccess))
+	    OdinTrace("FT310-conv-fail-access", NULL, pFT2->dwHighDateTime, pFT2->dwLowDateTime);
+	if (pFT3 && !pmFileTimeToDateTime(pFT3, &fileInfo.fdateLastWrite, &fileInfo.ftimeLastWrite))
+	    OdinTrace("FT310-conv-fail-write", NULL, pFT3->dwHighDateTime, pFT3->dwLowDateTime);
 
     rc = DosSetFileInfo(hFile, FIL_STANDARD, &fileInfo, sizeof(fileInfo));
+    if (rc) OdinTrace("FT310-set-fail", NULL, rc, hFile);
   }
 
   if(rc)
@@ -1693,11 +2149,23 @@ DWORD OSLibDosSetFilePtr2(DWORD hFile, DWORD offset, DWORD method)
 //******************************************************************************
 DWORD OSLibDosDupHandle(DWORD hFile, DWORD *hNew)
 {
+   if(XPH540(hFile)) {
+       *hNew = xpDup(hFile);
+       return *hNew ? 0 : ERROR_NOT_ENOUGH_MEMORY_W;
+   }
    DWORD dwNewHandle = -1, ret;
 
    //Use the stack for storing the new handle; DosDupHandle doesn't like high
    //addresses
    ret = DosDupHandle(hFile, &dwNewHandle);
+   if (ret == ERROR_TOO_MANY_OPEN_FILES) {
+      LONG increment = 32;
+      ULONG maxHandles = 0;
+      if (DosSetRelMaxFH(&increment, &maxHandles) == NO_ERROR && increment > 0) {
+         dwNewHandle = (DWORD)-1;
+         ret = DosDupHandle(hFile, &dwNewHandle);
+      }
+   }
    *hNew = dwNewHandle;
    return ret;
 }
@@ -1711,6 +2179,7 @@ DWORD OSLibDosQueryFHStateRc(DWORD hFile)
 //******************************************************************************
 DWORD OSLibDosSetFHState(DWORD hFile, DWORD dwFlags)
 {
+   if(XPH540(hFile)) return 0;
    DWORD  ulMode;
    APIRET rc;
 
@@ -1843,6 +2312,7 @@ DWORD OSLibDosCreateNamedPipe(LPCTSTR lpName,
                     nDefaultTimeOut); // Timeouts must be tested!
 
   dprintf(("DosCreateNPipe rc=%d",rc));
+  PIPE381("PIPE381-create", lpOS2Name, rc, hPipe);
   if (rc)
   {
     rc = DosOpen(lpOS2Name, &hPipe, &ulAction, 0, FILE_NORMAL, FILE_OPEN,
@@ -1856,13 +2326,20 @@ DWORD OSLibDosCreateNamedPipe(LPCTSTR lpName,
     SetLastError(error2WinError(rc,ERROR_INVALID_PARAMETER_W));
     return -1; // INVALID_HANDLE_VALUE
   }
-  //Win32 lets a client open a pipe right after CreateNamedPipe, before (or without) ConnectNamedPipe
-  //(Chromium/Gecko IPC creates the server end and opens the client end itself).  OS/2 refuses the open
-  //(ERROR_PIPE_BUSY) until the server has entered the listening state, so put the new instance there now:
-  //DosConnectNPipe in no-wait mode returns ERROR_PIPE_NOT_CONNECTED at once and leaves it listening.
-  DosSetNPHState(hPipe, NP_NOWAIT | (dwOS2PipeMode & NP_READMODE_MESSAGE));
-  DosConnectNPipe(hPipe);
-  DosSetNPHState(hPipe, (dwOS2PipeMode & (NP_NOWAIT | NP_READMODE_MESSAGE)) | ((dwOS2PipeMode & NP_NOWAIT) ? 0 : NP_WAIT));
+  //A new Windows pipe instance accepts a client right away (CreateFile works
+  //before the server calls ConnectNamedPipe; Chromium's mojo channel relies on
+  //it). An OS/2 pipe only does so in the listening state: a DosConnectNPipe in
+  //non-blocking mode puts it there and returns at once.
+  {
+    ULONG state = 0, rc2;
+    if(DosQueryNPHState(hPipe, &state) == NO_ERROR) {
+        ULONG keep = state & (NP_NOWAIT | NP_READMODE_MESSAGE);
+        DosSetNPHState(hPipe, (state & NP_READMODE_MESSAGE) | NP_NOWAIT);
+        rc2 = DosConnectNPipe(hPipe);
+        dprintf(("DosConnectNPipe (listen) rc=%d", rc2));
+        DosSetNPHState(hPipe, keep);
+    }
+  }
   SetLastError(ERROR_SUCCESS_W);
   return hPipe;
 }
@@ -1870,6 +2347,7 @@ DWORD OSLibDosCreateNamedPipe(LPCTSTR lpName,
 //******************************************************************************
 BOOL OSLibSetNamedPipeState(DWORD hNamedPipe, DWORD dwPipeMode)
 {
+  if(XPH540(hNamedPipe)) { SetLastError(ERROR_SUCCESS_W); return TRUE; }
  ULONG  dwOS2PipeMode = 0;
  APIRET rc;
 
@@ -1978,6 +2456,7 @@ DWORD OSLibDosOpenPipe(LPCTSTR lpName,
 
   rc = DosOpen(lpOS2Name, &hPipe, &ulAction, 0, 0,
                openFlag, openMode, NULL);
+  PIPE381("PIPE381-open", lpOS2Name, rc, openMode);
 
   if(rc == NO_ERROR) {
       dprintf(("Opening of existing named pipe succeeded"));
@@ -1994,20 +2473,52 @@ DWORD OSLibDosOpenPipe(LPCTSTR lpName,
 // TODO: implement lpOverlapped parameter!
 BOOL OSLibDosConnectNamedPipe(DWORD hNamedPipe, LPOVERLAPPED lpOverlapped)
 {
+  if(XPH540(hNamedPipe)) {
+    ULONG a540, st540 = 0;
+    while(xpAvail(hNamedPipe, &a540, &st540) == 0 && st540 == 2) DosSleep(5);
+    SetLastError(st540 >= 3 ? ERROR_PIPE_CONNECTED_W : ERROR_BROKEN_PIPE_W);
+    return FALSE;
+  }
  DWORD rc;
 
-  //Win32: when a client has already opened the pipe (see OSLibDosCreateNamedPipe) ConnectNamedPipe
-  //fails with ERROR_PIPE_CONNECTED; Gecko/Chromium IPC checks for exactly that
+  //A client that connected before ConnectNamedPipe: Windows returns FALSE with
+  //ERROR_PIPE_CONNECTED (Chromium's mojo CHECKs exactly that)
   {
-    AVAILDATA availData = {0};
-    ULONG     ulState = 0, ulRead = 0;
-    char      buffer;
-    if(DosPeekNPipe(hNamedPipe, &buffer, 0, &ulRead, &availData, &ulState) == NO_ERROR && ulState == NP_STATE_CONNECTED) {
-        SetLastError(535); //ERROR_PIPE_CONNECTED
-        return FALSE;
+    ULONG cbRead = 0, state = 0;
+    AVAILDATA avail;
+    char  dummy;
+    if(DosPeekNPipe(hNamedPipe, &dummy, 0, &cbRead, &avail, &state) == NO_ERROR &&
+       state == NP_STATE_CONNECTED)
+    {
+      SetLastError(ERROR_PIPE_CONNECTED_W);
+      return FALSE;
     }
   }
-
+  //385: a blocking DosConnectNPipe does not return when another thread closes the
+  //pipe (LibreOffice's PipeIPC thread waits in accept; on shutdown the main thread
+  //closes the pipe and joins it: soff45 hung there for good). Wait in non-blocking
+  //mode instead and stop when the handle is gone. ODIN_PIPEPOLL=0: old behaviour.
+  {
+    static int poll385 = -1;
+    ULONG state385 = 0;
+    if(poll385 < 0) { const char *e = getenv("ODIN_PIPEPOLL"); poll385 = (e && e[0] == '0') ? 0 : 1; }
+    if(poll385 && DosQueryNPHState(hNamedPipe, &state385) == NO_ERROR && !(state385 & NP_NOWAIT)) {
+      ULONG keep = state385 & (NP_NOWAIT | NP_READMODE_MESSAGE);
+      DosSetNPHState(hNamedPipe, (state385 & NP_READMODE_MESSAGE) | NP_NOWAIT);
+      for(;;) {
+        rc = DosConnectNPipe(hNamedPipe);
+        if(rc != ERROR_PIPE_NOT_CONNECTED) break;
+        DosSleep(20);
+        ULONG st = 0;
+        if(DosQueryNPHState(hNamedPipe, &st) != NO_ERROR) { rc = ERROR_BROKEN_PIPE; break; }   //closed meanwhile
+      }
+      DosSetNPHState(hNamedPipe, keep);   //fails harmlessly if the handle was closed
+      PIPE381("PIPE385-connect", NULL, rc, hNamedPipe);
+      if(rc == NO_ERROR) { SetLastError(ERROR_SUCCESS_W); return TRUE; }
+      SetLastError(error2WinError(rc,ERROR_PIPE_NOT_CONNECTED_W));
+      return FALSE;
+    }
+  }
   rc=DosConnectNPipe(hNamedPipe);
   dprintf(("DosConnectNPipe rc=%d",rc));
 
@@ -2104,6 +2615,18 @@ BOOL OSLibDosPeekNamedPipe(DWORD   hPipe,
                            LPDWORD lpcbAvail,
                            LPDWORD lpcbMessage)
 {
+  if(XPH540(hPipe)) {
+    ULONG a540, st540 = 0;
+    if(xpAvail(hPipe, &a540, &st540) || (st540 == 4 && !a540)) {
+        SetLastError(ERROR_BROKEN_PIPE_W);
+        return FALSE;
+    }
+    if(lpcbRead)    *lpcbRead    = 0;       /* only the counts are supported */
+    if(lpcbAvail)   *lpcbAvail   = a540;
+    if(lpcbMessage) *lpcbMessage = 0;
+    SetLastError(ERROR_SUCCESS_W);
+    return TRUE;
+  }
   DWORD     rc;
   AVAILDATA availData ={0};
   ULONG     ulState, ulRead, ulMessage;
@@ -2148,6 +2671,7 @@ BOOL OSLibDosPeekNamedPipe(DWORD   hPipe,
 //******************************************************************************
 BOOL OSLibDosDisconnectNamedPipe(DWORD hPipe)
 {
+  if(XPH540(hPipe)) { SetLastError(ERROR_SUCCESS_W); return TRUE; }
   DWORD     rc;
 
   rc=DosDisConnectNPipe(hPipe);
@@ -2184,6 +2708,7 @@ BOOL OSLibDosWaitNamedPipe(LPCSTR lpszNamedPipeName,
   else lpOS2Name = (LPSTR)lpszOemNamedPipeName;
 
   rc=DosWaitNPipe(lpOS2Name,dwTimeout);
+  PIPE381("PIPE381-wait", lpOS2Name, rc, dwTimeout);
 
   dprintf(("DosWaitNPipe returned rc=%d",rc));
 
@@ -2442,7 +2967,7 @@ DWORD OSLibDosFindFirst(LPCSTR lpFileName,WIN32_FIND_DATAA* lpFindFileData)
   ULONG oldmode = SetErrorMode(SEM_FAILCRITICALERRORS_W);
   char    lOemFileName[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpFileName), lOemFileName);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpFileName), lOemFileName);
 
   APIRET rc = DosFindFirst((PSZ)lOemFileName,&hDir,attrs,&result,sizeof(result),&searchCount,FIL_STANDARD);
 
@@ -2501,7 +3026,7 @@ DWORD OSLibDosFindFirstMulti(LPCSTR lpFileName,WIN32_FIND_DATAA *lpFindFileData,
   ULONG oldmode = SetErrorMode(SEM_FAILCRITICALERRORS_W);
   char  lOemFileName[260];
 
-  CharToOemA(ODINHelperStripUNC((char*)lpFileName), lOemFileName);
+  OdinPathToOem(ODINHelperStripUNC((char*)lpFileName), lOemFileName);
   APIRET rc = DosFindFirst((PSZ)lOemFileName,&hDir,attrs,result,searchCount*sizeof(FILEFINDBUF3),&searchCount,FIL_STANDARD);
   SetErrorMode(oldmode);
   if (rc)
@@ -2585,7 +3110,8 @@ BOOL OSLibDosFindClose(DWORD hFindFile)
     return FALSE;
   }
 
-  SetLastError(ERROR_SUCCESS_W);
+  // Windows FindClose leaves the last error untouched on success; callers
+  // (Chrome FileEnumerator) read ERROR_NO_MORE_FILES after FindClose.
   return TRUE;
 }
 //******************************************************************************
@@ -2602,7 +3128,7 @@ DWORD OSLibGetFileAttributes(LPSTR lpFileName)
 //testestset
 
    //Convert file name from Windows to OS/2 codepage
-   CharToOemA(ODINHelperStripUNC(lpFileName), lOemFileName);
+   OdinPathToOem(ODINHelperStripUNC(lpFileName), lOemFileName);
    lpszBackslash = CharPrevA(lOemFileName, lOemFileName + strlen(lOemFileName));
    if(lpszBackslash)
    {
@@ -2634,7 +3160,7 @@ DWORD OSLibGetFileAttributes(LPSTR lpFileName)
    if(rc == NO_ERROR)
    {
       DWORD status = 0;
-      if(!(statusBuf.attrFile & NOT_NORMAL))
+      if(!(statusBuf.attrFile & (NOT_NORMAL | FILE_DIRECTORY))) //patch 321
           status |= FILE_ATTRIBUTE_NORMAL_W;
       if(statusBuf.attrFile & FILE_READONLY)
           status |= FILE_ATTRIBUTE_READONLY_W;
@@ -3269,6 +3795,68 @@ DWORD SYSTEM OSLibDosDevIOCtl( DWORD hFile, DWORD dwCat, DWORD dwFunc,
   return (DWORD)rc;
 }
 
+/* Patch 553: ODIN_TIME543=1 - timeline of a program start, kept in memory and written to
+ * Z:\\ODINTIME.LOG when the program ends. OdinMs553 returns 0 if it is switched off. */
+struct Mark553 { ULONG ms, tid, dur, a, b; char tag[8]; char name[32]; };
+#define MARKS553 400
+static Mark553 marks553[MARKS553];
+static volatile int nmarks553 = 0;
+
+extern "C" ULONG OdinMs553(void)
+{
+    static int on = -1;
+    ULONG t = 0;
+    if(on < 0) {
+        const char *e = getenv("ODIN_TIME543");
+        on = (e && *e == '1');
+    }
+    if(!on) return 0;
+    DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &t, sizeof(t));
+    return t ? t : 1;
+}
+
+/* start: what OdinMs553 returned before; entries shorter than minms are left out */
+extern "C" void OdinMark553(const char *tag, const char *name, ULONG start, ULONG minms, ULONG a, ULONG b)
+{
+    ULONG now = OdinMs553();
+    const char *p;
+    int   i;
+    PTIB  ptib;
+    PPIB  ppib;
+
+    if(!now || !start || now - start < minms) return;
+    i = __sync_fetch_and_add(&nmarks553, 1);
+    if(i >= MARKS553) { nmarks553 = MARKS553; return; }
+    DosGetInfoBlocks(&ptib, &ppib);
+    Mark553 *m = &marks553[i];
+    m->ms = now; m->dur = now - start; m->a = a; m->b = b;
+    m->tid = ptib->tib_ptib2->tib2_ultid;
+    strncpy(m->tag, tag, sizeof(m->tag) - 1);
+    if(name && (p = strrchr(name, '\\')) != NULL) name = p + 1;
+    if(name) strncpy(m->name, name, sizeof(m->name) - 1);
+}
+
+extern "C" void OdinMarkFlush553(void)
+{
+    HFILE hf = 0;
+    ULONG act = 0, wr = 0;
+    int   i, n = nmarks553;
+
+    if(n <= 0) return;
+    if(n > MARKS553) n = MARKS553;
+    nmarks553 = MARKS553;
+    if(DosOpen((PSZ)"C:\\VAR\\TEMP\\ODINTIME.LOG", &hf, &act, 0, 0, 0x11, 0x41, NULL)) return;
+    DosSetFilePtr(hf, 0, FILE_END, &wr);
+    for(i = 0; i < n; i++) {
+        char line[160];
+        Mark553 *m = &marks553[i];
+        sprintf(line, "T553 %08lX tid %02lX %-7s %-31s took %5lu  %lu %lu\r\n", (unsigned long)m->ms,
+                (unsigned long)m->tid, m->tag, m->name, (unsigned long)m->dur, (unsigned long)m->a, (unsigned long)m->b);
+        DosWrite(hf, line, strlen(line), &wr);
+    }
+    DosClose(hf);
+}
+
 ULONG OSLibDosQueryModuleName(ULONG hModule, int cchName, char *pszName)
 {
     char pszOemName[CCHMAXPATH];
@@ -3295,9 +3883,11 @@ HINSTANCE OSLibDosLoadModule(LPSTR szModName)
  char    szOemModName[CCHMAXPATH];
 
   //Convert file name from Windows to OS/2 codepage
-  CharToOemA(ODINHelperStripUNC(szModName), szOemModName);
+  OdinPathToOem(ODINHelperStripUNC(szModName), szOemModName);
 
+  ULONG t553 = OdinMs553();
   rc = DosLoadModule(name, CCHMAXPATH, szOemModName, &hModule);
+  OdinMark553("os2dll", szModName, t553, 3, rc, 0);
   if(rc) {
       dprintf(("DosLoadModule([%s]) failed with %d and [%s]",
                szModName, rc, name));
@@ -3713,4 +4303,32 @@ crc32str(const char *psz)
 }
 
 } // extern "C"
+//******************************************************************************
+// patch 533: the OS/2 arguments of this process (usable during kernel32 init)
+//******************************************************************************
+extern "C" const char *OdinPibArgs533(void)
+{
+    PTIB pTIB;
+    PPIB pPIB;
 
+    DosGetInfoBlocks(&pTIB, &pPIB);
+    if(!pPIB || !pPIB->pib_pchcmd) return "";
+    return pPIB->pib_pchcmd + strlen(pPIB->pib_pchcmd) + 1;
+}
+//******************************************************************************
+// patch 534: inheritance of an OS/2 file handle
+//******************************************************************************
+extern "C" DWORD OdinSetInherit534(ULONG hfile, BOOL inherit)
+{
+    if(XPH540(hfile)) return 0;
+    ULONG  mode = 0;
+    APIRET rc = DosQueryFHState(hfile, &mode);
+
+    if(rc) return rc;
+    mode &= 0x7F88;
+    if(inherit) mode &= ~OPEN_FLAGS_NOINHERIT;
+    else        mode |= OPEN_FLAGS_NOINHERIT;
+    return DosSetFHState(hfile, mode);
+}
+//******************************************************************************
+#include "xpipe540.h"

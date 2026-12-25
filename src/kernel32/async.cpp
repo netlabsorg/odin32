@@ -113,6 +113,8 @@ BOOL WIN32API SwitchToThread(void)
     // It's not clear from CPREF, if DosSleep(1) can allow a switch to another
     // CPU, so there is no guarantee of the 100% functional equality
     dprintf(("SwitchToThread: not fully supported!"));
-    APIRET rc = DosSleep(1);
+    //DosSleep(0) gives up the rest of the time slice; DosSleep(1) slept a whole
+    //timer tick: spin-then-yield loops (V8, Skia) waited 8-32 ms per round (patch 312)
+    APIRET rc = DosSleep(0);
     return rc == NO_ERROR;
 }

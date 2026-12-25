@@ -15,6 +15,8 @@
  *
  */
 #include <os2win.h>
+#include "paint338.h"
+
 #include <stdlib.h>
 #include <stdio.h>
 #include <misc.h>
@@ -30,6 +32,7 @@
 
 #define DBG_LOCALLOG    DBG_text
 #include "dbglocal.h"
+#include "paint741.h"
 
 #define ELLIPSIS    "..."
 #define ELLIPSISLEN 3
@@ -97,6 +100,204 @@ UINT WINAPI GetTextCharset(HDC hdc) /* [in] Handle to device context */
 //#undef INVERT
 //#define INVERT_SETYINVERSION
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+//******************************************************************************
+//Patch 366: ExtTextOutW(ETO_GLYPH_INDEX) is drawn as characters.
+//
+//LibreOffice lays text out itself (HarfBuzz) and draws every glyph with
+//ExtTextOutW(..., ETO_GLYPH_INDEX, ...). FT2LIB's glyph-index drawing left
+//black blocks on the screen (soff27.log, screenshot), GPI without FT2LIB took
+//the glyph numbers as characters (boxes). Here the glyph numbers are turned
+//back into characters through the 'cmap' table of the selected font and the
+//ordinary character path draws them. A glyph without a character becomes a
+//space. ODIN_GLYPHMAP=0 switches this off.
+//******************************************************************************
+typedef struct {
+    HFONT  hFont;
+    DWORD  cmapSize;
+    char   face[64];
+    WCHAR *rev;              //glyph id -> character, 65536 entries
+                             //patch 703: 65536 more behind them, character -> glyph id
+} GLYPHMAP366;
+
+static GLYPHMAP366 glm366[8];
+static int         glm366Next = 0;
+static LONG        glm366Busy = 0;
+
+static DWORD be32_366(const BYTE *p) { return ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) | ((DWORD)p[2] << 8) | p[3]; }
+static WORD  be16_366(const BYTE *p) { return (WORD)((p[0] << 8) | p[1]); }
+
+static void cmapFill366(const BYTE *d, DWORD n, WCHAR *rev)
+{
+    DWORD i, best = 0, bestScore = 0, numTables;
+
+    if(n < 4) return;
+    numTables = be16_366(d + 2);
+    for(i = 0; i < numTables && 4 + 8 * i + 8 <= n; i++) {
+        const BYTE *r = d + 4 + 8 * i;
+        WORD  pid = be16_366(r), eid = be16_366(r + 2);
+        DWORD off = be32_366(r + 4), score = 0;
+        WORD  fmt;
+        if(off + 2 > n) continue;
+        fmt = be16_366(d + off);
+        if(fmt == 12 && ((pid == 3 && eid == 10) || pid == 0)) score = 4;
+        else if(fmt == 4 && pid == 3 && eid == 1)              score = 3;
+        else if(fmt == 4 && pid == 0)                          score = 2;
+        else if(fmt == 4 && pid == 3 && eid == 0)              score = 1;
+        if(score > bestScore) { bestScore = score; best = off; }
+    }
+    if(!bestScore) return;
+
+    if(be16_366(d + best) == 4) {
+        const BYTE *t = d + best;
+        DWORD segX2, seg, len;
+        if(best + 14 > n) return;
+        len   = be16_366(t + 2);
+        segX2 = be16_366(t + 6);
+        if(best + len > n || 16 + 4 * segX2 > len) return;
+        for(seg = 0; seg < segX2 / 2; seg++) {
+            WORD end   = be16_366(t + 14 + 2 * seg);
+            WORD start = be16_366(t + 16 + segX2 + 2 * seg);
+            WORD delta = be16_366(t + 16 + 2 * segX2 + 2 * seg);
+            DWORD roOff = 16 + 3 * segX2 + 2 * seg;
+            WORD ro    = be16_366(t + roOff);
+            DWORD c;
+            if(start > end) continue;
+            for(c = start; c <= end && c != 0xFFFF; c++) {
+                WORD g;
+                if(ro == 0) g = (WORD)(c + delta);
+                else {
+                    DWORD gOff = roOff + ro + 2 * (c - start);
+                    if(gOff + 2 > len) break;
+                    g = be16_366(t + gOff);
+                    if(g) g = (WORD)(g + delta);
+                }
+                if(g && !rev[g]) rev[g] = (WCHAR)c;
+                if(g) rev[65536 + c] = (WCHAR)g;
+            }
+        }
+    }
+    else {      //format 12
+        const BYTE *t = d + best;
+        DWORD groups, k;
+        if(best + 16 > n) return;
+        groups = be32_366(t + 12);
+        for(k = 0; k < groups && best + 16 + 12 * k + 12 <= n; k++) {
+            DWORD start = be32_366(t + 16 + 12 * k), end = be32_366(t + 20 + 12 * k);
+            DWORD g0 = be32_366(t + 24 + 12 * k), c;
+            for(c = start; c <= end && c <= 0xFFFF; c++) {
+                DWORD g = g0 + (c - start);
+                if(g && g < 65536 && !rev[g]) rev[g] = (WCHAR)c;
+                if(g && g < 65536) rev[65536 + c] = (WCHAR)g;
+            }
+        }
+    }
+}
+
+//returns the reverse map for the font selected in hdc or NULL
+static WCHAR *GlyphMap366(HDC hdc)
+{
+    HFONT hFont = (HFONT)GetCurrentObject(hdc, OBJ_FONT);
+    char  face[64];
+    DWORD size;
+    int   i;
+    BYTE *data;
+    WCHAR *rev;
+    static LONG t366 = 0;
+
+    face[0] = 0;
+    GetTextFaceA(hdc, sizeof(face) - 1, face);
+    size = GetFontData(hdc, 0x70616D63 /* 'cmap' */, 0, NULL, 0);
+    if(size == GDI_ERROR || size == 0 || size > 4 * 1024 * 1024) {
+        if(t366 < 20) { t366++; OdinTraceExt("GLM366-nocmap", (DWORD)hFont, size); }
+        return NULL;
+    }
+    for(i = 0; i < 8; i++) {
+        if(glm366[i].rev && glm366[i].hFont == hFont && glm366[i].cmapSize == size &&
+           !strcmp(glm366[i].face, face))
+            return glm366[i].rev;
+    }
+    data = (BYTE *)malloc(size);
+    if(!data) return NULL;
+    if(GetFontData(hdc, 0x70616D63, 0, data, size) != size) {
+        free(data);
+        return NULL;
+    }
+    rev = (WCHAR *)calloc(2 * 65536, sizeof(WCHAR));
+    if(!rev) { free(data); return NULL; }
+    cmapFill366(data, size, rev);
+    free(data);
+
+    i = glm366Next;
+    glm366Next = (glm366Next + 1) & 7;
+    if(glm366[i].rev) free(glm366[i].rev);
+    glm366[i].rev      = rev;
+    glm366[i].hFont    = hFont;
+    glm366[i].cmapSize = size;
+    strcpy(glm366[i].face, face);
+    if(t366 < 20) {
+        DWORD k, m = 0;
+        for(k = 0; k < 65536; k++) if(rev[k]) m++;
+        t366++;
+        OdinTraceExt("GLM366-map", size, m);
+    }
+    return rev;
+}
+
+//Patch 702: the characters of n glyphs, 0 where a glyph has none (for the widths, vistacompat.cpp)
+extern "C" int OdinGlyphsToChars702(HDC hdc, const unsigned short *glyphs, int n, unsigned short *chars)
+{
+    WCHAR *rev;
+    int    i;
+
+    if(InterlockedExchange(&glm366Busy, 1)) return 0;
+    rev = GlyphMap366(hdc);
+    if(rev) for(i = 0; i < n; i++) chars[i] = rev[glyphs[i]];
+    glm366Busy = 0;
+    return rev != NULL;
+}
+//Patch 703: the glyphs of n characters. A font without a cmap (the bitmap and Type 1 fonts of OS/2) has no numbers
+//for its glyphs: the character itself serves as number then, text output draws it the same way.
+extern "C" int OdinCharsToGlyphs703(HDC hdc, const unsigned short *chars, int n, unsigned short *glyphs)
+{
+    WCHAR *rev = NULL;
+    int    i, tries;
+
+    for(tries = 0; tries < 200 && InterlockedExchange(&glm366Busy, 1); tries++) Sleep(1);
+    if(tries < 200) {
+        rev = GlyphMap366(hdc);
+        for(i = 0; i < n; i++) glyphs[i] = rev ? rev[65536 + chars[i]] : chars[i];
+        glm366Busy = 0;
+    }
+    else for(i = 0; i < n; i++) glyphs[i] = chars[i];
+    return rev != NULL;
+}
+//maps cbCount glyph ids of src into out; FALSE when the font has no usable cmap
+static BOOL GlyphsToChars366(HDC hdc, LPCWSTR src, UINT cbCount, WCHAR *out)
+{
+    const char *e = getenv("ODIN_GLYPHMAP");
+    WCHAR *rev;
+    UINT i;
+    BOOL ok = FALSE;
+
+    if(e && e[0] == '0') return FALSE;
+    if(InterlockedExchange(&glm366Busy, 1)) return FALSE;    //another thread fills the cache
+    rev = GlyphMap366(hdc);
+    if(rev) {
+        for(i = 0; i < cbCount; i++) {
+            WCHAR c = rev[(WORD)src[i]];
+            out[i] = c ? c : (WCHAR)' ';
+        }
+        ok = TRUE;
+    }
+    glm366Busy = 0;
+    return ok;
+}
+
+//patch 634 (aatext634.cpp): one glyph drawn with smooth edges into a 32 bit DIB section
+BOOL AAGlyphOut634(HDC hdc, pDCData pHps, int X, int Y, WORD glyph);
+
 BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
                        CONST RECT *lprc, LPCSTR lpszStringA, LPCWSTR lpszStringW,
                        INT cbCount,CONST INT *lpDx,BOOL IsExtTextOut, BOOL fUnicode)
@@ -111,6 +312,8 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
   if (!pHps || (cbCount < 0) || (((lpszStringA == NULL && !fUnicode) || (lpszStringW == NULL && fUnicode)) && (cbCount != 0)))
   {
         dprintf(("InternalTextOutA: invalid parameter"));
+        OdinTraceExt("TXT195-badparam", (DWORD)hdc, (DWORD)pHps);
+        OdinTraceExt("TXT195-badparam2", (DWORD)cbCount, (DWORD)(fUnicode ? (const void*)lpszStringW : (const void*)lpszStringA));
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
   }
@@ -124,8 +327,24 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
   if (cbCount > 512)
   {
         dprintf(("InternalTextOutA: invalid parameter cbCount"));
+        OdinTraceExt("TXT195-count", (DWORD)hdc, (DWORD)cbCount);
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
+  }
+  if(fUnicode && lpszStringW && cbCount == 1 && fuOptions == ETO_GLYPH_INDEX && !lprc && !lpDx &&
+     AAGlyphOut634(hdc, pHps, X, Y, lpszStringW[0]))
+        return TRUE;
+  WCHAR glyphChars366[512];
+  if(fUnicode && lpszStringW && cbCount > 0 && (fuOptions & ETO_GLYPH_INDEX) &&
+     GlyphsToChars366(hdc, lpszStringW, cbCount, glyphChars366))
+  {
+        static LONG c366 = 0;
+        if(c366 < 30) {
+            c366++;
+            OdinTraceExt("GLM366-txt", ((DWORD)lpszStringW[0] << 16) | glyphChars366[0], cbCount);
+        }
+        lpszStringW = glyphChars366;
+        fuOptions &= ~ETO_GLYPH_INDEX;
   }
   if (fuOptions & ~((UINT)(ETO_CLIPPED | ETO_OPAQUE | ETO_GLYPH_INDEX)))
   {
@@ -205,6 +424,7 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
     if (fuOptions & ~ETO_GLYPH_INDEX)
     {
         dprintf(("InternalTextOutA: ERROR_INVALID_PARAMETER"));
+        OdinTraceExt("TXT195-opts-norect", (DWORD)hdc, (DWORD)fuOptions);
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -308,6 +528,17 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
   ptl.y -= vertAdjust;
 #endif
 
+  {   //patch 358 (diagnostic): the first calls of text output (options, count, first two characters/glyphs)
+      static LONG n358 = 0;
+      if(n358 < 60 && cbCount > 0 && (fUnicode ? lpszStringW != NULL : lpszStringA != NULL)) {
+          DWORD c0, c1;
+          if(fUnicode) { c0 = lpszStringW[0]; c1 = cbCount > 1 ? lpszStringW[1] : 0; }
+          else         { c0 = (BYTE)lpszStringA[0]; c1 = cbCount > 1 ? (BYTE)lpszStringA[1] : 0; }
+          n358++;
+          OdinTraceExt(fUnicode ? "TXT358-W" : "TXT358-A", ((DWORD)fuOptions << 16) | ((DWORD)cbCount & 0xFFFF), (c1 << 16) | c0);
+      }
+  }
+
   if(fUnicode)
        hits = FT2Module.Ft2CharStringPosAtW(pHps->hps,&ptl,&pmRect,flOptions,cbCount,lpszStringW,lpDx, fuOptions & ETO_GLYPH_INDEX);
   else
@@ -340,12 +571,29 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
             free( lpDxNew );
   }
 
+  {   static LONG h358 = 0;
+      if(h358 < 40) { h358++; OdinTraceExt("TXT358-hits", (DWORD)hits, (DWORD)cbCount); }
+  }
+
   if(hits == GPIOS_ERROR) {
       dprintf(("InternalTextOutA: OSLibGpiCharStringPosAt returned GPIOS_ERROR"));
-#ifdef INVERT_SETYINVERSION
-      GpiEnableYInversion(pHps->hps, oldyinv);
-#endif
-      return FALSE;
+      OdinTraceExt("TXT195-gpierr", (DWORD)hdc, (DWORD)cbCount);
+      OdinTraceExt("TXT195-gpierr2", (DWORD)pHps->hps, (DWORD)flOptions);
+      {
+          ULONG e196, l196, m196, c196;
+          OSLibGpiTxt196(pHps->hps, &e196, &l196, &m196, &c196);
+          OdinTraceExt("TXT196-pmerr", e196, l196);
+          OdinTraceExt("TXT196-font", m196, c196);
+          OdinTraceExt("TXT196-pos", (DWORD)ptl.x, (DWORD)ptl.y);
+          OdinTraceExt("TXT196-opt", (DWORD)fuOptions, (DWORD)GetTextAlign(hdc));
+          OdinTraceExt("TXT196-str", fUnicode ? (DWORD)(lpszStringW ? lpszStringW[0] | (lpszStringW[1] << 16) : 0)
+                                              : (DWORD)(lpszStringA ? *(const DWORD *)lpszStringA : 0), fUnicode);
+          OdinTraceExt("TXT196-menu", (DWORD)(pHps->taMode), (DWORD)lprc);
+      }
+      //ODIN 201: FT2 returns GPIOS_ERROR although the text is drawn
+      //(Papyrus: first TextOutW at start). Treat as success like Windows
+      //would for a drawn string; the trace lines above stay for diagnosis.
+      SetLastError(ERROR_SUCCESS);
   }
 
   if (getAlignUpdateCP(pHps))
@@ -370,6 +618,8 @@ BOOL InternalTextOutAW(HDC hdc,int X,int Y,UINT fuOptions,
 //******************************************************************************
 BOOL WIN32API ExtTextOutA(HDC hdc,int X,int Y,UINT fuOptions,CONST RECT *lprc,LPCSTR lpszString,UINT cbCount,CONST INT *lpDx)
 {
+    if(lprc && (fuOptions & 2)) PAINT741("GP741-textopaque", hdc, lprc->left, lprc->top, lprc->right, lprc->bottom, cbCount);
+    Paint338Scope paint338("P3388");
   BOOL  rc;
   SIZE  size;
   int   newy;
@@ -394,6 +644,8 @@ BOOL WIN32API ExtTextOutA(HDC hdc,int X,int Y,UINT fuOptions,CONST RECT *lprc,LP
 //******************************************************************************
 BOOL WIN32API ExtTextOutW(HDC hdc,int X,int Y,UINT fuOptions,CONST RECT *lprc,LPCWSTR lpszString,UINT cbCount,CONST int *lpDx)
 {
+    if(lprc && (fuOptions & 2)) PAINT741("GP741-textopaque", hdc, lprc->left, lprc->top, lprc->right, lprc->bottom, cbCount);
+    Paint338Scope paint338("P3388");
   if(lprc) {
         dprintf(("GDI32: ExtTextOutW %x %.*ls (%d,%d) %x %d %x rect (%d,%d)(%d,%d)", hdc, cbCount, lpszString, X, Y, fuOptions, cbCount, lpDx, lprc->left, lprc->top, lprc->right, lprc->bottom));
   }
@@ -405,6 +657,7 @@ BOOL WIN32API ExtTextOutW(HDC hdc,int X,int Y,UINT fuOptions,CONST RECT *lprc,LP
 //******************************************************************************
 BOOL WIN32API TextOutA(HDC hdc,int nXStart,int nYStart,LPCSTR lpszString,int cbString)
 {
+    Paint338Scope paint338("P3388");
    dprintf(("GDI32: TextOutA %x (%d,%d) %d %.*s", hdc, nXStart, nYStart, cbString, cbString, lpszString));
    return InternalTextOutAW(hdc,nXStart,nYStart,0,NULL,lpszString,NULL,cbString,NULL,FALSE, FALSE);
 }
@@ -412,6 +665,7 @@ BOOL WIN32API TextOutA(HDC hdc,int nXStart,int nYStart,LPCSTR lpszString,int cbS
 //******************************************************************************
 BOOL WIN32API TextOutW(HDC hdc,int nXStart,int nYStart,LPCWSTR lpszString,int cbString)
 {
+    Paint338Scope paint338("P3388");
    dprintf(("GDI32: TextOutW %x (%d,%d) %d %.*ls", hdc, nXStart, nYStart, cbString, cbString, lpszString));
    return InternalTextOutAW(hdc,nXStart,nYStart,0,NULL, NULL, lpszString,cbString,NULL,FALSE, TRUE);
 }
@@ -570,12 +824,14 @@ BOOL WIN32API GetTextExtentPointW(HDC    hdc,
 //******************************************************************************
 BOOL WIN32API GetTextExtentPoint32A( HDC hdc, LPCSTR lpsz, int cbString, PSIZE  lpSize)
 {
+    Paint338Scope paint338("P3389");
     return GetTextExtentPointA(hdc, lpsz, cbString, lpSize);
 }
 //******************************************************************************
 //******************************************************************************
 BOOL WIN32API GetTextExtentPoint32W(HDC hdc, LPCWSTR lpsz, int cbString, PSIZE lpSize)
 {
+    Paint338Scope paint338("P3389");
     return GetTextExtentPointW(hdc, lpsz, cbString, lpSize);
 }
 
@@ -850,9 +1106,19 @@ BOOL WIN32API GetCharABCWidthsW( HDC hdc, UINT firstChar, UINT lastChar, LPABC a
 //******************************************************************************
 BOOL WIN32API GetCharABCWidthsFloatA(HDC hdc, UINT iFirstChar, UINT iLastChar, LPABCFLOAT pxBUffer)
 {
-    dprintf(("ERROR: GDI32: GetCharABCWidthsFloatA, not implemented\n"));
-    DebugInt3();
-    return(FALSE);
+    WCHAR wc;
+    char  ch;
+
+    if(!hdc || !pxBUffer || iLastChar < iFirstChar || iLastChar > 255) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    for(UINT i = iFirstChar; i <= iLastChar; i++) {
+        ch = (char)i;
+        if(!MultiByteToWideChar(CP_ACP, 0, &ch, 1, &wc, 1)) wc = (WCHAR)i;
+        if(!GetCharABCWidthsFloatW(hdc, wc, wc, &pxBUffer[i - iFirstChar])) return FALSE;
+    }
+    return TRUE;
 }
 //******************************************************************************
 //******************************************************************************
@@ -861,9 +1127,32 @@ BOOL WIN32API GetCharABCWidthsFloatW(HDC hdc,
                                      UINT iLastChar,
                                      LPABCFLOAT pxBUffer)
 {
-    dprintf(("ERROR: GDI32: GetCharABCWidthsFloatA, not implemented\n"));
-    DebugInt3();
-    return(FALSE);
+    /* patch 648: was a stub that left the buffer untouched. Qt 4 takes the size of the characters of
+     * bitmap fonts (WarpSans) from here and drew no text at all. A bitmap font has no outline: the
+     * whole cell counts as B then, A and C are 0, as Windows reports it for its raster fonts. */
+    static const MAT2 mat = { {0,1}, {0,0}, {0,0}, {0,1} };
+
+    if(!hdc || !pxBUffer || iLastChar < iFirstChar) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    for(UINT i = iFirstChar; i <= iLastChar; i++) {
+        LPABCFLOAT p = &pxBUffer[i - iFirstChar];
+        GLYPHMETRICS gm;
+        if(FT2Module.isEnabled() && GetGlyphOutlineW(hdc, i, GGO_METRICS, &gm, 0, NULL, &mat) != GDI_ERROR) {
+            p->abcfA = (float)gm.gmptGlyphOrigin.x;
+            p->abcfB = (float)gm.gmBlackBoxX;
+            p->abcfC = (float)((int)gm.gmCellIncX - (int)gm.gmptGlyphOrigin.x - (int)gm.gmBlackBoxX);
+        }
+        else {
+            INT width = 0;
+            if(!GetCharWidth32W(hdc, i, i, &width)) width = 0;
+            p->abcfA = 0;
+            p->abcfB = (float)width;
+            p->abcfC = 0;
+        }
+    }
+    return TRUE;
 }
 //******************************************************************************
 //******************************************************************************

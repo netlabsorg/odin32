@@ -30,6 +30,7 @@
 
 #define DBG_LOCALLOG    DBG_transform
 #include "dbglocal.h"
+#include "paint741.h"
 
 static const XFORM_W  XFORMIdentity    = { 1.0, 0.0, 0.0, 1.0, 0, 0 };
 
@@ -81,7 +82,12 @@ BOOL WIN32API DPtoLP(HDC hdc, PPOINT lpPoints, int nCount)
     dprintf(("GDI32: DPtoLP %x %x %d", hdc, lpPoints, nCount));
 
     //GpiConvert doesn't like illegal values; TODO: check what NT does
-    if(nCount && lpPoints) {
+    //Patch 316: a memory DC without a bitmap has no size; hdcWidth returns 0 for it, so every
+    //x became 0 (Office 2000 setup: MSIHND.DLL converts the banner size with DPtoLP on such
+    //a DC, then StretchBlt got source width 0 and the banners came out black). Windows does
+    //not clip here; leave the points of such a DC alone.
+    BOOL fNoClamp316 = (!pHps->hwnd && !pHps->bitmapHandle && !pHps->isMetaPS && !pHps->isPrinter);
+    if(nCount && lpPoints && !fNoClamp316) {
         hdcwidth  = hdcWidth(0, pHps);
         hdcheight = hdcHeight(0, pHps);
         for(int i=0;i<nCount;i++) {
@@ -371,6 +377,7 @@ BOOL WIN32API ScaleWindowExtEx(HDC hdc, int xNum, int xDenom, int yNum, int yDen
 //******************************************************************************
 int WIN32API SetMapMode(HDC hdc, int mode)
 {
+    PAINT741("GP741-mapmode", hdc, mode, 0, 0, 0, 0);
     pDCData  pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     if(!pHps)
     {
@@ -401,6 +408,7 @@ int WIN32API GetMapMode(HDC hdc)
 //******************************************************************************
 BOOL WIN32API SetViewportExtEx( HDC hdc, int xExt, int yExt, LPSIZE pSize)
 {
+    PAINT741("GP741-vpext", hdc, xExt, yExt, 0, 0, 0);
     pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     if (!pHps)
     {
@@ -470,6 +478,7 @@ BOOL WIN32API GetViewportExtEx(HDC hdc, LPSIZE pSize)
 //******************************************************************************
 BOOL WIN32API SetViewportOrgEx(HDC hdc, int xOrg, int yOrg, LPPOINT pPoint)
 {
+    PAINT741("GP741-vporg", hdc, xOrg, yOrg, 0, 0, 0);
     pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
 
     if(pHps)
@@ -522,6 +531,7 @@ BOOL WIN32API GetViewportOrgEx(HDC hdc, LPPOINT pPoint)
 //******************************************************************************
 BOOL WIN32API SetWindowExtEx(HDC hdc, int xExt, int yExt, LPSIZE pSize)
 {
+    PAINT741("GP741-winext", hdc, xExt, yExt, 0, 0, 0);
     pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     if(!pHps)
     {
@@ -592,6 +602,7 @@ BOOL WIN32API GetWindowExtEx(HDC hdc, LPSIZE pSize)
 //******************************************************************************
 BOOL WIN32API SetWindowOrgEx(HDC hdc, int xOrg, int yOrg, LPPOINT pPoint)
 {
+    PAINT741("GP741-winorg", hdc, xOrg, yOrg, 0, 0, 0);
     pDCData pHps = (pDCData)OSLibGpiQueryDCData((HPS)hdc);
     if(pHps)
     {

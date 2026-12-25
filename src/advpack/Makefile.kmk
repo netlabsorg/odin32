@@ -1,0 +1,28 @@
+## @file
+# ADVPACK library (port of Wine advpack)
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+DLLS               += advpack
+advpack_TEMPLATE    = OdinSimpleDLL
+
+advpack_SOURCES     = \
+    advpack.c \
+    files.c \
+    install.c \
+    reg.c \
+    advpackrsrc.orc \
+    advpack.def
+
+advpack_LIBS        = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
+    $(PATH_STAGE_LIB)/ole32.lib \
+    $(PATH_STAGE_LIB)/setupapi.lib \
+    $(PATH_STAGE_LIB)/version.lib \
+    $(PATH_STAGE_LIB)/ntdll.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

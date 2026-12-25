@@ -235,3 +235,18 @@ LSTATUS WINAPI RegDeleteTreeA(HKEY hKey, LPCSTR lpszSubKey)
     RtlFreeUnicodeString( &lpszSubKeyW );
     return ret;
 }
+
+/******************************************************************************
+ * RegDeleteKeyExW / RegDeleteKeyExA (patch 372)
+ * Imported by LibreOffice's python311.dll. Odin has a single registry view,
+ * so samDesired (KEY_WOW64_32KEY / KEY_WOW64_64KEY) is ignored.
+ */
+LSTATUS WINAPI RegDeleteKeyExW(HKEY hKey, LPCWSTR lpszSubKey, REGSAM samDesired, DWORD reserved)
+{
+    return RegDeleteKeyW(hKey, lpszSubKey);
+}
+
+LSTATUS WINAPI RegDeleteKeyExA(HKEY hKey, LPCSTR lpszSubKey, REGSAM samDesired, DWORD reserved)
+{
+    return RegDeleteKeyA(hKey, lpszSubKey);
+}

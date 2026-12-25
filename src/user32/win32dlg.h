@@ -113,6 +113,7 @@ protected:
     DWORD   idResult;
     DWORD   dialogFlags;
     BOOL    fDialogInit;
+    BOOL    fDlgProcEnabled;  //dialog procedure may receive messages (set after window creation)
 
     DWORD   tmpParam;       //set in ctor, used in MsgCreate method
     LPSTR   tmpDlgTemplate; //set in ctor, used in MsgCreate method

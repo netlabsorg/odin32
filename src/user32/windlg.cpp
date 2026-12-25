@@ -29,12 +29,38 @@
 #define DBG_LOCALLOG	DBG_windlg
 #include "dbglocal.h"
 
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
+
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+int dlgWinUnits(void);      //win32dlg.cpp
+
 /* WORD95 V30: dialog API trace. Kept out of DLL initialization. */
 static void w95_userdlg_trace(const char *tag, unsigned long a,
                               unsigned long b, unsigned long c)
 {
-    FILE *fp = fopen("Z:\\WORD95_USER32_V30.LOG", "a");
-    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_USER32_V30.LOG", "a");
+    FILE *fp = w95open("Z:\\WORD95_USER32_V30.LOG");
+    if (!fp) fp = w95open("C:\\ODIN95\\WORD95_USER32_V30.LOG");
     if (!fp) return;
     fprintf(fp, "V30 %s %08lX %08lX %08lX\n", tag, a, b, c);
     fclose(fp);
@@ -269,7 +295,15 @@ BOOL WIN32API MapDialogRect(HWND hwndDlg, LPRECT rect)
         if(dialog) RELEASE_WNDOBJ(dialog);
         return 0;
     }
-    rc = dialog->MapDialogRect(rect);
+    {
+        static int cnt = 0;
+        RECT in = *rect;
+        rc = dialog->MapDialogRect(rect);
+        if(cnt++ < 40) {
+            OdinTraceExt("DLG-maprect", ((DWORD)in.left << 16) | (in.top & 0xFFFF), ((DWORD)in.right << 16) | (in.bottom & 0xFFFF));
+            OdinTraceExt("DLG-maprect-out", ((DWORD)rect->left << 16) | (rect->top & 0xFFFF), ((DWORD)rect->right << 16) | (rect->bottom & 0xFFFF));
+        }
+    }
     dprintf(("USER32: MapDialogRect %x (%d,%d)(%d,%d) -> (%d,%d)(%d,%d)", hwndDlg, dlgRect.left, dlgRect.top, dlgRect.right, dlgRect.bottom, rect->left, rect->top, rect->right, rect->bottom));
     RELEASE_WNDOBJ(dialog);
     return rc;
@@ -400,7 +434,18 @@ HWND WIN32API GetNextDlgTabItem(HWND hwndDlg, HWND hwndCtrl, BOOL fPrevious)
         return 0;
     }
     dprintf(("USER32: GetNextDlgTabItem %x %x %d", hwndDlg,hwndCtrl,fPrevious));
-    return DIALOG_GetNextTabItem(hwndDlg,hwndDlg,hwndCtrl,fPrevious);
+    /* Undocumented, tested by Wine under Win2000 and WinME */
+    if(hwndDlg == hwndCtrl) hwndCtrl = 0;
+    HWND hwndRet = DIALOG_GetNextTabItem(hwndDlg,hwndDlg,hwndCtrl,fPrevious);
+    /* Windows returns the given control when the dialog has no other
+     * tab stop (Paint Shop Pro 6 passes the first child of its tool
+     * options bar and uses the result without a NULL check) */
+    if(!hwndRet && hwndCtrl) {
+        static int nTrace = 0;
+        if(nTrace++ < 20) OdinTraceExt("USR-nexttab-self", (DWORD)hwndDlg, (DWORD)hwndCtrl);
+        hwndRet = hwndCtrl;
+    }
+    return hwndRet;
 }
 //******************************************************************************
 //Can be used for any parent-child pair
@@ -521,8 +566,14 @@ BOOL WIN32API SetDlgItemInt( HWND hwnd, int idControl, UINT uValue, BOOL  fSigne
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
 BOOL WIN32API SetDlgItemTextA( HWND hwnd, int id, LPCSTR lpszName)
 {
+    {
+        static int cnt = 0;
+        if(cnt++ < 400 && lpszName && HIWORD(lpszName) && *lpszName)
+            OdinTraceStrExt("UI-dlgtext", lpszName, (DWORD)hwnd, id);
+    }
     return SendDlgItemMessageA( hwnd, id, WM_SETTEXT, 0, (LPARAM)lpszName );
 }
 //******************************************************************************
@@ -639,7 +690,12 @@ HWND WIN32API GetNextDlgGroupItem( HWND hwndDlg, HWND hwndCtrl, BOOL fPrevious)
  */
 DWORD WIN32API GetDialogBaseUnits(void)
 {
-    return Win32Dialog::GetDialogBaseUnits();
+    static int cnt = 0;
+    DWORD rc = Win32Dialog::GetDialogBaseUnits();
+    /* programs laid out for Windows (FS95): Windows system font at 96 dpi */
+    if(dlgWinUnits()) rc = MAKELONG(8, 16);
+    if(cnt++ < 20) OdinTraceExt("DLG-baseunits", rc, Win32Dialog::GetDialogBaseUnits());
+    return rc;
 }
 //******************************************************************************
 //******************************************************************************

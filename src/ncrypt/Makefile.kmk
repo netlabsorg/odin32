@@ -1,0 +1,21 @@
+## @file
+# NCRYPT library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,ncrypt)
+
+DLLS               += ncrypt
+ncrypt_TEMPLATE   = OdinSimpleDLL
+
+ncrypt_SOURCES    = \
+    ncrypt.cpp \
+    ncryptrsrc.orc \
+    ncrypt.def
+
+ncrypt_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

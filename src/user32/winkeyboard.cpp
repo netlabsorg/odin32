@@ -1486,7 +1486,25 @@ ULONG WinConvertNumPadKey(ULONG winVKey)
 
 //******************************************************************************
 //******************************************************************************
+static SHORT GetKeyState_Impl(int nVirtKey);
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 SHORT WIN32API GetKeyState(int nVirtKey)
+{
+  SHORT ret = GetKeyState_Impl(nVirtKey);
+  // diagnostics: Escape reported as pressed (Paint Shop Pro aborts saving
+  // silently when GetKeyState(VK_ESCAPE) says the key is down)
+  if((nVirtKey & 0xff) == VK_ESCAPE && (ret & 0x8000)) {
+      static int cnt = 0;
+      if(cnt < 50) {
+          cnt++;
+          OdinTraceExt("KEY-esc-down", (DWORD)(USHORT)ret,
+                       ((DWORD)(BYTE)arrchOverlayKeyState[VK_ESCAPE] << 16) |
+                       (USHORT)OSLibWinGetScanState(auchWinVKeyToPMScan[VK_ESCAPE].uchPMScanCode));
+      }
+  }
+  return ret;
+}
+static SHORT GetKeyState_Impl(int nVirtKey)
 {
   // check overlay array first
   char nState = arrchOverlayKeyState[nVirtKey & 0xff];
@@ -1623,6 +1641,20 @@ WORD WIN32API GetAsyncKeyState(INT nVirtKey)
       result = OSLibWinGetPhysKeyState(auchWinVKeyToPMScan[nVirtKey].uchPMScanCode);
       if(nVirtKey2) {
           result |= OSLibWinGetPhysKeyState(auchWinVKeyToPMScan[nVirtKey2].uchPMScanCode);
+      }
+      /* ODIN_HL_KEYTRACE07: trace only state changes for WASD. */
+      if(nVirtKey == 'W' || nVirtKey == 'A' || nVirtKey == 'S' || nVirtKey == 'D') {
+          static int hlOn = -1;
+          static int hlLast[256] = {0};
+          int hlDown = (result & 0x8000) != 0;
+          if(hlOn < 0) {
+              char hlEnv[8];
+              hlOn = GetEnvironmentVariableA("ODIN_HL_KEYTRACE", hlEnv, sizeof(hlEnv)) != 0;
+          }
+          if(hlOn && hlLast[nVirtKey] != hlDown + 1) {
+              hlLast[nVirtKey] = hlDown + 1;
+              OdinTraceExt("HL07-key-poll", (DWORD)nVirtKey, (DWORD)result);
+          }
       }
       return result;
   }

@@ -136,11 +136,18 @@ char	buf[rtfBufSiz];
 		PutStdChar (rtfMinor);
 	else
 	{
+#ifdef __WIN32OS2__
+		/* odin: write the character itself, not the [[c]] debug markup
+		 * (license texts showed Product[[']]s); drop control codes */
+		if (rtfMajor >= 32)
+			PutLitChar (rtfMajor);
+#else
 		if (rtfMajor < 128)	/* in ASCII range */
 			sprintf (buf, "[[%c]]", rtfMajor);
 		else
 			sprintf (buf, "[[\\'%02x]]", rtfMajor);
 		PutLitStr (buf);
+#endif
 	}
 }
 
@@ -207,6 +214,12 @@ void SpecialChar ()
 
 	switch (rtfMinor)
 	{
+	case rtfOptDest:
+		/* odin: "\*" marks an optional destination (list table, paragraph
+		 * numbering levels ...). A reader that does not use it must skip the
+		 * group, otherwise its contents ('.;' '()' ...) showed up as text. */
+		RTFSkipGroup ();
+		break;
 	case rtfPage:
 	case rtfSect:
 	case rtfRow:

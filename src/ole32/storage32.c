@@ -41,6 +41,7 @@
 #include "wine/unicode.h"
 #include "wine/debug.h"
 
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
 #include "storage32.h"
 #include "ole2.h"      /* For Write/ReadClassStm */
 
@@ -157,30 +158,90 @@ static DWORD GetShareModeFromSTGM(DWORD stgm);
 static DWORD GetAccessModeFromSTGM(DWORD stgm);
 static DWORD GetCreationModeFromSTGM(DWORD stgm);
 
+/* 724 (diagnostic): log what the program does with a compound file and
+ * which call fails (Word: "The disk is full or too many files are open") */
+static int n724 = 0;
+static HRESULT T724(const char *what, LPCOLESTR name, DWORD mode, HRESULT hr)
+{
+    char tag[80];
+    int  i = 0;
+
+    if (n724 >= 1500) return hr;
+    n724++;
+    while (what[i] && i < 30) { tag[i] = what[i]; i++; }
+    tag[i++] = ' ';
+    if (name)
+        while (*name && i < 78) { tag[i++] = (*name >= 32 && *name < 127) ? (char)*name : '.'; name++; }
+    tag[i] = 0;
+    OdinTraceExt(tag, (DWORD)hr, mode);
+    return hr;
+}
+static HRESULT WINAPI S724_QueryInterface(IStorage *p, REFIID riid, void **ppv)
+{
+    HRESULT hr = StorageBaseImpl_QueryInterface(p, riid, ppv);
+    return hr == S_OK ? hr : T724("STG724-qi", NULL, ((DWORD*)riid)[0], hr);
+}
+static HRESULT WINAPI S724_CreateStream(IStorage *p, const OLECHAR *n, DWORD m, DWORD r1, DWORD r2, IStream **pp)
+{ return T724("STG724-crstream", n, m, StorageBaseImpl_CreateStream(p, n, m, r1, r2, pp)); }
+static HRESULT WINAPI S724_OpenStream(IStorage *p, const OLECHAR *n, void *r1, DWORD m, DWORD r2, IStream **pp)
+{ return T724("STG724-opstream", n, m, StorageBaseImpl_OpenStream(p, n, r1, m, r2, pp)); }
+static HRESULT WINAPI S724_CreateStorage(IStorage *p, const OLECHAR *n, DWORD m, DWORD r1, DWORD r2, IStorage **pp)
+{ return T724("STG724-crstorage", n, m, StorageImpl_CreateStorage(p, n, m, r1, r2, pp)); }
+static HRESULT WINAPI S724_OpenStorage(IStorage *p, const OLECHAR *n, IStorage *pr, DWORD m, SNB x, DWORD r, IStorage **pp)
+{ return T724("STG724-opstorage", n, m, StorageBaseImpl_OpenStorage(p, n, pr, m, x, r, pp)); }
+static HRESULT WINAPI S724_CopyTo(IStorage *p, DWORD c, const IID *ex, SNB x, IStorage *d)
+{ return T724("STG724-copyto", NULL, c, StorageImpl_CopyTo(p, c, ex, x, d)); }
+static HRESULT WINAPI S724_MoveElementTo(IStorage *p, const OLECHAR *n, IStorage *d, const OLECHAR *n2, DWORD f)
+{ return T724("STG724-moveelement", n, f, StorageImpl_MoveElementTo(p, n, d, n2, f)); }
+static HRESULT WINAPI S724_Commit(IStorage *p, DWORD f)
+{ return T724("STG724-commit", NULL, f, StorageImpl_Commit(p, f)); }
+static HRESULT WINAPI S724_IntCommit(IStorage *p, DWORD f)
+{ return T724("STG724-subcommit", NULL, f, StorageInternalImpl_Commit(p, f)); }
+static HRESULT WINAPI S724_Revert(IStorage *p)
+{ return T724("STG724-revert", NULL, 0, StorageImpl_Revert(p)); }
+static HRESULT WINAPI S724_IntRevert(IStorage *p)
+{ return T724("STG724-subrevert", NULL, 0, StorageInternalImpl_Revert(p)); }
+static HRESULT WINAPI S724_EnumElements(IStorage *p, DWORD r1, void *r2, DWORD r3, IEnumSTATSTG **pp)
+{ return T724("STG724-enum", NULL, 0, StorageBaseImpl_EnumElements(p, r1, r2, r3, pp)); }
+static HRESULT WINAPI S724_DestroyElement(IStorage *p, const OLECHAR *n)
+{ return T724("STG724-destroy", n, 0, StorageImpl_DestroyElement(p, n)); }
+static HRESULT WINAPI S724_RenameElement(IStorage *p, const OLECHAR *n, const OLECHAR *n2)
+{ return T724("STG724-rename", n, 0, StorageBaseImpl_RenameElement(p, n, n2)); }
+static HRESULT WINAPI S724_SetElementTimes(IStorage *p, const OLECHAR *n, const FILETIME *a, const FILETIME *b, const FILETIME *c)
+{ return T724("STG724-settimes", n, 0, StorageImpl_SetElementTimes(p, n, a, b, c)); }
+static HRESULT WINAPI S724_SetClass(IStorage *p, REFCLSID c)
+{ return T724("STG724-setclass", NULL, 0, StorageBaseImpl_SetClass(p, c)); }
+static HRESULT WINAPI S724_SetStateBits(IStorage *p, DWORD b, DWORD m)
+{ return T724("STG724-statebits", NULL, b, StorageImpl_SetStateBits(p, b, m)); }
+static HRESULT WINAPI S724_Stat(IStorage *p, STATSTG *s, DWORD f)
+{ return T724("STG724-stat", NULL, f, StorageImpl_Stat(p, s, f)); }
+static HRESULT WINAPI S724_IntStat(IStorage *p, STATSTG *s, DWORD f)
+{ return T724("STG724-substat", NULL, f, StorageBaseImpl_Stat(p, s, f)); }
+
 /*
  * Virtual function table for the IStorage32Impl class.
  */
 static ICOM_VTABLE(IStorage) Storage32Impl_Vtbl =
 {
     ICOM_MSVTABLE_COMPAT_DummyRTTIVALUE
-    StorageBaseImpl_QueryInterface,
+    S724_QueryInterface,
     StorageBaseImpl_AddRef,
     StorageBaseImpl_Release,
-    StorageBaseImpl_CreateStream,
-    StorageBaseImpl_OpenStream,
-    StorageImpl_CreateStorage,
-    StorageBaseImpl_OpenStorage,
-    StorageImpl_CopyTo,
-    StorageImpl_MoveElementTo,
-    StorageImpl_Commit,
-    StorageImpl_Revert,
-    StorageBaseImpl_EnumElements,
-    StorageImpl_DestroyElement,
-    StorageBaseImpl_RenameElement,
-    StorageImpl_SetElementTimes,
-    StorageBaseImpl_SetClass,
-    StorageImpl_SetStateBits,
-    StorageImpl_Stat
+    S724_CreateStream,
+    S724_OpenStream,
+    S724_CreateStorage,
+    S724_OpenStorage,
+    S724_CopyTo,
+    S724_MoveElementTo,
+    S724_Commit,
+    S724_Revert,
+    S724_EnumElements,
+    S724_DestroyElement,
+    S724_RenameElement,
+    S724_SetElementTimes,
+    S724_SetClass,
+    S724_SetStateBits,
+    S724_Stat
 };
 
 /*
@@ -189,24 +250,24 @@ static ICOM_VTABLE(IStorage) Storage32Impl_Vtbl =
 static ICOM_VTABLE(IStorage) Storage32InternalImpl_Vtbl =
   {
     ICOM_MSVTABLE_COMPAT_DummyRTTIVALUE
-    StorageBaseImpl_QueryInterface,
+    S724_QueryInterface,
     StorageBaseImpl_AddRef,
     StorageBaseImpl_Release,
-    StorageBaseImpl_CreateStream,
-    StorageBaseImpl_OpenStream,
-    StorageImpl_CreateStorage,
-    StorageBaseImpl_OpenStorage,
-    StorageImpl_CopyTo,
-    StorageImpl_MoveElementTo,
-    StorageInternalImpl_Commit,
-    StorageInternalImpl_Revert,
-    StorageBaseImpl_EnumElements,
-    StorageImpl_DestroyElement,
-    StorageBaseImpl_RenameElement,
-    StorageImpl_SetElementTimes,
-    StorageBaseImpl_SetClass,
-    StorageImpl_SetStateBits,
-    StorageBaseImpl_Stat
+    S724_CreateStream,
+    S724_OpenStream,
+    S724_CreateStorage,
+    S724_OpenStorage,
+    S724_CopyTo,
+    S724_MoveElementTo,
+    S724_IntCommit,
+    S724_IntRevert,
+    S724_EnumElements,
+    S724_DestroyElement,
+    S724_RenameElement,
+    S724_SetElementTimes,
+    S724_SetClass,
+    S724_SetStateBits,
+    S724_IntStat
 };
 
 /*
@@ -2257,6 +2318,7 @@ HRESULT StorageImpl_Construct(
   {
     ULARGE_INTEGER size;
     BYTE* bigBlockBuffer;
+    BOOL headerOK;
 
     /*
      * Initialize all header variables:
@@ -2279,6 +2341,23 @@ HRESULT StorageImpl_Construct(
 
     StorageImpl_SaveFileHeader(This);
 
+    /* SaveFileHeader has a void interface. Verify a new file-backed
+     * header before continuing into the depot initialization. */
+    if (fileBased)
+    {
+      bigBlockBuffer = StorageImpl_GetROBigBlock(This, (ULONG)-1);
+      headerOK = bigBlockBuffer != NULL &&
+          memcmp(bigBlockBuffer, STORAGE_magic, sizeof(STORAGE_magic)) == 0;
+      if (bigBlockBuffer)
+        StorageImpl_ReleaseBigBlock(This, bigBlockBuffer);
+      if (!headerOK)
+      {
+        BIGBLOCKFILE_Destructor(This->bigBlockFile);
+        if (This->pwcsName) HeapFree(GetProcessHeap(), 0, This->pwcsName);
+        return STG_E_WRITEFAULT;
+      }
+    }
+
     /*
      * Add one block for the big block depot and one block for the properties
      */
@@ -2290,6 +2369,12 @@ HRESULT StorageImpl_Construct(
      * Initialize the big block depot
      */
     bigBlockBuffer = StorageImpl_GetBigBlock(This, 0);
+    if (!bigBlockBuffer)
+    {
+      BIGBLOCKFILE_Destructor(This->bigBlockFile);
+      if (This->pwcsName) HeapFree(GetProcessHeap(), 0, This->pwcsName);
+      return STG_E_WRITEFAULT;
+    }
     memset(bigBlockBuffer, BLOCK_UNUSED, This->bigBlockSize);
     StorageUtl_WriteDWord(bigBlockBuffer, 0, BLOCK_SPECIAL);
     StorageUtl_WriteDWord(bigBlockBuffer, sizeof(ULONG), BLOCK_END_OF_CHAIN);
@@ -2793,7 +2878,7 @@ HRESULT StorageImpl_GetNextBlockInChain(
     if (!depotBuffer)
       return STG_E_READFAULT;
 
-    for (index = 0; index < NUM_BLOCKS_PER_DEPOT_BLOCK; index++)
+    for (index = 0; index < This->bigBlockSize / sizeof(ULONG); index++)
     {
       StorageUtl_ReadDWord(depotBuffer, index*sizeof(ULONG), nextBlockIndex);
       This->blockDepotCached[index] = *nextBlockIndex;
@@ -2922,6 +3007,11 @@ HRESULT StorageImpl_LoadFileHeader(
      * Check for the "magic number" signature and return an error if it is not
      * found.
      */
+    /* 310: diagnostic, first bytes of the header and the sector shift */
+    OdinTraceExt("STG310-hdr", ((DWORD*)headerBigBlock)[0], ((DWORD*)headerBigBlock)[1]);
+    OdinTraceExt("STG310-ver", ((WORD*)headerBigBlock)[0x18/2], ((WORD*)headerBigBlock)[0x1A/2]);
+    OdinTraceExt("STG310-shift", ((WORD*)headerBigBlock)[0x1E/2], ((WORD*)headerBigBlock)[0x20/2]);
+
     if (memcmp(headerBigBlock, STORAGE_oldmagic, sizeof(STORAGE_oldmagic))==0)
     {
       StorageImpl_ReleaseBigBlock(This, headerBigBlock);
@@ -2995,7 +3085,8 @@ HRESULT StorageImpl_LoadFileHeader(
      * Right now, the code is making some assumptions about the size of the
      * blocks, just make sure they are what we're expecting.
      */
-    if (This->bigBlockSize != DEF_BIG_BLOCK_SIZE ||
+    if ((This->bigBlockSize != DEF_BIG_BLOCK_SIZE &&
+         This->bigBlockSize != MAX_BIG_BLOCK_SIZE) ||
 	This->smallBlockSize != DEF_SMALL_BLOCK_SIZE)
     {
 	WARN("Broken OLE storage file\n");
@@ -3008,7 +3099,17 @@ HRESULT StorageImpl_LoadFileHeader(
      * Release the block.
      */
     StorageImpl_ReleaseBigBlock(This, headerBigBlock);
+
+    /* 326: from here on the file is accessed in its own sector size
+       (the header itself was read with the default 512 bytes) */
+    if (hr == S_OK && This->bigBlockSize != DEF_BIG_BLOCK_SIZE)
+    {
+      BIGBLOCKFILE_SetBlockSize(This->bigBlockFile, This->bigBlockSize);
+      OdinTraceExt("STG326-sector", This->bigBlockSize, This->bigBlockDepotCount);
+    }
   }
+  else
+    OdinTraceExt("STG310-nohdr", 0, 0);
 
   return hr;
 }
@@ -3021,7 +3122,7 @@ HRESULT StorageImpl_LoadFileHeader(
 void StorageImpl_SaveFileHeader(
           StorageImpl* This)
 {
-  BYTE   headerBigBlock[BIG_BLOCK_SIZE];
+  BYTE   headerBigBlock[MAX_BIG_BLOCK_SIZE];
   int    index;
   BOOL success;
 
@@ -3038,7 +3139,7 @@ void StorageImpl_SaveFileHeader(
     /*
      * Initialize for all unknown fields.
      */
-    memset(headerBigBlock, 0, BIG_BLOCK_SIZE);
+    memset(headerBigBlock, 0, sizeof(headerBigBlock));
 
     /*
      * Initialize the magic number.
@@ -5410,7 +5511,7 @@ ULARGE_INTEGER SmallBlockChainStream_GetSize(SmallBlockChainStream* This)
 /******************************************************************************
  *    StgCreateDocfile  [OLE32.144]
  */
-HRESULT WINAPI StgCreateDocfile(
+static HRESULT Impl277_StgCreateDocfile(
   LPCOLESTR pwcsName,
   DWORD       grfMode,
   DWORD       reserved,
@@ -5541,7 +5642,7 @@ HRESULT WINAPI StgCreateDocfile(
 /******************************************************************************
  *              StgOpenStorage        [OLE32.148]
  */
-HRESULT WINAPI StgOpenStorage(
+static HRESULT Impl277_StgOpenStorage(
   const OLECHAR *pwcsName,
   IStorage      *pstgPriority,
   DWORD           grfMode,
@@ -5679,6 +5780,23 @@ HRESULT WINAPI StgOpenStorage(
 
 end:
   TRACE("<-- %08lx, IStorage %p\n", hr, ppstgOpen ? *ppstgOpen : NULL);
+  return hr;
+}
+
+
+/* 277: diagnostic wrappers */
+HRESULT WINAPI StgCreateDocfile(LPCOLESTR pwcsName, DWORD grfMode, DWORD reserved, IStorage **ppstgOpen)
+{
+  HRESULT hr = Impl277_StgCreateDocfile(pwcsName, grfMode, reserved, ppstgOpen);
+  OdinTraceExt("STG277-create", (DWORD)hr, grfMode);
+  return hr;
+}
+
+HRESULT WINAPI StgOpenStorage(const OLECHAR *pwcsName, IStorage *pstgPriority, DWORD grfMode,
+                              SNB snbExclude, DWORD reserved, IStorage **ppstgOpen)
+{
+  HRESULT hr = Impl277_StgOpenStorage(pwcsName, pstgPriority, grfMode, snbExclude, reserved, ppstgOpen);
+  OdinTraceExt("STG277-open", (DWORD)hr, grfMode);
   return hr;
 }
 

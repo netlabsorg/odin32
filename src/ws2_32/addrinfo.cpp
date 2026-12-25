@@ -481,4 +481,127 @@ const char * WINAPI inet_ntop(int family, const void *src, char *dst, unsigned i
     return dst;
 }
 
+
+/* Patch 347: Unicode variants (imported by LibreOffice sal3.dll).  Strings
+ * are converted with the ANSI code page and passed to the functions above.
+ * An ADDRINFOW node has the same layout as a_addrinfo except that
+ * ai_canonname points to a WCHAR string; each node is one block, so
+ * FreeAddrInfoW frees exactly like freeaddrinfo. */
+static char *w347_toA(LPCWSTR w)
+{
+    int   n;
+    char *a;
+
+    if (!w) return NULL;
+    n = WideCharToMultiByte(CP_ACP, 0, w, -1, NULL, 0, NULL, NULL);
+    a = (char *)malloc(n > 0 ? n : 1);
+    if (!a) return NULL;
+    if (n <= 0) a[0] = 0;
+    else WideCharToMultiByte(CP_ACP, 0, w, -1, a, n, NULL, NULL);
+    return a;
+}
+
+void WINAPI FreeAddrInfoW(a_addrinfo *ai)
+{
+    freeaddrinfo(ai);
+}
+
+int WINAPI GetAddrInfoW(LPCWSTR node, LPCWSTR service, const a_addrinfo *hints, a_addrinfo **res)
+{
+    char       *an = w347_toA(node), *as = w347_toA(service);
+    a_addrinfo *ra = NULL, *p, *head = NULL, **tail = &head, *w;
+    int         rc, clen;
+
+    if ((node && !an) || (service && !as)) {
+        free(an); free(as);
+        WSASetLastError(A_WSA_NOT_ENOUGH_MEM);
+        return A_WSA_NOT_ENOUGH_MEM;
+    }
+    if (res) *res = NULL;
+    rc = getaddrinfo(an, as, hints, &ra);
+    free(an); free(as);
+    if (rc != 0) return rc;
+    for (p = ra; p; p = p->ai_next) {
+        clen = p->ai_canonname ? MultiByteToWideChar(CP_ACP, 0, p->ai_canonname, -1, NULL, 0) : 0;
+        w = (a_addrinfo *)malloc(sizeof(a_addrinfo) + sizeof(a_sockaddr_in) + clen * sizeof(WCHAR));
+        if (!w) {
+            freeaddrinfo(ra);
+            freeaddrinfo(head);
+            WSASetLastError(A_WSA_NOT_ENOUGH_MEM);
+            return A_WSA_NOT_ENOUGH_MEM;
+        }
+        *w = *p;
+        w->ai_next = NULL;
+        w->ai_addr = (a_sockaddr_in *)(w + 1);
+        memcpy(w->ai_addr, p->ai_addr, sizeof(a_sockaddr_in));
+        w->ai_addrlen = sizeof(a_sockaddr_in);
+        w->ai_canonname = NULL;
+        if (clen) {
+            w->ai_canonname = (char *)(w->ai_addr + 1);
+            MultiByteToWideChar(CP_ACP, 0, p->ai_canonname, -1, (LPWSTR)w->ai_canonname, clen);
+        }
+        *tail = w;
+        tail = &w->ai_next;
+    }
+    freeaddrinfo(ra);
+    if (res) *res = head;
+    else freeaddrinfo(head);
+    return 0;
+}
+
+int WINAPI GetNameInfoW(const a_sockaddr_in *sa, int salen, LPWSTR host, DWORD hostlen,
+                        LPWSTR serv, DWORD servlen, int flags)
+{
+    char ahost[1025], aserv[64];
+    int  rc;
+
+    rc = getnameinfo(sa, salen, host ? ahost : NULL, host ? sizeof(ahost) : 0,
+                     serv ? aserv : NULL, serv ? sizeof(aserv) : 0, flags);
+    if (rc != 0) return rc;
+    if (host && hostlen) {
+        if (!MultiByteToWideChar(CP_ACP, 0, ahost, -1, host, hostlen)) {
+            WSASetLastError(A_WSAEFAULT);
+            return A_WSAEFAULT;
+        }
+    }
+    if (serv && servlen) {
+        if (!MultiByteToWideChar(CP_ACP, 0, aserv, -1, serv, servlen)) {
+            WSASetLastError(A_WSAEFAULT);
+            return A_WSAEFAULT;
+        }
+    }
+    return 0;
+}
+
+int WINAPI InetPtonW(int family, LPCWSTR src, void *dst)
+{
+    char a[64];
+
+    if (!src || !dst) {
+        WSASetLastError(A_WSAEFAULT);
+        return -1;
+    }
+    if (!WideCharToMultiByte(CP_ACP, 0, src, -1, a, sizeof(a), NULL, NULL))
+        return 0;           /* too long: not a valid address */
+    return inet_pton(family, a, dst);
+}
+
+LPCWSTR WINAPI InetNtopW(int family, const void *src, LPWSTR dst, unsigned int size)
+{
+    char a[64];
+
+    if (!src || !dst) {
+        WSASetLastError(A_WSAEFAULT);
+        return NULL;
+    }
+    if (!inet_ntop(family, src, a, sizeof(a)))
+        return NULL;
+    if ((unsigned int)lstrlenA(a) + 1 > size) {
+        WSASetLastError(A_WSAEINVAL);
+        return NULL;
+    }
+    MultiByteToWideChar(CP_ACP, 0, a, -1, dst, size);
+    return dst;
+}
+
 } // extern "C"

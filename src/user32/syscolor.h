@@ -20,6 +20,10 @@ COLORREF WIN32API GetOS2Color(int nIndex);
 
 extern void SYSCOLOR_Init(int fOverride = -1);
 extern void SYSCOLOR_Save(void);
+//patch 743: read the colours of OS/2 again; TRUE: at least one is different now
+extern BOOL SYSCOLOR_Refresh(void);
+//the brush a system brush of an earlier colour has to be replaced with
+extern HBRUSH SYSCOLOR_CurrentBrush(HBRUSH hBrush);
 
 extern INT SYSCOLOR_GetLastColor(VOID);
 extern INT SYSCOLOR_GetNumColors(VOID);

@@ -29,6 +29,7 @@
 #include "pidl.h"
 
 #include "shell32_main.h"
+#include "shellicon.h"
 #include "undocshell.h"
 #include "shlobj.h"
 #include "shlguid.h"
@@ -221,19 +222,61 @@ DWORD WINAPI SHGetFileInfoA(LPCSTR path,DWORD dwFileAttributes,
 	if (SUCCEEDED(hr) && (flags & SHGFI_ICONLOCATION ))
 	{
 	  UINT uDummy,uFlags;
+
+	  if (flags & SHGFI_USEFILEATTRIBUTES)
+	  {
+	    /* patch 646: only the kind of the object is asked for, it need not exist: there is no pidl
+	     * and no parent folder here (psfParent is NULL). Inno Setup asks for the icon of a folder
+	     * this way (c:\directory, FILE_ATTRIBUTE_DIRECTORY) and died. Same choice as in folders.c. */
+	    char sClass[MAX_PATH], sIcon[MAX_PATH];
+	    DWORD dwNr = 0;
+
+	    if (dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+	    {
+	      if (!HCR_GetDefaultIcon("Folder", sIcon, MAX_PATH, &dwNr))
+	      {
+	        strcpy(sIcon, "shell32.dll");
+	        dwNr = (flags & SHGFI_OPENICON) ? SHLICON_FOLDER_OPEN : SHLICON_FOLDER_CLOSED;
+	      }
+	    }
+	    else
+	    {
+	      lstrcpynA(sClass, PathFindExtensionA(path), MAX_PATH);
+	      if (sClass[0] && HCR_MapTypeToValue(sClass, sClass, MAX_PATH, TRUE)
+	          && HCR_GetDefaultIcon(sClass, sIcon, MAX_PATH, &dwNr))
+	      {
+	        if (!strcmp("%1", sIcon))            /* icon is in the file */
+	        {
+	          lstrcpynA(sIcon, path, MAX_PATH);
+	          dwNr = 0;
+	        }
+	      }
+	      else
+	      {
+	        strcpy(sIcon, "shell32.dll");         /* default icon */
+	        dwNr = 0;
+	      }
+	    }
+	    strcpy(psfi->szDisplayName, sIcon);
+	    psfi->iIcon = (int)dwNr;
+	  }
+	  else
+	  {
 	  hr = IShellFolder_GetUIObjectOf(psfParent, 0, 1, &pidlLast, &IID_IExtractIconA, &uDummy, (LPVOID*)&pei);
 
 	  if (SUCCEEDED(hr))
 	  {
 	    hr = IExtractIconA_GetIconLocation(pei, (flags & SHGFI_OPENICON)? GIL_OPENICON : 0,szLoaction, MAX_PATH, &iIndex, &uFlags);
-	    /* FIXME what to do with the index? */
-
 	    if(uFlags != GIL_NOTFILENAME)
+	    {
 	      strcpy (psfi->szDisplayName, szLoaction);
+	      psfi->iIcon = iIndex;
+	    }
 	    else
 	      ret = FALSE;
 
 	    IExtractIconA_Release(pei);
+	  }
 	  }
 	}
 
@@ -338,7 +381,14 @@ DWORD WINAPI SHGetFileInfoW(LPCWSTR path,DWORD dwFileAttributes,
     WideCharToMultiByte(CP_ACP, 0, psfi->szTypeName, -1, temppsfi.szTypeName,
                         sizeof(temppsfi.szTypeName), NULL, NULL);
 
+	temppsfi.dwAttributes = psfi->dwAttributes;     /* input with SHGFI_ATTR_SPECIFIED */
+
 	ret = SHGetFileInfoA(temppath, dwFileAttributes, &temppsfi, sizeof(temppsfi), flags);
+
+	/* patch 646: these three never got back to the caller */
+	psfi->iIcon = temppsfi.iIcon;
+	if (flags & SHGFI_ICON)       psfi->hIcon = temppsfi.hIcon;
+	if (flags & SHGFI_ATTRIBUTES) psfi->dwAttributes = temppsfi.dwAttributes;
 
     MultiByteToWideChar(CP_ACP, 0, temppsfi.szTypeName, -1,
                         psfi->szTypeName,

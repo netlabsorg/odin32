@@ -251,8 +251,8 @@ EXPORTS
      GetAclInformation          = "_GetAclInformation@16"            @117
 ;    GetAuditedPermissionsFromAclA				@118
 ;    GetAuditedPermissionsFromAclW				@119
-;    GetCurrentHwProfileA					@120
-;    GetCurrentHwProfileW					@121
+     GetCurrentHwProfileA       = "_GetCurrentHwProfileA@4"          @120
+     GetCurrentHwProfileW       = "_GetCurrentHwProfileW@4"          @121
 ;    GetEffectiveRightsFromAclA					@122
 ;    GetEffectiveRightsFromAclW					@123
 ;    GetExplicitEntriesFromAclA					@124
@@ -303,6 +303,7 @@ EXPORTS
      ImpersonateLoggedOnUser    = "_ImpersonateLoggedOnUser@4"       @169
      ImpersonateNamedPipeClient  = "_ImpersonateNamedPipeClient@4"   @170
      ImpersonateSelf            = "_ImpersonateSelf@4"               @171
+     ImpersonateAnonymousToken  = "_ImpersonateAnonymousToken@4"     @600
      InitializeAcl              = "_InitializeAcl@12"                @172
      InitializeSecurityDescriptor  = "_InitializeSecurityDescriptor@8" @173
      InitializeSid              = "_InitializeSid@12"                @174
@@ -450,6 +451,8 @@ EXPORTS
     CheckTokenMembership   = "_CheckTokenMembership@12"         @423
     CryptContextAddRef     = "_CryptContextAddRef@12"           @424
     RegDeleteTreeW         = "_RegDeleteTreeW@8"                @425
+    RegDeleteKeyExW        = "_RegDeleteKeyExW@16"              @601
+    RegDeleteKeyExA        = "_RegDeleteKeyExA@16"              @602
 
     A_SHAFinal             = "_A_SHAFinal@8"                    @500
     A_SHAInit              = "_A_SHAInit@4"                     @501
@@ -493,3 +496,8 @@ EXPORTS
     BuildSecurityDescriptorA             = "_BuildSecurityDescriptorA@36" @537
     ConvertStringSecurityDescriptorToSecurityDescriptorW = "_ConvertStringSecurityDescriptorToSecurityDescriptorW@16" @538
     BuildExplicitAccessWithNameW         = "_BuildExplicitAccessWithNameW@20" @539
+    ConvertStringSidToSidA = "_ConvertStringSidToSidA@8"        @603
+    RegisterTraceGuidsA                  = "_RegisterTraceGuidsA@32" @604
+    GetTraceEnableLevel                  = "_GetTraceEnableLevel@8" @605
+    GetTraceEnableFlags                  = "_GetTraceEnableFlags@8" @540
+    QueryServiceStatusEx             = "_QueryServiceStatusEx@20" @541

@@ -52,12 +52,12 @@ static struct _Locals
  * Author    : Patrick Haller [Tue, 1999/06/01 09:00]
  *****************************************************************************/
 
-BOOL WIN32API IsHungAppWindow(HWND  hwnd,
-                              ULONG ulDummy)
+//Patch 700: one parameter only. With two Odin took 4 bytes too many off the stack; Java (Eclipse, SWT) then
+//jumped to the first parameter of its own function and ended with exit code 1.
+BOOL WIN32API IsHungAppWindow(HWND  hwnd)
 {
-  dprintf (("USER32: IsHungAppWindow(%08xh,%08xh) not implemented.\n",
-            hwnd,
-            ulDummy));
+  dprintf (("USER32: IsHungAppWindow(%08xh) not implemented.\n",
+            hwnd));
 
   return(FALSE);
 }

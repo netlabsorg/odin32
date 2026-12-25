@@ -35,6 +35,7 @@
 #include "win32wfake.h"
 #include "win32dlg.h"
 #include "win32wdesktop.h"
+#include "win32wndhandle.h"
 #include "pmwindow.h"
 #include "oslibwin.h"
 #include "oslibutil.h"
@@ -69,6 +70,30 @@
 #define DBG_LOCALLOG    DBG_pmwindow
 #include "dbglocal.h"
 
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+HMODULE WIN32API GetModuleHandleA(LPCSTR); /* 324: not in win32api.h */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
+
 
 /* V71: the dialog owner/snapshot lives in window.cpp. */
 extern int word95_v71_preserve_max(HWND hwnd);
@@ -77,23 +102,31 @@ extern int word95_v71_preserve_max(HWND hwnd);
  * Keep the normal PM frame behavior for all other applications. */
 static int word95_v65_opus(Win32BaseWindow *wnd)
 {
-    char exe[260], klass[96];
-    const char *name;
-    if (!wnd || !GetModuleFileNameA(NULL, exe, sizeof(exe))) return 0;
-    name = strrchr(exe, '\\');
-    if (!name) name = strrchr(exe, '/');
-    if (lstrcmpiA(name ? name + 1 : exe, "WINWORD.EXE")) return 0;
+    char klass[96];
+    if (!wnd || !w95IsWord()) return 0;     //cached module name check
     klass[0] = 0;
     if (!(wnd->getWindowClass() && wnd->getWindowClass()->getClassName(klass, sizeof(klass)))) return 0;
     return lstrcmpiA(klass, "OpusApp") == 0;
 }
+/* 428: limit the new PM exception to Chromium's top-level window class.
+ * Do not change genuine native SWP_RESTORE or SWP_MINIMIZE requests. */
+static BOOL chrome428Frame(Win32BaseWindow *wnd)
+{
+    char klass[96];
+    if(!wnd || (wnd->getStyle() & WS_CHILD_W) || !wnd->getWindowClass()) return FALSE;
+    klass[0]=0;
+    if(!wnd->getWindowClass()->getClassName(klass,sizeof(klass))) return FALSE;
+    return lstrcmpiA(klass,"Chrome_WidgetWin_1")==0 ||
+           lstrcmpiA(klass,"Chrome_WidgetWin_0")==0;
+}
+
 static void word95_v65_pmtrace(const char *event, Win32BaseWindow *wnd,
                                ULONG pmFlags, int bypass)
 {
     FILE *f;
     if (!word95_v65_opus(wnd)) return;
-    f = fopen("Z:\\WORD95_TEST.LOG", "a");
-    if (!f) f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+    f = w95open("Z:\\WORD95_TEST.LOG");
+    if (!f) f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
     if (!f) return;
     fprintf(f, "V66 PM %s hwnd=%08lX flags=%08lX style=%08lX old=%08lX bypass=%d\n",
             event, (unsigned long)wnd->getWindowHandle(),
@@ -163,6 +196,58 @@ static BOOL  PMDragValidate(PDRAGINFO pDragInfo);
 static void  QueryPMMenuBitmaps();
 
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" BOOL UlwRepaintCached(ULONG hwnd);
+//******************************************************************************
+// Did the program validate a window while it handled our WM_PAINT?
+// (BeginPaint, ValidateRect/ValidateRgn; see dc.cpp). Small table keyed by the
+// Win32 window handle, guarded by a spinlock (several GUI threads).
+//******************************************************************************
+#define PAINTTRACK_SLOTS 32
+static volatile int paintTrackLock = 0;
+static ULONG paintTrackHwnd[PAINTTRACK_SLOTS];
+static int   paintTrackCnt[PAINTTRACK_SLOTS];      //nesting count
+static BOOL  paintTrackDone[PAINTTRACK_SLOTS];
+
+static void paintTrackAcquire() { while(__sync_lock_test_and_set(&paintTrackLock, 1)) DosSleep(0); }
+static void paintTrackRelease() { __sync_lock_release(&paintTrackLock); }
+
+extern "C" void OdinPaintTrackBegin(ULONG hwnd)
+{
+    int i, free = -1;
+    paintTrackAcquire();
+    for(i = 0; i < PAINTTRACK_SLOTS; i++) {
+        if(paintTrackHwnd[i] == hwnd) { paintTrackCnt[i]++; paintTrackDone[i] = FALSE; paintTrackRelease(); return; }
+        if(!paintTrackHwnd[i] && free < 0) free = i;
+    }
+    if(free >= 0) { paintTrackHwnd[free] = hwnd; paintTrackCnt[free] = 1; paintTrackDone[free] = FALSE; }
+    paintTrackRelease();
+}
+
+extern "C" BOOL OdinPaintTrackEnd(ULONG hwnd)
+{
+    int i;
+    BOOL done = FALSE;
+    paintTrackAcquire();
+    for(i = 0; i < PAINTTRACK_SLOTS; i++) {
+        if(paintTrackHwnd[i] == hwnd) {
+            done = paintTrackDone[i];
+            if(--paintTrackCnt[i] <= 0) paintTrackHwnd[i] = 0;
+            break;
+        }
+    }
+    paintTrackRelease();
+    return done;
+}
+
+extern "C" void OdinPaintTrackValidated(ULONG hwnd)
+{
+    int i;
+    paintTrackAcquire();
+    for(i = 0; i < PAINTTRACK_SLOTS; i++) {
+        if(paintTrackHwnd[i] == hwnd) { paintTrackDone[i] = TRUE; break; }
+    }
+    paintTrackRelease();
+}
 MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2);
 MRESULT EXPENTRY Win32CDWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2);
 MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2);
@@ -574,6 +659,7 @@ MRESULT EXPENTRY Win32CDWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 // Win32 window message handler
 // The PM window procedure for our client window class (non frame)
 //******************************************************************************
+extern "C" { extern volatile ULONG g_odinPaintEpoch599; }   /* 599: window.cpp */
 MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 {
  Win32BaseWindow *win32wnd;
@@ -671,6 +757,9 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         return rc;
     }
 
+    /* 599: the window may have lost its contents on the screen */
+    if(msg == WM_PAINT || msg == WM_SHOW || msg == WM_SIZE || msg == WM_VRNENABLED || msg == WM_VRNDISABLED ||
+       msg == WM_WINDOWPOSCHANGED || msg == WM_MINMAXFRAME) g_odinPaintEpoch599++;
     switch( msg )
     {
     //OS/2 msgs
@@ -704,6 +793,7 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 
     case WM_QUIT:
         dprintf(("OS2: WM_QUIT %x", hwnd));
+        OdinTraceExt("CLS205-wmquit", (DWORD)hwnd, 0);
         win32wnd->MsgQuit();
         break;
 
@@ -837,7 +927,15 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         //NOTE: This is not a good solution, but a proper fix is more difficult
         //      with the current window mess
         dprintf(("WIN32APP_DDRAWFULLSCREEN %x (%d,%d)", win32wnd->getWindowHandle(), mp1, mp2));
-        SetWindowPos(win32wnd->getWindowHandle(), HWND_TOP_W, 0, 0, (DWORD)mp1, (DWORD)mp2, 0);
+        /* ODIN_HLCENTER06_PM */
+        if(getenv("ODIN_HL_CENTER")) {
+            int hx = ((int)ScreenWidth - 640) / 2;
+            int hy = ((int)ScreenHeight - 480) / 2;
+            OdinTraceExt("HL06-pm-center", ((DWORD)(WORD)hx << 16) | (WORD)hy,
+                         ((DWORD)640 << 16) | 480);
+            SetWindowPos(win32wnd->getWindowHandle(), HWND_TOP_W, hx, hy, 640, 480, 0);
+        } else
+            SetWindowPos(win32wnd->getWindowHandle(), HWND_TOP_W, 0, 0, (DWORD)mp1, (DWORD)mp2, 0);
         ShowWindow(win32wnd->getWindowHandle(), SW_SHOW_W);
         break;
 
@@ -912,6 +1010,15 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
             RELEASE_WNDOBJ(win32wnd);
             win32wnd = Win32BaseWindow::GetWindowFromHandle(pWinMsg->hwnd);
         }
+        { /* 322 (diagnostic): where button-downs go and who holds capture/activation */
+            static int cnt322 = 0;
+            if((msg == WM_BUTTON1DOWN || msg == WM_BUTTON2DOWN) && cnt322 < 300) {
+                cnt322++;
+                OdinTraceExt("BTN322-down", (DWORD)hwnd, win32wnd ? (DWORD)win32wnd->getWindowHandle() : 0);
+                OdinTraceExt("BTN322-cap", (DWORD)WinQueryCapture(HWND_DESKTOP), (DWORD)WinQueryActiveWindow(HWND_DESKTOP));
+                OdinTraceExt("BTN322-focus", (DWORD)WinQueryFocus(HWND_DESKTOP), (DWORD)GetCapture());
+            }
+        }
         if(win32wnd)
         {
             dprintf(("Mouse click: %x, msg: %x, mp1: %x, mp2: %x",
@@ -969,6 +1076,12 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 
     case WM_CHAR:
         dprintf(("OS2: WM_CHAR %x %x %x, %x %x msg: %x focus wnd %x", win32wnd->getWindowHandle(), mp1, mp2, pWinMsg->wParam, pWinMsg->lParam, pWinMsg->message, WinQueryFocus(HWND_DESKTOP)));
+        {
+        //TranslateMessage already queued the WM_CHAR for this key stroke: do not
+        //send a second one below (Chromium showed every character twice).
+        //Sampled before the key down is handled; the window procedure may
+        //remove the queued WM_CHAR with PeekMessage.
+        BOOL fCharQueued = teb->o.odin.fTranslated;
         win32wnd->MsgChar(pWinMsg);
         /*
          * now, we need to send WM_CHAR message
@@ -979,7 +1092,7 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         /* sending only after WINWM_KEYDOWN */
         /* checking for alphanum chars and number. did I miss something?
          */
-        if (WINWM_KEYDOWN == pWinMsg->message &&
+        if (!fCharQueued && WINWM_KEYDOWN == pWinMsg->message &&
             (((SHORT1FROMMP(mp1) & KC_CHAR) &&
               !(SHORT1FROMMP(mp1) & KC_VIRTUALKEY)) || (SHORT1FROMMP(mp1) & KC_DEADKEY)) ||
             (SHORT1FROMMP(mp2) == 0x20) //special case for space
@@ -1017,6 +1130,7 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 
             win32wnd->MsgChar(&extramsg);
             goto RunDefWndProc;
+        }
         }
         break;
 
@@ -1071,14 +1185,32 @@ MRESULT EXPENTRY Win32WindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
         if(rc && win32wnd->IsWindowCreated() && (rectl.xLeft != rectl.xRight &&
            rectl.yBottom != rectl.yTop) && !IsIconic(win32wnd->GetTopParent()))
         {
-                win32wnd->DispatchMsgA(pWinMsg);
-                if(WinQueryUpdateRect(hwnd, NULL) == TRUE)
-                {//the application didn't validate the update region; Windows
-                 //will only send a WM_PAINT once until another part of the
-                 //window is invalidated. Unfortunately PM keeps on sending
-                 //WM_PAINT messages until we validate the update region.
+                ULONG hwndW32 = (ULONG)win32wnd->getWindowHandle();
+                BOOL fValidated;
 
-                    win32wnd->saveAndValidateUpdateRegion();
+                //layered window (Chromium): put the last UpdateLayeredWindow image back
+                //into the invalid area first, PM keeps no image of what a popup covered
+                if(win32wnd->getExStyle() & 0x00080000 /*WS_EX_LAYERED*/)
+                    UlwRepaintCached(hwndW32);
+                OdinPaintTrackBegin(hwndW32);
+                win32wnd->DispatchMsgA(pWinMsg);
+                fValidated = OdinPaintTrackEnd(hwndW32);
+                if(WinQueryUpdateRect(hwnd, NULL) == TRUE)
+                {
+                    if(fValidated) {
+                        //The application did validate (BeginPaint/ValidateRgn) and then
+                        //invalidated (part of) the window again while painting, e.g.
+                        //Paint Shop Pro 6 draws its image in tiles and invalidates the
+                        //rest for the next WM_PAINT. Windows sends another WM_PAINT
+                        //for that, so keep the update region for PM.
+                    }
+                    else {
+                    //the application didn't validate the update region; Windows
+                    //will only send a WM_PAINT once until another part of the
+                    //window is invalidated. Unfortunately PM keeps on sending
+                    //WM_PAINT messages until we validate the update region.
+                        win32wnd->saveAndValidateUpdateRegion();
+                    }
                 }
         }
         else    goto RunDefWndProc;
@@ -1412,6 +1544,43 @@ RunDefWndProc:
     return WinDefWindowProc( hwnd, msg, mp1, mp2 );
 } /* End of Win32WindowProc */
 //******************************************************************************
+//Patch 742: title bar sizes changed while the program runs. The new values are
+//read when the first frame hears about it; the work follows in a posted message
+//for each window, so it is done by the thread that owns the window and the
+//sender (KSM) does not have to wait. mp1 = number of the change; a message that
+//was overtaken by a newer change is ignored.
+//******************************************************************************
+#define WIN32APP_NEWCAPTION742  (WIN32APP_POSTMSG-5)    //must be smaller than WIN32APP_POSTMSG
+
+static volatile ULONG captionChange742 = 0;
+
+//Patch 743: the same way for new system colours
+#define WIN32APP_NEWCOLORS743   (WIN32APP_POSTMSG-6)
+
+static volatile ULONG colorChange743 = 0;
+
+static void PostToFrames742(ULONG msg, ULONG number, BOOL fCaption)
+{
+    HWND hwndWin = WNDHANDLE_MAGIC_HIGHWORD;
+
+    for(int i=0;i<MAX_WINDOW_HANDLES;i++,hwndWin++)
+    {
+        Win32BaseWindow *wnd = Win32BaseWindow::GetWindowFromHandle(hwndWin);
+        if(!wnd) continue;
+
+        DWORD dwStyle = wnd->getStyle();
+        BOOL  fWanted = !wnd->IsWindowDestroyed() && wnd->getOS2FrameWindowHandle();
+
+        //MDI windows are children, but have a title bar too
+        if(fCaption) fWanted = fWanted && ((dwStyle & WS_CAPTION_W) == WS_CAPTION_W);
+        else         fWanted = fWanted && !(dwStyle & WS_CHILD_W);
+
+        HWND hwndFrame = wnd->getOS2FrameWindowHandle();
+        RELEASE_WNDOBJ(wnd);
+        if(fWanted) WinPostMsg(hwndFrame, msg, (MPARAM)number, 0);
+    }
+}
+//******************************************************************************
 //******************************************************************************
 MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
 {
@@ -1435,6 +1604,19 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
     // BEGIN NOTE-------------->>>>>> If this is changed, also change Win32WindowProc!! <<<<<<<<<<<-------------------- BEGIN
     teb = GetThreadTEB();
     win32wnd = Win32BaseWindow::GetWindowFromOS2FrameHandle(hwnd);
+
+    //patch 742: also while the thread waits; PM still handles the message itself
+    if(msg == WM_UPDATEFRAME && teb && win32wnd && OSLibRefreshCaptionSizes()) {
+        ULONG number = ++captionChange742;
+        OdinTraceExt("KSM742-newsize", number, GetSystemMetrics(SM_CYCAPTION_W));
+        PostToFrames742(WIN32APP_NEWCAPTION742, number, TRUE);
+    }
+    //patch 743: each main window gets this from PM; only the first one finds new colours
+    if(msg == WM_SYSCOLORCHANGE && teb && win32wnd && SYSCOLOR_Refresh()) {
+        ULONG number = ++colorChange743;
+        OdinTraceExt("COL743-newcolors", number, GetOS2Color(PMSYSCLR_BUTTONMIDDLE));
+        PostToFrames742(WIN32APP_NEWCOLORS743, number, FALSE);
+    }
 
     // do some sanity checking here:
     // - we need to have a TEB handle
@@ -1492,8 +1674,8 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
             win32wnd->getWindowClass()->getClassName(v65klass, sizeof(v65klass));
         if (!strncmp(v65klass, "bosa_sdm_", 9)) {
             if (msg == WM_QUERYFOCUSCHAIN) w95_v66_focuschain = 1;
-            FILE *v65f = fopen("Z:\\WORD95_TEST.LOG", "a");
-            if (!v65f) v65f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+            FILE *v65f = w95open("Z:\\WORD95_TEST.LOG");
+            if (!v65f) v65f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
             if (v65f) {
                 fprintf(v65f, "V66 PMFRAME ENTER pmhwnd=%08lX winhwnd=%08lX pmmsg=%04lX mp1=%08lX mp2=%08lX winmsg=%04lX winwp=%08lX winlp=%08lX\n",
                     (unsigned long)hwnd, (unsigned long)win32wnd->getWindowHandle(),
@@ -1506,6 +1688,9 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
         }
     }
 
+    /* 599: the window may have lost its contents on the screen */
+    if(msg == WM_PAINT || msg == WM_SHOW || msg == WM_SIZE || msg == WM_VRNENABLED || msg == WM_VRNDISABLED ||
+       msg == WM_WINDOWPOSCHANGED || msg == WM_MINMAXFRAME) g_odinPaintEpoch599++;
     switch( msg )
     {
     case WM_CREATE:
@@ -1521,6 +1706,26 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
         OSLibWinDestroyWindow(hwnd);
         break;
 //hack end
+
+    case WIN32APP_NEWCOLORS743:
+        if((ULONG)mp1 == colorChange743 && win32wnd->IsWindowCreated())
+        {
+            HWND hwndWin = win32wnd->getWindowHandle();
+
+            SendMessageA(hwndWin, WM_SYSCOLORCHANGE_W, 0, 0);
+            RedrawWindow(hwndWin, NULL, 0, RDW_INVALIDATE_W | RDW_ERASE_W | RDW_FRAME_W | RDW_ALLCHILDREN_W);
+        }
+        break;
+
+    case WIN32APP_NEWCAPTION742:
+        //a minimized window is laid out when it is restored
+        if((ULONG)mp1 == captionChange742 && win32wnd->IsWindowCreated() &&
+           !(win32wnd->getStyle() & WS_MINIMIZE_W))
+        {
+            SetWindowPos(win32wnd->getWindowHandle(), 0, 0, 0, 0, 0, SWP_NOMOVE_W | SWP_NOSIZE_W |
+                         SWP_NOZORDER_W | SWP_NOOWNERZORDER_W | SWP_NOACTIVATE_W | SWP_FRAMECHANGED_W);
+        }
+        break;
 
 #ifdef DEBUG
     case WM_CLOSE:
@@ -1658,8 +1863,14 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
             rc = (MRESULT)0;
             break;
         }
-        if(pswp->fl & (SWP_MAXIMIZE | SWP_RESTORE | SWP_MINIMIZE | SWP_SIZE))
+        if(pswp->fl & (SWP_MAXIMIZE | SWP_RESTORE | SWP_MINIMIZE | SWP_SIZE)) {
+            if (chrome428Frame(win32wnd)) {
+                OdinTraceExt("UI428-ADJUST", (DWORD)win32wnd->getWindowHandle(), pswp->fl);
+                OdinTraceExt("UI429-ADJUST-STYLE", (DWORD)win32wnd->getWindowHandle(), win32wnd->getStyle());
+                OdinTraceExt("UI429-ADJUST-SIZE", (DWORD)pswp->cx, (DWORD)pswp->cy);
+            }
             word95_v65_pmtrace("ADJUSTPOS", win32wnd, pswp->fl, 0);
+        }
 
         if(win32wnd->IsParentChanging()) {
             rc = 0;
@@ -1718,7 +1929,39 @@ MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM m
         if(!win32wnd->CanReceiveSizeMsgs())
             break;
 
-        WinQueryWindowPos(hwnd, &swpOld);
+        /* 429: PM can send plain MOVE|SIZE for a Chromium frame which is
+         * still logically maximized. Do not shrink it to a normal-size
+         * rectangle during a non-state-changing transaction. The real
+         * restore path clears WS_MAXIMIZE or carries SWP_RESTORE; both
+         * are excluded, as is ShowWindow's active min/max transition.
+         * Match only the saved normal rectangle size (small frame-border
+         * tolerance), allowing unrelated work-area or resolution changes.
+         * Preserve unrelated SWP flags and allow maximized growth. */
+        const BOOL haveOld429=WinQueryWindowPos(hwnd, &swpOld);
+        if(!haveOld429) goto RunDefFrameWndProc;
+        WINDOWPLACEMENT saved429;
+        if(chrome428Frame(win32wnd) &&
+           (win32wnd->getStyle() & WS_MAXIMIZE_W) &&
+           !(win32wnd->getStyle() & WS_MINIMIZE_W) &&
+           !win32wnd->IsMixMaxStateChanging() &&
+           (pswp->fl & SWP_SIZE) &&
+           !(pswp->fl & (SWP_RESTORE | SWP_MAXIMIZE | SWP_MINIMIZE)) &&
+           swpOld.cx > 0 && swpOld.cy > 0 &&
+           pswp->cx > 0 && pswp->cy > 0 &&
+           (pswp->cx < swpOld.cx || pswp->cy < swpOld.cy) &&
+           win32wnd->GetWindowPlacement(&saved429) &&
+           saved429.rcNormalPosition.right > saved429.rcNormalPosition.left &&
+           saved429.rcNormalPosition.bottom > saved429.rcNormalPosition.top &&
+           abs(pswp->cx-(saved429.rcNormalPosition.right-saved429.rcNormalPosition.left)) <= 16 &&
+           abs(pswp->cy-(saved429.rcNormalPosition.bottom-saved429.rcNormalPosition.top)) <= 16) {
+            OdinTraceExt("UI429-MAX-GUARD", (DWORD)win32wnd->getWindowHandle(), pswp->fl);
+            OdinTraceExt("UI429-MAX-OLD", (DWORD)swpOld.cx, (DWORD)swpOld.cy);
+            pswp->x=swpOld.x; pswp->y=swpOld.y;
+            pswp->cx=swpOld.cx; pswp->cy=swpOld.cy;
+            pswp->fl &= ~(SWP_MOVE | SWP_SIZE);
+            /* Let the normal PM path handle activation/z-order. */
+            if(!pswp->fl) { rc=0; break; }
+        }
         if(pswp->fl & (SWP_MOVE | SWP_SIZE)) {
             if (win32wnd->isChild()) {
                 if(win32wnd->getParent()) {
@@ -2248,6 +2491,16 @@ PosChangedEnd:
             WinQueryWindowProcess(hwnd, &pidThis, NULL);
             WinQueryWindowProcess(hwndFocusChange, &pidPartner, &tidPartner);
 
+            {
+                static int cnt = 0;
+                if(cnt++ < 200) {
+                    OdinTraceExt("UI-pmactivate", (DWORD)win32wnd->getWindowHandle(), SHORT1FROMMP(mp1));
+                    OdinTraceExt("UI-pmactivate-partner", (DWORD)hwndFocusChange, ((DWORD)pidPartner << 16) | (pidThis & 0xFFFF));
+                    /* 322 (diagnostic): Word stops taking clicks/keys after losing activation */
+                    OdinTraceExt("ACT322-cap", (DWORD)WinQueryCapture(HWND_DESKTOP), (DWORD)WinQueryActiveWindow(HWND_DESKTOP));
+                    OdinTraceExt("ACT322-focus", (DWORD)WinQueryFocus(HWND_DESKTOP), (DWORD)WinQuerySysModalWindow(HWND_DESKTOP));
+                }
+            }
             if(pidThis != pidPartner) {
                 //Gain or lose activation to window in other process
                 //must send WM_ACTIVATEAPP to top-level windows
@@ -2416,7 +2669,13 @@ PosChangedEnd:
              * If the Word owner is ALREADY maximized, that can undo its
              * logical maximized state when a modal Office frame activates.
              * Do not alter any other application's or nonmaximized path. */
-            if (word95_v65_opus(win32wnd) &&
+            if (chrome428Frame(win32wnd) &&
+                (win32wnd->getStyle() & WS_MAXIMIZE_W) &&
+                !(win32wnd->getStyle() & WS_MINIMIZE_W) &&
+                !(swp->fl & (SWP_RESTORE | SWP_MINIMIZE))) {
+                OdinTraceExt("UI428-MAXKEEP", (DWORD)win32wnd->getWindowHandle(), swp->fl);
+            }
+            else if (word95_v65_opus(win32wnd) &&
                 (win32wnd->getStyle() & WS_MAXIMIZE_W)) {
                 word95_v65_pmtrace("KEEP_MAX_ON_PURE_MAXIMIZE", win32wnd,
                                   swp->fl, 1);
@@ -2435,6 +2694,8 @@ PosChangedEnd:
         else
         if ((swp->fl & SWP_RESTORE) == SWP_RESTORE)
         {
+            if (chrome428Frame(win32wnd))
+                OdinTraceExt("UI428-NATIVE-RESTORE", (DWORD)win32wnd->getWindowHandle(), win32wnd->getStyle());
             word95_v65_pmtrace("NATIVE_RESTORE", win32wnd, swp->fl, 0);
             win32wnd->setStyle(win32wnd->getStyle() & ~(WS_MINIMIZE_W | WS_MAXIMIZE_W));
         }
@@ -2532,8 +2793,8 @@ RunDefFrameWndProc:
      * the candidate returned by the frame's original procedure. */
     if (w95_v66_focuschain) {
         MRESULT w95_result = pfnFrameWndProc(hwnd, msg, mp1, mp2);
-        FILE *w95f = fopen("Z:\\WORD95_TEST.LOG", "a");
-        if (!w95f) w95f = fopen("C:\\ODIN95\\WORD95_TEST.LOG", "a");
+        FILE *w95f = w95open("Z:\\WORD95_TEST.LOG");
+        if (!w95f) w95f = w95open("C:\\ODIN95\\WORD95_TEST.LOG");
         if (w95f) {
             fprintf(w95f, "V66 FOCUSCHAIN RETURN frame=%08lX command=%04lX queryParent=%08lX resultPM=%08lX\n",
                     (unsigned long)hwnd, (unsigned long)SHORT1FROMMP(mp1),

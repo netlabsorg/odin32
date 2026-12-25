@@ -74,4 +74,11 @@ shell32_LIBS        = \
     $(PATH_STAGE_LIB)/shlwapi.lib \
     $(PATH_STAGE_LIB)/ntdll.lib
 
+PROGRAMS           += msilnch
+msilnch_TEMPLATE    = OdinApp
+msilnch_SOURCES     = msilnch.cpp msilnch.def
+msilnch_LIBS        = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib
+
 include $(FILE_KBUILD_SUB_FOOTER)

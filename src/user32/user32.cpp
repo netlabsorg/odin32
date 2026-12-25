@@ -347,8 +347,134 @@ BOOL WIN32API UnionRect( PRECT lprcDst, const RECT *lprcSrc1, const RECT *lprcSr
  * Author    : Patrick Haller [Tue, 1999/10/20 21:24]
  *****************************************************************************/
 
+//******************************************************************************
+// "Restart Windows" under Odin: setups (Corel, InstallShield, ...) call
+// ExitWindowsEx to finish an installation after a restart. OS/2 keeps running;
+// instead Odin does what Windows 9x does while it starts up again:
+//   1. the [rename] section of WININIT.INI (files that were in use): DEST=SOURCE,
+//      NUL=SOURCE deletes SOURCE; the file is then renamed to WININIT.BAK
+//   2. the RunOnce entries (HKLM, then HKCU) are removed and started
+// and the calling program ends, as it would at a real restart.
+// ODIN_REAL_SHUTDOWN=1 brings back the old question about shutting down OS/2.
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+static void virtRebootWininit(void)
+{
+    char ini[MAX_PATH + 16], bak[MAX_PATH + 16];
+    char *sect, *p;
+    DWORD n;
+
+    n = GetWindowsDirectoryA(ini, MAX_PATH);
+    if(n == 0 || n >= MAX_PATH) return;
+    if(ini[n - 1] != '\\') strcat(ini, "\\");
+    strcpy(bak, ini);
+    strcat(ini, "WININIT.INI");
+    strcat(bak, "WININIT.BAK");
+    if(GetFileAttributesA(ini) == 0xFFFFFFFF) return;
+
+    sect = (char *)malloc(32768);
+    if(!sect) return;
+    n = GetPrivateProfileSectionA("rename", sect, 32768, ini);
+    for(p = sect; n && *p; p += strlen(p) + 1)
+    {
+        char dest[MAX_PATH], *src = strchr(p, '=');
+        BOOL ok;
+        if(!src || src == p || (size_t)(src - p) >= sizeof(dest)) continue;
+        memcpy(dest, p, src - p);
+        dest[src - p] = 0;
+        src++;
+        if(!lstrcmpiA(dest, "NUL")) {
+            SetFileAttributesA(src, FILE_ATTRIBUTE_NORMAL);
+            ok = DeleteFileA(src);
+            OdinTraceExt("REBOOT-delete", ok, GetLastError());
+            dprintf(("virtual reboot: delete %s -> %d", src, ok));
+        }
+        else {
+            if(GetFileAttributesA(dest) != 0xFFFFFFFF) {
+                SetFileAttributesA(dest, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileA(dest);
+            }
+            ok = MoveFileA(src, dest);
+            if(!ok && CopyFileA(src, dest, FALSE)) {
+                DeleteFileA(src);
+                ok = TRUE;
+            }
+            OdinTraceExt("REBOOT-rename", ok, GetLastError());
+            dprintf(("virtual reboot: %s -> %s: %d", src, dest, ok));
+        }
+    }
+    free(sect);
+    DeleteFileA(bak);
+    MoveFileA(ini, bak);
+}
+
+// registry (advapi32); the Win32 registry headers do not mix with os2win.h
+extern "C" {
+LONG WIN32API RegOpenKeyExA(HKEY, LPCSTR, DWORD, DWORD, HKEY *);
+LONG WIN32API RegEnumValueA(HKEY, DWORD, LPSTR, LPDWORD, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+LONG WIN32API RegDeleteValueA(HKEY, LPCSTR);
+LONG WIN32API RegCloseKey(HKEY);
+}
+#define VR_HKLM      ((HKEY)0x80000002)
+#define VR_HKCU      ((HKEY)0x80000001)
+#define VR_KEY_ALL   0x000F003F
+
+static int virtRebootRunOnce(HKEY root)
+{
+    HKEY  hk;
+    char  name[260], cmd[1024];
+    int   started = 0;
+
+    if(RegOpenKeyExA(root, "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", 0,
+                     VR_KEY_ALL, &hk) != 0)
+        return 0;
+    for(;;)
+    {
+        DWORD nlen = sizeof(name), clen = sizeof(cmd) - 1, type = 0;
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        BOOL ok;
+
+        if(RegEnumValueA(hk, 0, name, &nlen, NULL, &type, (LPBYTE)cmd, &clen) != 0)
+            break;
+        cmd[clen] = 0;
+        RegDeleteValueA(hk, name);          // RunOnce: removed before it runs
+        if(type != REG_SZ && type != REG_EXPAND_SZ) continue;
+        if(type == REG_EXPAND_SZ) {
+            char tmp[1024];
+            if(ExpandEnvironmentStringsA(cmd, tmp, sizeof(tmp)) && strlen(tmp) < sizeof(cmd))
+                strcpy(cmd, tmp);
+        }
+        if(!cmd[0]) continue;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        OdinTraceExt("REBOOT-runonce", ok, GetLastError());
+        dprintf(("virtual reboot: RunOnce %s = %s -> %d", name, cmd, ok));
+        if(ok) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            started++;
+        }
+    }
+    RegCloseKey(hk);
+    return started;
+}
+
 BOOL WIN32API ExitWindowsEx(UINT uFlags, DWORD dwReserved)
 {
+  if(!getenv("ODIN_REAL_SHUTDOWN"))
+  {
+    OdinTraceExt("REBOOT-virtual", uFlags, 0);
+    virtRebootWininit();
+    virtRebootRunOnce(VR_HKLM);
+    virtRebootRunOnce(VR_HKCU);
+    // the program would be ended by the restart: end it now
+    ExitProcess(0);
+    return TRUE;
+  }
+
   int rc = MessageBoxA(HWND_DESKTOP,
                        "Are you sure you want to shutdown the OS/2 system?",
                        "Shutdown ...",
@@ -405,6 +531,32 @@ VOID WIN32API SetLastErrorEx(DWORD dwErrCode, DWORD dwType)
   SetLastError(dwErrCode);
 }
 
+//******************************************************************************
+// UI scale in percent for high resolution screens (same rule as in gdi32,
+// which reports LOGPIXELS = 96 * scale / 100): environment ODIN_SCALE=100..400
+// (dx -scale 150), otherwise 100 % (patch 632: no longer from the screen
+// height). Scales the system fonts (menus,
+// captions, status bars, message boxes) and the bars Odin draws itself.
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+int OdinUIScale(void)
+{
+    static int scale = 0;
+    if(!scale)
+    {
+        char *env = getenv("ODIN_SCALE");
+        int   s = (env && *env) ? atoi(env) : 0;
+        if(s < 100 || s > 400) s = 100;
+        scale = s;
+        OdinTraceExt("USR-uiscale", scale, ScreenHeight);
+    }
+    return scale;
+}
+int OdinUIScaleValue(int v)
+{
+    return (v * OdinUIScale() + 50) / 100;
+}
+
 /* Accessibility Functions */
 
 static int WIN32API GetSystemMetrics_Impl(int nIndex)
@@ -430,7 +582,10 @@ static int WIN32API GetSystemMetrics_Impl(int nIndex)
 
     case SM_CYCAPTION:
         if(fOS2Look) {
-             rc = OSLibWinQuerySysValue(SVOS_CYTITLEBAR);
+             LONG ksmHeight;
+             if(OSLibQueryKSMCaption(&ksmHeight, NULL, NULL))   //patch 736
+                  rc = ksmHeight;
+             else rc = OSLibWinQuerySysValue(SVOS_CYTITLEBAR);
         }
         else rc = 19;
         break;
@@ -456,7 +611,7 @@ static int WIN32API GetSystemMetrics_Impl(int nIndex)
 
     case SM_CXSIZE:
     case SM_CYSIZE:
-        rc = GetSystemMetrics(SM_CYCAPTION)-2;
+        rc = GetSystemMetrics_Impl(SM_CYCAPTION)-2;
         break;
 
     case SM_CXFRAME:
@@ -548,11 +703,16 @@ static int WIN32API GetSystemMetrics_Impl(int nIndex)
         rc = 0;     //normal boot
         break;
     case SM_CXDRAG:     //nr of pixels before drag becomes a real one
-        rc = 2;
-        break;
     case SM_CYDRAG:
-        rc = 2;
+    {
+        //Patch 547: 4 like Windows (was 2), more with an UI scale set by dx -scale.
+        //Chromium marks the address on a click only if the mouse moved less.
+        char *env = getenv("ODIN_SCALE");
+        int   s   = (env && *env) ? atoi(env) : 100;
+        if(s < 100 || s > 400) s = 100;
+        rc = (4 * s + 50) / 100;
         break;
+    }
     case SM_SHOWSOUNDS: //show instead of play sound
         rc = FALSE;
         break;
@@ -626,6 +786,29 @@ static int  dwScreenSaveTimeout = 180;
 static BOOL fScreenSaveActive   = FALSE;
 static int  fDragFullWindows    = -1;
 //******************************************************************************
+//Patch 634: gdi32 draws the text of LibreOffice with smooth edges (gdi32/aatext634.cpp). LibreOffice asks
+//here whether it may use them; without an answer it takes hard edges. Only for LibreOffice.
+static BOOL isLibreOffice634(void)
+{
+    static int is = -1;
+    if(is < 0) {
+        static const char bin[] = "\\soffice.bin";
+        char exe[300];
+        int  n = (int)GetModuleFileNameA(NULL, exe, sizeof(exe) - 1), l = sizeof(bin) - 1;
+        is = 0;
+        if(n > l && n < (int)sizeof(exe)) {
+            const char *e = getenv("ODIN_AATEXT");
+            is = !(e && *e == '0');
+            for(int i = 0; i < l && is; i++) {
+                char c = exe[n - l + i];
+                if(c >= 'A' && c <= 'Z') c += 32;
+                if(c != bin[i]) is = 0;
+            }
+        }
+    }
+    return is;
+}
+
 BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni)
 {
  BOOL rc = TRUE;
@@ -745,6 +928,18 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
 
         break;
 
+    //patch 634: smooth text, grey levels (no colour fringes)
+    case SPI_GETFONTSMOOTHING:
+    case 0x200A:    //SPI_GETFONTSMOOTHINGTYPE
+    case 0x200C:    //SPI_GETFONTSMOOTHINGCONTRAST
+        if(!isLibreOffice634() || !pvParam) {
+            rc = FALSE;
+            break;
+        }
+        //contrast: the gamma aatext634.cpp uses, so that LibreOffice takes out the right one
+        *(UINT *)pvParam = uiAction == SPI_GETFONTSMOOTHING ? TRUE : uiAction == 0x200A ? 1 /*standard*/ : 2300;
+        break;
+
     case SPI_SETDRAGFULLWINDOWS:
         fDragFullWindows = uiParam;
         break;
@@ -768,10 +963,13 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
 
             SystemParametersInfoA(SPI_GETICONTITLELOGFONT, 0, (LPVOID)&(lpnm->lfCaptionFont),0);
             lpnm->lfCaptionFont.lfWeight = FW_BOLD;
+            //the caption is not scaled (PM frame), so neither is its font
+            lpnm->lfCaptionFont.lfHeight = -GetProfileIntA("Desktop","IconTitleSize", 12);
             lpnm->iCaptionWidth    = GetSystemMetrics(SM_CXSIZE);
             lpnm->iCaptionHeight   = GetSystemMetrics(SM_CYSIZE);
 
             SystemParametersInfoA(SPI_GETICONTITLELOGFONT, 0, (LPVOID)&(lpnm->lfSmCaptionFont),0);
+            lpnm->lfSmCaptionFont.lfHeight = -GetProfileIntA("Desktop","IconTitleSize", 12);
             lpnm->iSmCaptionWidth  = GetSystemMetrics(SM_CXSMSIZE);
             lpnm->iSmCaptionHeight = GetSystemMetrics(SM_CYSMSIZE);
 
@@ -800,7 +998,7 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
                         // driver as the font height. This will take font size settings
                         // such as small, medium and large fonts into account
                         //SvL: Must be negative
-                        lpLogFont->lfHeight = -CapsCharHeight;
+                        lpLogFont->lfHeight = -OdinUIScaleValue(CapsCharHeight);
                     }
                     else fFound = FALSE;
                 }
@@ -809,7 +1007,7 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
                                       lpLogFont->lfFaceName, LF_FACESIZE);
                     lpLogFont->lfWeight = FW_BOLD;
                     // AH 2001-12-26 take graphics driver font size setting
-                    lpLogFont->lfHeight = -GetProfileIntA("Desktop","MenuFontSize", CapsCharHeight);
+                    lpLogFont->lfHeight = -OdinUIScaleValue(GetProfileIntA("Desktop","MenuFontSize", CapsCharHeight));
                 }
                 lpLogFont->lfWidth = 0;
                 lpLogFont->lfEscapement = lpLogFont->lfOrientation = 0;
@@ -818,7 +1016,7 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
                 GetProfileStringA("Desktop", "MenuFont", "MS Sans Serif",
                                   lpLogFont->lfFaceName, LF_FACESIZE);
                 lpLogFont->lfWeight = FW_NORMAL;
-                lpLogFont->lfHeight = -GetProfileIntA("Desktop","MenuFontSize", 13);
+                lpLogFont->lfHeight = -OdinUIScaleValue(GetProfileIntA("Desktop","MenuFontSize", 13));
                 lpLogFont->lfWidth = 0;
                 lpLogFont->lfEscapement = lpLogFont->lfOrientation = 0;
             }
@@ -879,7 +1077,7 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
 
         /* from now on we always have an alias for MS Sans Serif */
         strcpy(lpLogFont->lfFaceName, "MS Sans Serif");
-        lpLogFont->lfHeight = -GetProfileIntA("Desktop","IconTitleSize", /*8*/12); //CB: 8 is too small
+        lpLogFont->lfHeight = -OdinUIScaleValue(GetProfileIntA("Desktop","IconTitleSize", /*8*/12)); //CB: 8 is too small
         lpLogFont->lfWidth = 0;
         lpLogFont->lfEscapement = lpLogFont->lfOrientation = 0;
         lpLogFont->lfWeight = FW_NORMAL;
@@ -905,8 +1103,25 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
 
     case SPI_GETWHEELSCROLLLINES:
         //nr of lines scrolled when the mouse wheel is rotated
+        //Patch 460: 3 like the Windows default. With 1, Chromium (and every other
+        //Win32 program) scrolled only a third of the normal distance per notch.
+        //Patch 544, 610: ODIN_WHEELLINES=1..200 (was 30) scrolls more or less per notch
         if(pvParam) {
-            *(UINT *)pvParam = 1;
+            static UINT lines544 = 0;
+            if(!lines544) {
+                USHORT sel = RestoreOS2FS();
+                char *env = getenv("ODIN_WHEELLINES");
+                UINT  n   = env ? atoi(env) : 0;
+                SetFS(sel);
+                lines544 = (n >= 1 && n <= 200) ? n : 3;
+            }
+            *(UINT *)pvParam = lines544;
+        }
+        break;
+
+    case 0x006C: //SPI_GETWHEELSCROLLCHARS (Vista+), Windows default 3
+        if(pvParam) {
+            *(UINT *)pvParam = 3;
         }
         break;
 
@@ -923,6 +1138,13 @@ BOOL WIN32API SystemParametersInfoA(UINT uiAction, UINT uiParam, PVOID pvParam, 
 //******************************************************************************
 //TODO: Check for more options that have different structs for Unicode!!!!
 //******************************************************************************
+extern "C" char szOdinTTUIFont[32];      // initterm.cpp
+static void OdinUseTTUIFont(LPLOGFONTW lf)
+{
+    if(szOdinTTUIFont[0])
+        MultiByteToWideChar(CP_ACP, 0, szOdinTTUIFont, -1, lf->lfFaceName, LF_FACESIZE);
+}
+
 BOOL WIN32API SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni)
 {
  BOOL rc = TRUE;
@@ -985,7 +1207,8 @@ BOOL WIN32API SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, 
 
         /* from now on we always have an alias for MS Sans Serif */
         lstrcpyW(lpLogFont->lfFaceName, (LPCWSTR)L"MS Sans Serif");
-        lpLogFont->lfHeight = -GetProfileIntA("Desktop","IconTitleSize", /*8*/12); //CB: 8 is too small
+        OdinUseTTUIFont(lpLogFont);
+        lpLogFont->lfHeight = -OdinUIScaleValue(GetProfileIntA("Desktop","IconTitleSize", /*8*/12)); //CB: 8 is too small
         lpLogFont->lfWidth = 0;
         lpLogFont->lfEscapement = lpLogFont->lfOrientation = 0;
         lpLogFont->lfWeight = FW_NORMAL;
@@ -1024,6 +1247,13 @@ BOOL WIN32API SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, 
         ConvertFontAW(&clientMetricsA.lfMenuFont, &clientMetricsW->lfMenuFont);
         ConvertFontAW(&clientMetricsA.lfStatusFont, &clientMetricsW->lfStatusFont);
         ConvertFontAW(&clientMetricsA.lfMessageFont, &clientMetricsW->lfMessageFont);
+        // Win32 programs that render with DirectWrite (Chromium) need a TrueType
+        // family here; OS/2's own drawing keeps using the A version
+        OdinUseTTUIFont(&clientMetricsW->lfCaptionFont);
+        OdinUseTTUIFont(&clientMetricsW->lfSmCaptionFont);
+        OdinUseTTUIFont(&clientMetricsW->lfMenuFont);
+        OdinUseTTUIFont(&clientMetricsW->lfStatusFont);
+        OdinUseTTUIFont(&clientMetricsW->lfMessageFont);
         break;
     }
     dprintf(("USER32:  SystemParametersInfoW %d, returned %d\n", uiAction, rc));
@@ -2258,10 +2488,27 @@ int WIN32API __attribute__((noinline)) GetSystemMetrics(int nIndex)
     int  rc = GetSystemMetrics_Impl(nIndex);
     LONG gw, gh;
 
+    switch(nIndex) {
+    case SM_CXVSCROLL:  case SM_CYHSCROLL:
+    case SM_CYVSCROLL:  case SM_CXHSCROLL:
+    case SM_CYVTHUMB:   case SM_CXHTHUMB:
+    //the caption keeps its size: the frame is a PM frame, a higher Win32
+    //caption left an unpainted band above the menu
+    case SM_CYMENU:
+    case SM_CXMENUSIZE: case SM_CYMENUSIZE:
+    case SM_CXMENUCHECK: case SM_CYMENUCHECK:
+    //small captions are drawn by the programs (floating toolbars of Office) with
+    //a font that follows the scale, the text was cut off (patch 733). The frames
+    //of Odin use FRAME_CYSMCAPTION.
+    case SM_CYSMCAPTION: case SM_CXSMSIZE: case SM_CYSMSIZE:
+        rc = OdinUIScaleValue(rc);
+        break;
+    }
+
     if((nIndex == SM_CXSCREEN || nIndex == SM_CYSCREEN ||
         nIndex == SM_CXFULLSCREEN || nIndex == SM_CYFULLSCREEN ||
         nIndex == 78 /*SM_CXVIRTUALSCREEN*/ || nIndex == 79 /*SM_CYVIRTUALSCREEN*/) &&
-       DDGetGameSize(0, &gw, &gh) && DD_CALLER_IS_APP())
+       DDGetGameSize(0, &gw, &gh) && DD_CALLER_IS_APP() && !getenv("ODIN_HL_DESKTOP_TEST"))
     {
         rc = (nIndex == SM_CXSCREEN || nIndex == SM_CXFULLSCREEN || nIndex == 78) ? gw : gh;
     }
@@ -2276,3 +2523,5 @@ int WIN32API __attribute__((noinline)) GetSystemMetrics(int nIndex)
     }
     return rc;
 }
+
+/* ODIN_HL_DESKTOP_TEST_03 */

@@ -453,18 +453,20 @@ void AsyncSelectNotifyEvent(PASYNCTHREADPARM pThreadParm, ULONG event, ULONG soc
     if (pThreadParm->u.asyncselect.mode == WSA_SELECT_HEVENT)
     {
         dprintf(("AsyncSelectNotifyEvent: SEM, socket: 0x%x, HEVENT: 0x%x, event: %s (0x%x)", pThreadParm->u.asyncselect.s, pThreadParm->notifyHandle, pszEvent, event));
-        // set the event bit in the mask
-        pThreadParm->u.asyncselect.lLastEvent |= event;
-        // set the error code for the right value
-        // for this, we first have to find out which bit field to write to
-        char slot = 0;
+        // the error code goes to the slot of the event's bit number (FD_READ_BIT = 0,
+        // FD_CONNECT_BIT = 4, ...). It was written one slot too high: a failed connect
+        // looked like a successful one (Chromium then failed in the TLS handshake)
+        int slot = 0;
         ULONG eventValue = event;
-        while (eventValue > 0)
+        while (eventValue > 1)
         {
             slot++;
             eventValue = eventValue >> 1;
         }
-        pThreadParm->u.asyncselect.iErrorCode[slot] = socket_error;
+        if (slot < FD_MAX_EVENTS)
+            pThreadParm->u.asyncselect.iErrorCode[slot] = socket_error;
+        // set the event bit in the mask (after the error code: the reader takes both)
+        __sync_fetch_and_or((volatile LONG *)&pThreadParm->u.asyncselect.lLastEvent, (LONG)event);
         // now post the semaphore so that the client can check the event
         SetEvent(pThreadParm->notifyHandle);
     }
@@ -474,196 +476,342 @@ void AsyncSelectNotifyEvent(PASYNCTHREADPARM pThreadParm, ULONG event, ULONG soc
     }
 }
 //******************************************************************************
-#define  nr(i) 		((i != -1) ? 1 : 0)
-#define  ready(i)       ((i != -1) && (sockets[i] != -1))
-//NOTE: Must execute RemoveFromQueue before returning
-//******************************************************************************
-void ASYNCCNV WSAsyncSelectThreadProc(void *pparm)
+/*
+ * WSAAsyncSelect / WSAEventSelect: ONE thread watches all sockets.
+ *
+ * Before, every registered socket got its own thread blocked in select() without a
+ * timeout (Chromium: 40+ of them after a few pages). Changing a socket's event mask,
+ * or every recv/send (which re-enable FD_READ/FD_WRITE), did so_cancel() on the
+ * socket to get its thread out of select. so_cancel() also breaks every other
+ * blocking call on that socket, e.g. the select of the helper thread that completes
+ * an overlapped WSASend: the write failed and the TLS handshake with it
+ * ("handshake failed ... net_error -100", "site not reachable"). And threads
+ * blocked in the TCP/IP driver kept PE.EXE alive after the program had ended.
+ *
+ * Now one poller thread selects on all sockets at once. Changes wake it through a
+ * byte sent to a loopback UDP socket it also selects on (no so_cancel at all). The
+ * per-socket logic is the old one (AsyncSelectProcess).
+ */
+#define POLL_MAXS   500
+
+static volatile int   pollStarted  = 0;
+static int            pollWakeSock = -1;
+static struct sockaddr_in pollWakeAddr;
+static volatile ULONG pollGen      = 0;
+static volatile int   pollInSelect = 0;
+
+static ULONG pollNow(void)
 {
- PASYNCTHREADPARM pThreadParm = (PASYNCTHREADPARM)pparm;
- SOCKET           sockets[3];
- SOCKET           s = pThreadParm->u.asyncselect.s;
- int       	  noread, nowrite, noexcpt, state, sockoptlen, sockoptval;
- int              tmp, i, lEventsPending, ret, bytesread;
+    ULONG ms = 0;
+    DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &ms, sizeof(ms));
+    return ms;
+}
 
-   while(TRUE)
-   {
-asyncloopstart:
-	i      = 0;
-	noread = nowrite = noexcpt = -1;
+void AsyncSelectWake(void)
+{
+    if(pollWakeSock >= 0) {
+        char c = 0;
+        sendto(pollWakeSock, &c, 1, 0, (struct sockaddr *)&pollWakeAddr, sizeof(pollWakeAddr));
+    }
+}
 
-	//break if user cancelled request
-      	if(pThreadParm->u.asyncselect.lEvents == 0 || pThreadParm->fCancelled) {
-		break;
-      	}
+/* The caller is about to close a socket: make sure the poller is not inside a
+ * select that still uses it (wait at most 100 ms). */
+void AsyncSelectSync(void)
+{
+    ULONG gen, start;
+    if(!pollInSelect) return;
+    gen = pollGen;
+    AsyncSelectWake();
+    start = pollNow();
+    while(pollGen == gen && pollInSelect && pollNow() - start < 100)
+        DosSleep(0);
+}
 
-        lEventsPending = pThreadParm->u.asyncselect.lEventsPending;
-      	//block if no events are pending
-      	if(lEventsPending == 0)
-      	{
-		dprintf2(("WSAsyncSelectThreadProc: waiting for new events"));
-		//wait for events to be enabled
-		pThreadParm->u.asyncselect.asyncSem->wait();
-		//reset event semaphore
-		pThreadParm->u.asyncselect.asyncSem->reset();
-         	continue;
-      	}
+/* One socket: what the old per-socket thread did after its select returned.
+ * rd/wr/ex: ready flags; selerr: error of select for this socket (0 = none).
+ * Called with asyncThreadMutex held. */
+static void AsyncSelectProcess(PASYNCTHREADPARM pThreadParm, int rd, int wr, int ex, int selerr)
+{
+    SOCKET s = pThreadParm->u.asyncselect.s;
+    int    state, tmp, sockoptlen, sockoptval, ret, bytesread;
+    int    lEventsPending = pThreadParm->u.asyncselect.lEventsPending;
 
-	if(lEventsPending & (FD_READ | FD_CLOSE | FD_ACCEPT)) {
-		noread = i++;
-		sockets[noread] = s;
-	}
-	if((lEventsPending & FD_CONNECT) ||
-          ((lEventsPending & FD_WRITE) &&
-           (!(ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp)) & SS_CANTSENDMORE))))
-        {
-		nowrite = i++;
-		sockets[nowrite] = s;
-	}
-	if(lEventsPending & FD_OOB) {
-		noexcpt = i++;
-		sockets[noexcpt] = s;
-	}
-
-        dprintf2(("WSAsyncSelectThreadProc %x rds=%d, wrs=%d, oos =%d, pending = %x", pThreadParm->u.asyncselect.s, noread, nowrite, noexcpt, lEventsPending));
-
-	pThreadParm->fWaitSelect = TRUE;
-	ret = select((int *)sockets, nr(noread), nr(nowrite), nr(noexcpt), -1);
-	pThreadParm->fWaitSelect = FALSE;
-
-	if(ret == SOCKET_ERROR) {
-		int selecterr = sock_errno();
-        	dprintf(("WSAsyncSelectThreadProc %x rds=%d, wrs=%d, oos =%d, pending = %x select returned %x", pThreadParm->u.asyncselect.s, noread, nowrite, noexcpt, lEventsPending, selecterr));
-		if(selecterr && selecterr < SOCBASEERR) {
-			selecterr += SOCBASEERR;
-		}
-		switch(selecterr)
-		{
-		case SOCEINTR:
-////        		state = ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp));
-////			dprintf(("SOCEINTR; state = %x", state));
-			goto asyncloopstart;	//so_cancel/closesocket was called
-
-		case SOCECONNRESET:
-		case SOCEPIPE:
-       			if(lEventsPending & FD_CLOSE)
-			{
-				dprintf(("FD_CLOSE; broken connection"));
-				AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, WSAECONNRESET);
-			}
-
-			//remote connection broken (so can't receive data anymore)
-                        //but can still send
-       			pThreadParm->u.asyncselect.lEventsPending &= ~(FD_READ | FD_ACCEPT);
-			goto asyncloopstart;
-
-		case SOCEINVAL:
-       			if(lEventsPending & FD_CLOSE) {
-				dprintf(("FD_CLOSE; SOCEINVAL"));
-       				AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, selecterr);
-			}
-      			break;
-		default:
-			dprintf(("WSAsyncSelectThreadProc: select SOCKET_ERROR %x", selecterr));
-			break; //something bad happened
-		}
-		break;
-	}
-
-      	if(ready(nowrite))
- 	{
-        	state = ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp));
-
-                //Don't send FD_CONNECT is socket was already connected (accept returns connected socket)
-         	if(!pThreadParm->fConnected && (lEventsPending & FD_CONNECT))
-                {
-	    		if(state & SS_ISCONNECTED) {
-				AsyncSelectNotifyEvent(pThreadParm, FD_CONNECT, NO_ERROR);
-                                pThreadParm->fConnected = TRUE;
-	    		}
-            		else {
-            			sockoptlen = sizeof(int);
-
-            			ret = getsockopt(s, SOL_SOCKET, SO_ERROR,
-                	        		 (char *) &sockoptval, &sockoptlen);
-				//SvL: WSeB returns SOCECONNREFUSED, Warp 4 0x3d
-				if(sockoptval == SOCECONNREFUSED || sockoptval == (SOCECONNREFUSED - SOCBASEERR)) {
-					AsyncSelectNotifyEvent(pThreadParm, FD_CONNECT, WSAECONNREFUSED);
-				}
-            		}
-        	}
-		else
-		if(!(state & SS_CANTSENDMORE) && (lEventsPending & FD_WRITE)) {
-			AsyncSelectNotifyEvent(pThreadParm, FD_WRITE, NO_ERROR);
-		}
+    if(selerr) {
+        if(selerr < SOCBASEERR) selerr += SOCBASEERR;
+        switch(selerr) {
+        case SOCEINTR:
+            return;
+        case SOCECONNRESET:
+        case SOCEPIPE:
+            if(lEventsPending & FD_CLOSE)
+                AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, WSAECONNRESET);
+            pThreadParm->u.asyncselect.lEventsPending &= ~(FD_READ | FD_ACCEPT);
+            return;
+        case SOCEINVAL:
+            if(lEventsPending & FD_CLOSE)
+                AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, selerr);
+            pThreadParm->fCancelled = TRUE;
+            return;
+        default:
+            dprintf(("AsyncSelectProcess %x: select error %d -> stop", s, selerr));
+            pThreadParm->fCancelled = TRUE;
+            return;
         }
-      	if(ready(noread))
-      	{
-         	state = ioctl(s, FIONREAD, (CHAR *) &bytesread, sizeof(bytesread));
-                dprintf2(("state %x, bytesread %d", state, bytesread));
-         	if(state == SOCKET_ERROR)
- 		{
-            		if(lEventsPending & FD_CLOSE)
-			{
-				dprintf(("FD_CLOSE; ioctl; socket error"));
-				AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, NO_ERROR);
-				//remote connection broken (so can't receive data anymore)
-                        	//but can still send
-       				pThreadParm->u.asyncselect.lEventsPending &= ~(FD_READ | FD_ACCEPT);
-				continue;
-			}
-			else {
-				dprintf(("WSAsyncSelectThreadProc: ioctl SOCKET_ERROR!"));
-				break; //todo: correct???
-			}
-		}
-         	if(lEventsPending & FD_ACCEPT)
- 		{
-            		sockoptlen = sizeof(sockoptlen);
+    }
 
-            		ret = getsockopt(s, SOL_SOCKET, SO_OPTIONS,
-                                         (char *) &sockoptval, &sockoptlen);
-		        if(ret == SOCKET_ERROR) {
-				dprintf(("WSAsyncSelectThreadProc: getsockopt SOCKET_ERROR!"));
-               			break;
-			}
-			if((sockoptval & SO_ACCEPTCONN) == SO_ACCEPTCONN) {
-				AsyncSelectNotifyEvent(pThreadParm, FD_ACCEPT, NO_ERROR);
-			}
-		}
-		if((lEventsPending & FD_READ) && bytesread > 0) {
-			AsyncSelectNotifyEvent(pThreadParm, FD_READ, NO_ERROR);
-		}
-       		else
-		if((lEventsPending & FD_CLOSE) && (state == 0 && bytesread == 0))
-                {
-                        state = ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp));
+    if(wr) {
+        state = ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp));
+        //Don't send FD_CONNECT is socket was already connected (accept returns connected socket)
+        if(!pThreadParm->fConnected && (lEventsPending & FD_CONNECT)) {
+            if(state & SS_ISCONNECTED) {
+                AsyncSelectNotifyEvent(pThreadParm, FD_CONNECT, NO_ERROR);
+                pThreadParm->fConnected = TRUE;
+            }
+            else {
+                sockoptlen = sizeof(int);
+                sockoptval = 0;
+                ret = getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&sockoptval, &sockoptlen);
+                if(sockoptval == SOCECONNREFUSED || sockoptval == (SOCECONNREFUSED - SOCBASEERR)) {
+                    AsyncSelectNotifyEvent(pThreadParm, FD_CONNECT, WSAECONNREFUSED);
+                }
+                else if(ret != SOCKET_ERROR && sockoptval != 0) {
+                    //any other failure (timed out, unreachable, reset)
+                    if(sockoptval < SOCBASEERR) sockoptval += SOCBASEERR;
+                    AsyncSelectNotifyEvent(pThreadParm, FD_CONNECT, sockoptval);
+                }
+            }
+        }
+        else
+        if(!(state & SS_CANTSENDMORE) && (lEventsPending & FD_WRITE)) {
+            AsyncSelectNotifyEvent(pThreadParm, FD_WRITE, NO_ERROR);
+        }
+    }
+    if(rd) {
+        bytesread = 0;
+        state = ioctl(s, FIONREAD, (CHAR *) &bytesread, sizeof(bytesread));
+        if(state == SOCKET_ERROR) {
+            if(lEventsPending & FD_CLOSE) {
+                AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, NO_ERROR);
+                //remote connection broken (so can't receive data anymore), but can still send
+                pThreadParm->u.asyncselect.lEventsPending &= ~(FD_READ | FD_ACCEPT);
+                return;
+            }
+            pThreadParm->fCancelled = TRUE;
+            return;
+        }
+        if(lEventsPending & FD_ACCEPT) {
+            sockoptlen = sizeof(sockoptlen);
+            ret = getsockopt(s, SOL_SOCKET, SO_OPTIONS, (char *) &sockoptval, &sockoptlen);
+            if(ret == SOCKET_ERROR) {
+                pThreadParm->fCancelled = TRUE;
+                return;
+            }
+            if((sockoptval & SO_ACCEPTCONN) == SO_ACCEPTCONN) {
+                AsyncSelectNotifyEvent(pThreadParm, FD_ACCEPT, NO_ERROR);
+            }
+        }
+        if((lEventsPending & FD_READ) && bytesread > 0) {
+            AsyncSelectNotifyEvent(pThreadParm, FD_READ, NO_ERROR);
+        }
+        else
+        if((lEventsPending & FD_CLOSE) && (state == 0 && bytesread == 0)) {
+            state = ioctl(s, FIOBSTATUS, (char *)&tmp, sizeof(tmp));
+            //Have to make sure this doesn't generate FD_CLOSE messages when the connection
+            //is just fine (recv executed in another thread when select returns)
+            if(state & (SS_CANTRCVMORE|SS_CANTSENDMORE|SS_ISDISCONNECTING|SS_ISDISCONNECTED)) {
+                AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, NO_ERROR);
+            }
+        }
+    }
+    if(ex) {
+        if(lEventsPending & FD_OOB) {
+            AsyncSelectNotifyEvent(pThreadParm, FD_OOB, NO_ERROR);
+        }
+    }
+}
 
-                        //Have to make sure this doesn't generates FD_CLOSE
-                        //messages when the connection is just fine (recv
-                        //executed in another thread when select returns)
-                        if(state & (SS_CANTRCVMORE|SS_CANTSENDMORE|SS_ISDISCONNECTING|SS_ISDISCONNECTED)) {
-                            dprintf(("FD_CLOSE; state == 0 && bytesread == 0, state = %x", state));
-                            AsyncSelectNotifyEvent(pThreadParm, FD_CLOSE, NO_ERROR);
-                        }
-		}
-	}
-      	if(ready(noexcpt))
-      	{
-		if(lEventsPending & FD_OOB) {
-         		AsyncSelectNotifyEvent(pThreadParm, FD_OOB, NO_ERROR);
-		}
-      	}
-	if((pThreadParm->u.asyncselect.lEventsPending & (FD_ACCEPT|FD_CLOSE|FD_CONNECT)) ==
-            (lEventsPending & (FD_ACCEPT|FD_CLOSE|FD_CONNECT))) {
-		DosSleep(10);
-	}
-   }
-   //remove it first, then delete semaphore object
-   pThreadParm->fActive = FALSE;
-   RemoveFromQueue(pThreadParm);
-   delete pThreadParm->u.asyncselect.asyncSem;
-   pThreadParm->u.asyncselect.asyncSem = 0;
+/* which sets a socket goes into, from its pending events */
+static void AsyncSelectSets(PASYNCTHREADPARM p, int *pr, int *pw, int *pe)
+{
+    int tmp;
+    int pend = p->u.asyncselect.lEventsPending;
+    *pr = (pend & (FD_READ | FD_CLOSE | FD_ACCEPT)) != 0;
+    *pw = (pend & FD_CONNECT) ||
+          ((pend & FD_WRITE) &&
+           !(ioctl(p->u.asyncselect.s, FIOBSTATUS, (char *)&tmp, sizeof(tmp)) & SS_CANTSENDMORE));
+    *pe = (pend & FD_OOB) != 0;
+}
+
+static void ASYNCCNV AsyncSelectPoller(void *unused)
+{
+    static PASYNCTHREADPARM ents[POLL_MAXS];
+    static int    rdi[POLL_MAXS], wri[POLL_MAXS], exi[POLL_MAXS];   /* positions in socks, -1 = not in set */
+    static int    socks[POLL_MAXS * 3 + 1];
+    static ULONG  pend0[POLL_MAXS];
+    static char   wantR[POLL_MAXS], wantW[POLL_MAXS], wantE[POLL_MAXS];
+
+    for(;;) {
+        PASYNCTHREADPARM p, *pp;
+        int   n = 0, nr = 0, nw = 0, ne = 0, i, pos, ret, wakePos = -1, anyQuiet = 0;
+        ULONG now = pollNow(), timeout = 100;   /* safety net if a wake gets lost */
+
+        asyncThreadMutex.enter();
+        /* drop finished registrations (closed, mask 0, cancelled) */
+        pp = AsyncSelectListHead();
+        while(*pp) {
+            p = *pp;
+            if(p->request == ASYNC_SELECT && p->asyncProc == NULL &&
+               (p->fRemoved || p->fCancelled || p->u.asyncselect.lEvents == 0)) {
+                *pp = p->next;
+                p->fActive = FALSE;
+                if(p->u.asyncselect.asyncSem) delete p->u.asyncselect.asyncSem;
+                free(p);
+                continue;
+            }
+            pp = &p->next;
+        }
+        /* the sockets to watch */
+        for(p = *AsyncSelectListHead(); p && n < POLL_MAXS; p = p->next) {
+            if(p->request != ASYNC_SELECT || p->asyncProc != NULL) continue;
+            if(p->u.asyncselect.lEventsPending == 0) continue;
+            if((LONG)(p->dwQuietUntil - now) > 0) {      /* ready but nothing to report: rest a bit */
+                anyQuiet = 1;
+                continue;
+            }
+            ents[n++] = p;
+        }
+        pos = 0;
+        if(pollWakeSock >= 0) { wakePos = pos; socks[pos++] = pollWakeSock; nr++; }
+        for(i = 0; i < n; i++) {
+            int r, w, e;
+            AsyncSelectSets(ents[i], &r, &w, &e);
+            wantR[i] = (char)r; wantW[i] = (char)w; wantE[i] = (char)e;
+            pend0[i] = ents[i]->u.asyncselect.lEventsPending;
+        }
+        /* select wants the read sockets first, then the write ones, then the others */
+        for(i = 0; i < n; i++) {
+            rdi[i] = wantR[i] ? pos : -1;
+            if(wantR[i]) { socks[pos++] = ents[i]->u.asyncselect.s; nr++; }
+        }
+        for(i = 0; i < n; i++) {
+            wri[i] = wantW[i] ? pos : -1;
+            if(wantW[i]) { socks[pos++] = ents[i]->u.asyncselect.s; nw++; }
+        }
+        for(i = 0; i < n; i++) {
+            exi[i] = wantE[i] ? pos : -1;
+            if(wantE[i]) { socks[pos++] = ents[i]->u.asyncselect.s; ne++; }
+        }
+        asyncThreadMutex.leave();
+
+        if(anyQuiet || pollWakeSock < 0) timeout = 10;
+        if(pos == 0) {                      /* nothing to watch and no wake socket */
+            DosSleep(timeout);
+            pollGen++;
+            continue;
+        }
+        pollInSelect = 1;
+        ret = select(socks, nr, nw, ne, timeout);
+        pollInSelect = 0;
+        pollGen++;
+
+        if(ret == SOCKET_ERROR) {
+            int err = sock_errno();
+            if(err && err < SOCBASEERR) err += SOCBASEERR;
+            if(err == SOCEINTR) continue;
+            /* one of the sockets is bad (closed meanwhile?): look at each on its own */
+            asyncThreadMutex.enter();
+            for(i = 0; i < n; i++) {
+                int one[3], k = 0, r = rdi[i] >= 0, w = wri[i] >= 0, e = exi[i] >= 0, rr;
+                if(ents[i]->fRemoved || ents[i]->fCancelled) continue;
+                if(r) one[k++] = ents[i]->u.asyncselect.s;
+                if(w) one[k++] = ents[i]->u.asyncselect.s;
+                if(e) one[k++] = ents[i]->u.asyncselect.s;
+                rr = select(one, r, w, e, 0);
+                if(rr == SOCKET_ERROR) {
+                    int se = sock_errno();
+                    AsyncSelectProcess(ents[i], 0, 0, 0, se ? se : SOCEINVAL);
+                }
+                else if(rr > 0) {
+                    k = 0;
+                    int rd = r && one[k++] != -1;
+                    int wr = w && one[k++] != -1;
+                    int ex = e && one[k++] != -1;
+                    AsyncSelectProcess(ents[i], rd, wr, ex, 0);
+                }
+            }
+            asyncThreadMutex.leave();
+            DosSleep(1);
+            continue;
+        }
+
+        if(wakePos >= 0 && socks[wakePos] != -1) {
+            char buf[64];
+            while(recv(pollWakeSock, buf, sizeof(buf), 0) > 0) ;
+        }
+        if(ret <= 0) continue;
+
+        asyncThreadMutex.enter();
+        now = pollNow();
+        for(i = 0; i < n; i++) {
+            PASYNCTHREADPARM e = ents[i];
+            int rd = rdi[i] >= 0 && socks[rdi[i]] != -1;
+            int wr = wri[i] >= 0 && socks[wri[i]] != -1;
+            int ex = exi[i] >= 0 && socks[exi[i]] != -1;
+            if(!(rd || wr || ex)) continue;
+            if(e->fRemoved || e->fCancelled) continue;
+            AsyncSelectProcess(e, rd, wr, ex, 0);
+            /* ready but nothing reported (e.g. readable while FD_READ is not
+             * re-enabled yet): leave it out for 10 ms instead of spinning */
+            if(e->u.asyncselect.lEventsPending == pend0[i] && e->u.asyncselect.lEventsPending)
+                e->dwQuietUntil = now + 10;
+        }
+        asyncThreadMutex.leave();
+    }
+}
+
+/* does a byte sent to the wake socket arrive? (no loopback interface: it does not,
+ * and every change would wait for the select timeout) */
+static int AsyncSelectWakeTest(int s)
+{
+    char c = 0, buf[16];
+    int  one[1], i;
+    if(sendto(s, &c, 1, 0, (struct sockaddr *)&pollWakeAddr, sizeof(pollWakeAddr)) != 1)
+        return 0;
+    for(i = 0; i < 20; i++) {           /* up to 200 ms */
+        one[0] = s;
+        if(select(one, 1, 0, 0, 10) > 0 && recv(s, buf, sizeof(buf), 0) > 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* start the poller once (with its loopback wake socket) */
+void AsyncSelectStartPoller(void)
+{
+    if(__sync_lock_test_and_set(&pollStarted, 1)) return;
+    {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if(s >= 0) {
+            int len = sizeof(pollWakeAddr), nonblock = 1;
+            memset(&pollWakeAddr, 0, sizeof(pollWakeAddr));
+            pollWakeAddr.sin_family      = AF_INET;
+            pollWakeAddr.sin_addr.s_addr = 0x0100007F;      //127.0.0.1 in network order;
+            pollWakeAddr.sin_port        = 0;
+            if(bind(s, (struct sockaddr *)&pollWakeAddr, sizeof(pollWakeAddr)) == 0 &&
+               getsockname(s, (struct sockaddr *)&pollWakeAddr, &len) == 0 &&
+               ioctl(s, FIONBIO, (char *)&nonblock, sizeof(nonblock)) == 0 &&
+               AsyncSelectWakeTest(s)) {
+                pollWakeSock = s;
+            }
+            else soclose(s);    //no working loopback: the poller looks every 10 ms instead
+        }
+    }
+    {
+        USHORT sel = GetFS();
+        _beginthread(AsyncSelectPoller, NULL, 65536, NULL);
+        SetFS(sel);
+    }
 }
 //******************************************************************************
 //******************************************************************************
@@ -790,7 +938,7 @@ int WSAAsyncSelectWorker(SOCKET s, int mode, DWORD notifyHandle, DWORD notifyDat
    }
    else pThreadParm->fConnected = FALSE;
 
-   if(QueueAsyncJob(WSAsyncSelectThreadProc, pThreadParm) == 0) {
+   if(QueueAsyncSelect(pThreadParm) == 0) {
 	delete pThreadParm->u.asyncselect.asyncSem;
 	free(pThreadParm);
 	dprintf(("WSAAsyncSelect: QueueAsyncJob failure!"));
@@ -806,6 +954,12 @@ int WSAAsyncSelectWorker(SOCKET s, int mode, DWORD notifyHandle, DWORD notifyDat
 int WSAEnumNetworkEventsWorker(SOCKET s, WSAEVENT hEvent, LPWSANETWORKEVENTS lpEvent)
 {
    PASYNCTHREADPARM pThreadInfo;
+
+   // Reset the event first, then take the events: an event that arrives in
+   // between sets it again. The other way round (take, then reset) lost an
+   // event arriving in between for good, and the caller waited forever.
+   if (hEvent)
+      ResetEvent(hEvent);
 
    asyncThreadMutex.enter();
    pThreadInfo = FindAsyncEvent(s);
@@ -825,13 +979,6 @@ int WSAEnumNetworkEventsWorker(SOCKET s, WSAEVENT hEvent, LPWSANETWORKEVENTS lpE
       return SOCKET_ERROR;
    }
    asyncThreadMutex.leave();
-
-   // reset event semaphore if present
-   if (hEvent)
-   {
-//      dprintf(("posting event semaphore 0x%x", hEvent));
-      ResetEvent(hEvent);
-   }
 
    WSASetLastError(NO_ERROR);
    return NO_ERROR;

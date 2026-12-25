@@ -73,6 +73,8 @@
 #include "wine/debug.h"
 #include "parsedt.h"
 
+extern VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);   /* kernel32, 295 */
+
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 WINE_DECLARE_DEBUG_CHANNEL(typelib);
 
@@ -269,6 +271,56 @@ QueryPathOfRegTypeLib(
     if (hr != S_OK)
 		TRACE_(typelib)("%s not found\n", szTypeLibKey);
 
+    /* 319: Windows 2000/XP register stdole (OLE Automation, {00020430-...})
+     * themselves; Office 2000 does not install stdole2.tlb on NT 5 (system file).
+     * Odin ships stdole2.tlb/stdole32.tlb (built from Wine's IDL) in the system
+     * directory: register them on first use. */
+    if (hr != S_OK && IsEqualGUID(guid, &IID_StdOle) && (wMaj == 1 || wMaj == 2))
+    {
+        char szSys[MAX_PATH], szFile319[MAX_PATH], szKey319[120];
+        UINT n = GetSystemDirectoryA(szSys, sizeof(szSys));
+        if (n && n < sizeof(szSys) - 16)
+        {
+            HKEY hk;
+            sprintf(szFile319, "%s\\%s", szSys, wMaj == 2 ? "stdole2.tlb" : "stdole32.tlb");
+            if (GetFileAttributesA(szFile319) != INVALID_FILE_ATTRIBUTES)
+            {
+                sprintf(szKey319, "TypeLib\\{00020430-0000-0000-C000-000000000046}\\%d.0", wMaj);
+                if (RegCreateKeyA(HKEY_CLASSES_ROOT, szKey319, &hk) == ERROR_SUCCESS)
+                {
+                    HKEY hk2;
+                    RegSetValueA(hk, NULL, REG_SZ, "OLE Automation", 14);
+                    if (RegCreateKeyA(hk, "0\\win32", &hk2) == ERROR_SUCCESS)
+                    {
+                        RegSetValueA(hk2, NULL, REG_SZ, szFile319, strlen(szFile319));
+                        RegCloseKey(hk2);
+                    }
+                    if (RegCreateKeyA(hk, "FLAGS", &hk2) == ERROR_SUCCESS)
+                    {
+                        RegSetValueA(hk2, NULL, REG_SZ, "0", 1);
+                        RegCloseKey(hk2);
+                    }
+                    if (RegCreateKeyA(hk, "HELPDIR", &hk2) == ERROR_SUCCESS)
+                    {
+                        RegSetValueA(hk2, NULL, REG_SZ, szSys, strlen(szSys));
+                        RegCloseKey(hk2);
+                    }
+                    RegCloseKey(hk);
+                }
+                {
+                    DWORD len = MultiByteToWideChar(CP_ACP, 0, szFile319, -1, NULL, 0);
+                    BSTR bstrPath = SysAllocStringLen(NULL, len);
+                    MultiByteToWideChar(CP_ACP, 0, szFile319, -1, bstrPath, len);
+                    *path = bstrPath;
+                    hr = S_OK;
+                }
+            }
+            OdinTraceExt("TLB319-stdole", (DWORD)wMaj, (DWORD)hr);
+        }
+    }
+    else if (hr != S_OK)
+        OdinTraceExt("TLB319-miss", guid->Data1, ((DWORD)wMaj << 16) | wMin);
+
     return hr;
 }
 
@@ -369,6 +421,16 @@ HRESULT WINAPI LoadTypeLibEx(
     TRACE("File %s index %d\n", debugstr_w(szPath), index);
 
     res = TLB_ReadTypeLib(szPath, index, (ITypeLib2**)pptLib);
+    {   /* 296: who asks for which typelib (MSI error 1911) */
+        char szT[120];
+        int  n = 0;
+        const WCHAR *w = szFile;
+        szT[n++] = 'T'; szT[n++] = 'L'; szT[n++] = 'B'; szT[n++] = '2'; szT[n++] = '9'; szT[n++] = '6'; szT[n++] = ' ';
+        if(w) { int l = lstrlenW(w); if(l > 100) w += l - 100; }
+        while(w && *w && n < (int)sizeof(szT) - 1) szT[n++] = (char)*w++;
+        szT[n] = 0;
+        OdinTraceExt(szT, (DWORD)index, (DWORD)res);
+    }
 
     if (SUCCEEDED(res))
         switch(regkind)
@@ -2063,6 +2125,189 @@ ITypeInfoImpl * MSFT_DoTypeInfo(
  */
 #define MSFT_SIGNATURE 0x5446534D /* "MSFT" */
 #define SLTG_SIGNATURE 0x47544c53 /* "SLTG" */
+
+
+/* 295: read the TYPELIB resource straight from the PE file in memory.
+ * Odin's loader refuses some files that Windows reads as resource dll
+ * (Office .olb files such as grde50.olb) and did not find the TYPELIB
+ * resource of OLEPRO32.DLL (MSI error 1911). Returns a pointer into pFile
+ * or NULL; *pcb gets the size. */
+static DWORD TLB295_Dw(const BYTE *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((DWORD)p[3] << 24); }
+static WORD  TLB295_W(const BYTE *p)  { return (WORD)(p[0] | (p[1] << 8)); }
+
+static const BYTE *TLB295_Rva(const BYTE *pFile, DWORD cbFile, DWORD sect, int nSect, DWORD rva, DWORD cb)
+{
+    int i;
+    for(i = 0; i < nSect; i++) {
+        const BYTE *s = pFile + sect + i * 40;
+        DWORD va = TLB295_Dw(s + 12), vs = TLB295_Dw(s + 8), raw = TLB295_Dw(s + 16), ptr = TLB295_Dw(s + 20);
+        DWORD len = vs > raw ? vs : raw;
+        if(rva >= va && rva - va < len) {
+            DWORD off = ptr + (rva - va);
+            if(off < ptr || off > cbFile || cb > cbFile - off) return NULL;
+            return pFile + off;
+        }
+    }
+    return NULL;
+}
+
+/* NE resource table: WORD align shift, then TYPEINFO {WORD type, WORD count, DWORD res}
+ * each followed by count NAMEINFO {WORD off, WORD len, WORD flags, WORD id, DWORD res};
+ * type/id with bit 15 set are numbers, else offsets to Pascal strings (table relative). */
+static const BYTE *TLB296_FindTypeLibNE(const BYTE *pFile, DWORD cbFile, DWORD ne, INT index, DWORD *pcb)
+{
+    static const char szType[] = "TYPELIB";
+    DWORD rt, p, off, len, shift, j;
+    WORD  type, count, id, i;
+
+    rt = ne + TLB295_W(pFile + ne + 0x24);
+    if(rt + 2 > cbFile) return NULL;
+    shift = TLB295_W(pFile + rt);
+    if(shift > 16) return NULL;
+    p = rt + 2;
+    for(;;) {
+        if(p + 8 > cbFile) return NULL;
+        type  = TLB295_W(pFile + p);
+        count = TLB295_W(pFile + p + 2);
+        p += 8;
+        if(type == 0) return NULL;
+        if(p + (DWORD)count * 12 > cbFile) return NULL;
+        if(!(type & 0x8000)) {
+            DWORD s = rt + type;
+            BOOL  fMatch = FALSE;
+            if(s < cbFile && pFile[s] == 7 && s + 8 <= cbFile) {
+                for(j = 0; j < 7; j++) {
+                    BYTE c = pFile[s + 1 + j];
+                    if(c >= 'a' && c <= 'z') c -= 'a' - 'A';
+                    if(c != (BYTE)szType[j]) break;
+                }
+                fMatch = (j == 7);
+            }
+            if(fMatch) {
+                for(i = 0; i < count; i++) {
+                    const BYTE *n = pFile + p + i * 12;
+                    id = TLB295_W(n + 6);
+                    if(!(id & 0x8000) || (INT)(id & 0x7fff) != index) continue;
+                    off = (DWORD)TLB295_W(n) << shift;
+                    len = (DWORD)TLB295_W(n + 2) << shift;
+                    if(off >= cbFile) return NULL;
+                    if(len > cbFile - off) len = cbFile - off;
+                    *pcb = len;
+                    return pFile + off;
+                }
+                return NULL;
+            }
+        }
+        p += (DWORD)count * 12;
+    }
+}
+
+static const BYTE *TLB295_FindTypeLib(const BYTE *pFile, DWORD cbFile, INT index, DWORD *pcb)
+{
+    static const char szType[] = "TYPELIB";
+    DWORD nt, opt, sect, rsrcRva, rsrcSize, ent, n, i, j, off;
+    int nSect, nOpt;
+    const BYTE *rsrc, *dir, *e;
+    const BYTE *lvl2 = NULL, *lvl3 = NULL, *data;
+
+    if(cbFile < 0x40 || TLB295_W(pFile) != IMAGE_DOS_SIGNATURE) return NULL;
+    nt = TLB295_Dw(pFile + 0x3c);
+    /* 296: 16 bit resource file (NE), e.g. Office grde50.olb */
+    if(nt < cbFile - 0x40 && TLB295_W(pFile + nt) == 0x454e)                         /* "NE" */
+        return TLB296_FindTypeLibNE(pFile, cbFile, nt, index, pcb);
+    if(nt > cbFile - 24 || TLB295_Dw(pFile + nt) != 0x00004550) return NULL;      /* "PE\0\0" */
+    nSect = TLB295_W(pFile + nt + 6);
+    nOpt  = TLB295_W(pFile + nt + 20);
+    opt   = nt + 24;
+    sect  = opt + nOpt;
+    if(nOpt < 96 + 3 * 8 || opt + nOpt > cbFile || sect + nSect * 40 > cbFile) return NULL;
+    if(TLB295_W(pFile + opt) != 0x10b) return NULL;                                 /* PE32 */
+    rsrcRva  = TLB295_Dw(pFile + opt + 96 + 2 * 8);
+    rsrcSize = TLB295_Dw(pFile + opt + 96 + 2 * 8 + 4);
+    if(!rsrcRva || rsrcSize < 16) return NULL;
+    rsrc = TLB295_Rva(pFile, cbFile, sect, nSect, rsrcRva, 16);
+    if(!rsrc) return NULL;
+    if((DWORD)(rsrc - pFile) + rsrcSize > cbFile) rsrcSize = cbFile - (DWORD)(rsrc - pFile);
+
+    /* level 1: type, named entry "TYPELIB" */
+    dir = rsrc;
+    n = TLB295_W(dir + 12) + TLB295_W(dir + 14);
+    if(16 + n * 8 > rsrcSize) return NULL;
+    for(i = 0; i < n && !lvl2; i++) {
+        e = dir + 16 + i * 8;
+        ent = TLB295_Dw(e);
+        if(!(ent & 0x80000000)) continue;
+        off = ent & 0x7fffffff;
+        if(off + 2 > rsrcSize) continue;
+        if(TLB295_W(rsrc + off) != 7 || off + 2 + 14 > rsrcSize) continue;
+        for(j = 0; j < 7; j++) {
+            WORD c = TLB295_W(rsrc + off + 2 + j * 2);
+            if(c >= 'a' && c <= 'z') c -= 'a' - 'A';
+            if(c != (WORD)szType[j]) break;
+        }
+        if(j != 7) continue;
+        off = TLB295_Dw(e + 4);
+        if(!(off & 0x80000000)) continue;
+        off &= 0x7fffffff;
+        if(off + 16 <= rsrcSize) lvl2 = rsrc + off;
+    }
+    if(!lvl2) return NULL;
+
+    /* level 2: resource id == index */
+    n = TLB295_W(lvl2 + 12) + TLB295_W(lvl2 + 14);
+    if((DWORD)(lvl2 - rsrc) + 16 + n * 8 > rsrcSize) return NULL;
+    for(i = 0; i < n && !lvl3; i++) {
+        e = lvl2 + 16 + i * 8;
+        ent = TLB295_Dw(e);
+        if(ent & 0x80000000) continue;
+        if((INT)(ent & 0xffff) != index) continue;
+        off = TLB295_Dw(e + 4);
+        if(!(off & 0x80000000)) continue;
+        off &= 0x7fffffff;
+        if(off + 16 <= rsrcSize) lvl3 = rsrc + off;
+    }
+    if(!lvl3) return NULL;
+
+    /* level 3: first language */
+    n = TLB295_W(lvl3 + 12) + TLB295_W(lvl3 + 14);
+    if(n < 1 || (DWORD)(lvl3 - rsrc) + 16 + 8 > rsrcSize) return NULL;
+    off = TLB295_Dw(lvl3 + 16 + 4);
+    if(off & 0x80000000) return NULL;
+    if(off + 16 > rsrcSize) return NULL;
+    *pcb = TLB295_Dw(rsrc + off + 4);
+    data = TLB295_Rva(pFile, cbFile, sect, nSect, TLB295_Dw(rsrc + off), *pcb);
+    return data;
+}
+
+static void TLB295_ReadPeResource(LPCWSTR pszFileName, INT index, ITypeLib2 **ppTypeLib)
+{
+    HANDLE hFile, hMapping;
+    const BYTE *pBase, *pTlb;
+    DWORD cbFile, cbTlb = 0, dwSig = 0;
+
+    hFile = CreateFileW(pszFileName, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0);
+    if(hFile == INVALID_HANDLE_VALUE) return;
+    cbFile = GetFileSize(hFile, NULL);
+    hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY | SEC_COMMIT, 0, 0, NULL);
+    if(hMapping) {
+        pBase = (const BYTE *)MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
+        if(pBase) {
+            pTlb = TLB295_FindTypeLib(pBase, cbFile, index, &cbTlb);
+            if(pTlb && cbTlb >= 4) {
+                dwSig = TLB295_Dw(pTlb);
+                if(dwSig == MSFT_SIGNATURE)
+                    *ppTypeLib = ITypeLib2_Constructor_MSFT((LPVOID)pTlb, cbTlb);
+                else if(dwSig == SLTG_SIGNATURE)
+                    *ppTypeLib = ITypeLib2_Constructor_SLTG((LPVOID)pTlb, cbTlb);
+            }
+            OdinTraceExt("TLB295-peres", ((DWORD)index << 16) | (pTlb ? 1 : 0), *ppTypeLib ? dwSig : 0);
+            UnmapViewOfFile((LPVOID)pBase);
+        }
+        CloseHandle(hMapping);
+    }
+    CloseHandle(hFile);
+}
+
 int TLB_ReadTypeLib(LPCWSTR pszFileName, INT index, ITypeLib2 **ppTypeLib)
 {
     int ret = TYPE_E_CANTLOADLIBRARY;
@@ -2142,6 +2387,9 @@ int TLB_ReadTypeLib(LPCWSTR pszFileName, INT index, ITypeLib2 **ppTypeLib)
         }
         FreeLibrary(hinstDLL);
       }
+      /* 295: loader refused the file or did not find the resource */
+      if(!*ppTypeLib)
+        TLB295_ReadPeResource(pszFileName, index, ppTypeLib);
     }
 
     if(*ppTypeLib)
@@ -2453,7 +2701,14 @@ static DWORD SLTG_ReadLibBlk(LPVOID pLibBlk, ITypeLibImpl *pTypeLibImpl)
     pTypeLibImpl->LibAttr.syskind = *(WORD*)ptr;
     ptr += 2;
 
-    pTypeLibImpl->LibAttr.lcid = *(WORD*)ptr;
+    /* 297: like Windows (and newer Wine): an SLTG lcid with a sublanguage counts as
+     * 0, a neutral one as its primary language. MSI compares the lcid with its
+     * TypeLib table (OLEPRO32 "Standard OLE Types": file 0x409, table 0) and
+     * otherwise looks for "file\2" -> error 1911. */
+    if(SUBLANGID(*(WORD*)ptr) == SUBLANG_NEUTRAL)
+        pTypeLibImpl->LibAttr.lcid = MAKELCID(MAKELANGID(PRIMARYLANGID(*(WORD*)ptr), 0), 0);
+    else
+        pTypeLibImpl->LibAttr.lcid = 0;
     ptr += 2;
 
     ptr += 4; /* skip res12 */

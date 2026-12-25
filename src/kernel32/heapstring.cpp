@@ -278,6 +278,11 @@ int WIN32API lstrcmpW(LPCWSTR arg1, LPCWSTR arg2)
              arg1,
              arg2));
 
+    //odin: like Windows, two NULL pointers are equal. msi compares the parent
+    //of a feature (NULL for top level features) with lstrcmpW(NULL, NULL) and
+    //got -1, so the feature tree of the Custom Setup dialog stayed empty.
+    if(arg1 == NULL && arg2 == NULL)
+      return 0;
     if(arg1 == NULL)
       return -1;
     if(arg2 == NULL)

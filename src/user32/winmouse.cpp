@@ -40,6 +40,7 @@
 #include "hook.h"
 
 #include <winkeyboard.h>
+#include <string.h>
 
 #define DBG_LOCALLOG	DBG_winmouse
 #include "dbglocal.h"
@@ -287,9 +288,31 @@ BOOL WIN32API GetClipCursor( LPRECT lpRect)
 //******************************************************************************
 // capture handle "cache"
 static HWND hwndWin32Capture = 0;
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+/* 428: Chromium repeatedly checks and reacquires capture. Do not retain a
+ * stale native capture handle after a PM focus/capture change. Other
+ * applications keep their established capture behaviour. */
+static BOOL chrome428MouseProcess()
+{
+    static int cached=-1;
+    if(cached<0) {
+        char path[260]; path[0]=0;
+        if(!GetModuleFileNameA(NULL,path,sizeof(path))) return FALSE;
+        path[sizeof(path)-1]=0;
+        const char *name=strrchr(path,0x5c);
+        name=name ? name+1 : path;
+        cached=lstrcmpiA(name,"chrome.exe")==0 ||
+               lstrcmpiA(name,"supermium.exe")==0;
+    }
+    return cached!=0;
+}
 //******************************************************************************
 HWND WIN32API GetCapture()
 {
+  if(chrome428MouseProcess()) {
+    HWND h=OS2ToWin32Handle(OSLibWinQueryCapture());
+    return h && GetWindowThreadProcessId(h,NULL)==GetCurrentThreadId() ? h : 0;
+  }
   if (0 == hwndWin32Capture)
     hwndWin32Capture = OS2ToWin32Handle(OSLibWinQueryCapture());
 
@@ -326,6 +349,8 @@ HWND WIN32API SetCapture(HWND hwnd)
   }
 
   rc = OSLibWinSetCapture(Win32ToOS2Handle(hwnd));
+  if(chrome428MouseProcess())
+    OdinTraceExt("UI428-CAPTURE-SET",(DWORD)hwnd,(DWORD)rc);
   dprintf(("USER32: SetCapture %x (prev %x) returned %d", hwnd, hwndPrev, rc));
   if(hwndPrev)
   {
@@ -341,11 +366,14 @@ BOOL WIN32API ReleaseCapture()
   BOOL ret;
 
   hwndPrev = GetCapture();
+  if(chrome428MouseProcess() && !hwndPrev) return FALSE;
 
   // invalidate capture "cache"
   hwndWin32Capture = 0;
 
   ret = OSLibWinSetCapture(0);
+  if(chrome428MouseProcess() && hwndPrev)
+    OdinTraceExt("UI428-CAPTURE-RELEASE",(DWORD)hwndPrev,(DWORD)ret);
   if(hwndPrev)
   {
     SendMessageA(hwndPrev, WM_CAPTURECHANGED, 0L, 0L);

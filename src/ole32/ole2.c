@@ -193,11 +193,58 @@ DWORD WINAPI OleBuildVersion(void)
  *           OleInitialize       (OLE2.2)
  *           OleInitialize       (OLE32.@)
  */
+/******************************************************************************
+ * Standard OLE 2 classes in the registry (Windows sets them up from OLE2.REG).
+ * Programs like Corel WordPerfect 9 refuse to start when e.g.
+ * HKCR\CLSID\{00000300-0000-0000-C000-000000000046} (StdOleLink) is missing.
+ * Missing keys are added once per process; existing ones are left alone.
+ */
+static void OLE_EnsureStdClasses(void)
+{
+    static const struct { const char *clsid, *name; } std[] = {
+        { "{00000300-0000-0000-C000-000000000046}", "StdOleLink" },
+        { "{00000303-0000-0000-C000-000000000046}", "FileMoniker" },
+        { "{00000304-0000-0000-C000-000000000046}", "ItemMoniker" },
+        { "{00000305-0000-0000-C000-000000000046}", "AntiMoniker" },
+        { "{00000306-0000-0000-C000-000000000046}", "PointerMoniker" },
+        { "{00000308-0000-0000-C000-000000000046}", "PackagerMoniker" },
+        { "{00000309-0000-0000-C000-000000000046}", "CompositeMoniker" },
+        { "{0000030B-0000-0000-C000-000000000046}", "DfMarshal" },
+        { "{0000031A-0000-0000-C000-000000000046}", "ClassMoniker" },
+        { "{00000315-0000-0000-C000-000000000046}", "Picture (Metafile)" },
+        { "{00000316-0000-0000-C000-000000000046}", "Picture (Device Independent Bitmap)" },
+        { "{00000319-0000-0000-C000-000000000046}", "Picture (Enhanced Metafile)" },
+        { NULL, NULL } };
+    static BOOL done = FALSE;
+    char key[128];
+    HKEY hk;
+    int i;
+
+    if (done) return;
+    done = TRUE;
+    for (i = 0; std[i].clsid; i++)
+    {
+        strcpy(key, "CLSID\\");
+        strcat(key, std[i].clsid);
+        if (RegOpenKeyA(HKEY_CLASSES_ROOT, key, &hk) == ERROR_SUCCESS) {
+            RegCloseKey(hk);
+            continue;
+        }
+        if (RegCreateKeyA(HKEY_CLASSES_ROOT, key, &hk) != ERROR_SUCCESS)
+            continue;
+        RegSetValueA(hk, NULL, REG_SZ, std[i].name, strlen(std[i].name));
+        RegSetValueA(hk, "InprocServer32", REG_SZ, "ole32.dll", 9);
+        RegCloseKey(hk);
+    }
+}
+
 HRESULT WINAPI OleInitialize(LPVOID reserved)
 {
   HRESULT hr;
 
   TRACE("(%p)\n", reserved);
+
+  OLE_EnsureStdClasses();
 
   /*
    * The first duty of the OleInitialize is to initialize the COM libraries.

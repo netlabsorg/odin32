@@ -45,6 +45,7 @@
 
 #define DBG_LOCALLOG	DBG_winimagelx
 #include "dbglocal.h"
+#include "odintrace.h"
 
 BYTE dosHeader[16*15] = {
  0x4D, 0x5A, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x0B, 0x00,
@@ -160,6 +161,7 @@ ULONG Win32LxImage::getApi(int ordinal)
     rc = DosQueryProcAddr(hinstanceOS2, ordinal, NULL, (PFN *)&apiaddr);
     if(rc) {
     	dprintf(("Win32LxImage::getApi %x %d -> rc = %d", hinstanceOS2, ordinal, rc));
+    	OdinTrace("LxImage233-getApi-ord", getModuleName(), hinstanceOS2, (ordinal << 16) | (rc & 0xFFFF));
     	return(0);
     }
     return(apiaddr);

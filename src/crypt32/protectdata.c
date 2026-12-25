@@ -826,6 +826,51 @@ report(const DATA_BLOB* pDataIn, const DATA_BLOB* pOptionalEntropy,
  *  Memory allocated in pDataOut must be freed with LocalFree.
  *
  */
+/*
+ * Odin fallback: when the crypto provider path above fails (Odin's RSAENH
+ * does not support everything it needs), the data is stored in a simple
+ * own format: "ODPD", length, data scrambled with the optional entropy.
+ * This is NOT protection against someone who can read the user's files, but
+ * programs that need a working CryptProtectData (Chromium keeps its cookie
+ * key with it; without it cookies and logins are not saved) work.
+ */
+static void odin_pd_scramble(BYTE *p, DWORD n, const DATA_BLOB *ent)
+{
+    DWORD i;
+    BYTE  k = 0xA5;
+    for(i = 0; i < n; i++) {
+        k = (BYTE)(k * 13 + 7 + (ent && ent->cbData ? ent->pbData[i % ent->cbData] : 0));
+        p[i] ^= k;
+    }
+}
+
+static BOOL odin_pd_protect(const DATA_BLOB *in, const DATA_BLOB *ent, DATA_BLOB *out)
+{
+    out->cbData = in->cbData + 8;
+    out->pbData = (BYTE *)LocalAlloc(LPTR, out->cbData);
+    if(!out->pbData) return FALSE;
+    memcpy(out->pbData, "ODPD", 4);
+    memcpy(out->pbData + 4, &in->cbData, 4);
+    if(in->cbData) memcpy(out->pbData + 8, in->pbData, in->cbData);
+    odin_pd_scramble(out->pbData + 8, in->cbData, ent);
+    return TRUE;
+}
+
+static BOOL odin_pd_unprotect(const DATA_BLOB *in, const DATA_BLOB *ent, LPWSTR *descr, DATA_BLOB *out)
+{
+    DWORD n;
+    if(in->cbData < 8 || memcmp(in->pbData, "ODPD", 4)) return FALSE;
+    memcpy(&n, in->pbData + 4, 4);
+    if(n > in->cbData - 8) return FALSE;
+    out->cbData = n;
+    out->pbData = (BYTE *)LocalAlloc(LPTR, n ? n : 1);
+    if(!out->pbData) return FALSE;
+    if(n) memcpy(out->pbData, in->pbData + 8, n);
+    odin_pd_scramble(out->pbData, n, ent);
+    if(descr) *descr = (LPWSTR)LocalAlloc(LPTR, sizeof(WCHAR));
+    return TRUE;
+}
+
 BOOL WINAPI CryptProtectData(DATA_BLOB* pDataIn,
                              LPCWSTR szDataDescr,
                              DATA_BLOB* pOptionalEntropy,
@@ -948,6 +993,9 @@ free_protect_data:
 free_context:
     CryptReleaseContext(hProv,0);
 finished:
+    if (!rc && pDataIn && pDataOut)
+        rc = odin_pd_protect(pDataIn, pOptionalEntropy, pDataOut);
+
     /* If some error occurred, and no error code was set, force one. */
     if (!rc && GetLastError()==ERROR_SUCCESS)
     {
@@ -1026,6 +1074,13 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
     {
         SetLastError(ERROR_INVALID_DATA);
         goto finished;
+    }
+
+    /* Odin's own fallback format (see odin_pd_protect) */
+    if (odin_pd_unprotect(pDataIn, pOptionalEntropy, ppszDataDescr, pDataOut))
+    {
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
     }
 
     /* debug: show our arguments */

@@ -29,6 +29,7 @@
 
 #include <os2win.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <stdarg.h>
 #include <ctype.h>
 #include <string.h>
@@ -38,6 +39,19 @@
 #include <win/options.h>
 #include <wprocess.h>
 #include <odininst.h>
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
+//patch 362 (diagnostic): trace line "<tag> <text>" with two numbers
+static void FNT362(const char *tag, const char *text, DWORD a, DWORD b)
+{
+  char buf[128];
+  int n = 0;
+  while(*tag && n < 40) buf[n++] = *tag++;
+  buf[n++] = ' ';
+  for(int i = 0; text && text[i] && n < 126; i++) buf[n++] = text[i];
+  buf[n] = 0;
+  OdinTraceExt(buf, a, b);
+}
 #include <stats.h>
 #include "oslibgpi.h"
 #include "font.h"
@@ -299,16 +313,86 @@ HFONT WIN32API CreateFontW(int     nHeight,
 
 //******************************************************************************
 //******************************************************************************
+//Patch 739: a positive lfHeight is the height of the character cell. For some faces
+//(Tahoma and Small Fonts, which are not installed) Open32 creates such a font, but it
+//can never be selected: SelectObject returns 0. Excel XP uses such a font for the row
+//and column headings and says "Not enough system resources to display completely".
+//So try the font here; if it does not work, create it with the character height
+//(negative lfHeight) that gives the same cell height. Fonts that work stay untouched.
+//******************************************************************************
+static BOOL TryFont739(HFONT hFont, LONG *pCellHeight)
+{
+  TEXTMETRICA tm;
+  HGDIOBJ     hOld;
+  BOOL        rc = FALSE;
+  HDC         hdc = CreateCompatibleDC(0);
+
+  if(hdc == 0) return TRUE;             //can't tell, leave the font alone
+  hOld = SelectObject(hdc, hFont);
+  if(hOld) {
+      memset(&tm, 0, sizeof(tm));
+      GetTextMetricsA(hdc, &tm);
+      if(pCellHeight) *pCellHeight = tm.tmHeight;
+      SelectObject(hdc, hOld);
+      rc = TRUE;
+  }
+  DeleteDC(hdc);
+  return rc;
+}
+//******************************************************************************
+static HFONT CellHeightFont739(HFONT hFont, LOGFONTA *plf)
+{
+  static LONG c739 = 0;
+  LOGFONTA lf   = *plf;
+  LONG     want = plf->lfHeight, height = want, cell = 0;
+  HFONT    hNew;
+  int      i;
+
+  if(TryFont739(hFont, NULL)) return hFont;
+
+  for(i = 0; i < 5; i++) {
+      lf.lfHeight = -height;
+      cell = 0;
+      hNew = O32_CreateFontIndirect(&lf);
+      if(hNew == 0) return hFont;
+      if(!TryFont739(hNew, &cell)) {
+          O32_DeleteObject(hNew);
+          return hFont;
+      }
+      if(cell <= want || height <= 1 || i == 4) break;
+      O32_DeleteObject(hNew);
+      //first step: by the ratio of cell and character height, then pixel by pixel
+      if(i == 0) height = (want * height + cell / 2) / cell;
+      else       height--;
+      if(height < 1) height = 1;
+  }
+  O32_DeleteObject(hFont);
+  if(c739 < 40) { c739++; FNT362("CFI739", plf->lfFaceName, want | (height << 16), cell); }
+  return hNew;
+}
+//******************************************************************************
+//******************************************************************************
 HFONT WIN32API CreateFontIndirectA(const LOGFONTA* lplf)
 {
   HFONT    hFont;
   LOGFONTA afont;
+  Ft2AutoEnable364();
 
   // don't touch user buffer!
   memcpy(&afont, lplf, sizeof(LOGFONTA));
   iFontRename(lplf->lfFaceName, afont.lfFaceName);
 
   dprintf(("lpszFace = (%x) %s -> %s\n", lplf->lfFaceName, lplf->lfFaceName, afont.lfFaceName));
+  {   //patch 362 (diagnostic): face requested by the application and the name after iFontRename
+      static LONG c362 = 0;
+      if(c362 < 300) {
+          c362++;
+          FNT362("CFI362", lplf->lfFaceName, (DWORD)lplf->lfCharSet | ((DWORD)lplf->lfWeight << 16),
+                 (DWORD)(lplf->lfHeight & 0xFFFF) | ((DWORD)lplf->lfPitchAndFamily << 16));
+          if(strcmp(lplf->lfFaceName, afont.lfFaceName) != 0)
+              FNT362("CFI362-ren", afont.lfFaceName, 0, 0);
+      }
+  }
 
   if( IsDBCSEnv())
   {
@@ -328,9 +412,32 @@ HFONT WIN32API CreateFontIndirectA(const LOGFONTA* lplf)
   dprintfLogFont((LOGFONTA *)lplf);
 
   hFont = O32_CreateFontIndirect(&afont);
+  if(hFont && afont.lfHeight > 0) hFont = CellHeightFont739(hFont, &afont);
   if(hFont) {
       STATS_CreateFontIndirect(hFont, &afont);
       RegisterFont(hFont, (LPSTR)lplf->lfFaceName);
+  }
+  {   //patch 724 (diagnostic): which font does Open32 really take for the bold headings?
+      static LONG c724 = 0;
+      static int  on724 = -1;
+      if(on724 < 0) on724 = getenv("ODIN_TRACE") ? 1 : 0;
+      if(on724 && hFont && c724 < 40 && lplf->lfWeight >= 600) {
+          c724++;
+          HDC hdc724 = CreateCompatibleDC(0);
+          if(hdc724) {
+              TEXTMETRICA tm724;
+              char face724[64];
+              HGDIOBJ old724 = SelectObject(hdc724, hFont);
+              face724[0] = 0;
+              memset(&tm724, 0, sizeof(tm724));
+              GetTextMetricsA(hdc724, &tm724);
+              GetTextFaceA(hdc724, sizeof(face724), face724);
+              FNT362("CFI724-face", face724, (DWORD)tm724.tmHeight | ((DWORD)tm724.tmAveCharWidth << 16),
+                     (DWORD)tm724.tmWeight | ((DWORD)tm724.tmInternalLeading << 16));
+              SelectObject(hdc724, old724);
+              DeleteDC(hdc724);
+          }
+      }
   }
   return(hFont);
 }
@@ -351,6 +458,30 @@ HFONT WIN32API CreateFontIndirectW(const LOGFONTW * lplf)
   return(hfont);
 }
 //******************************************************************************
+//patch 373: Open32 enumerates TrueType faces such as Arial with OEM_CHARSET
+//(OS/2 code page 850). LibreOffice takes the charset from the enumeration into
+//its LOGFONT, the font is then created for code page 850 and 0xFC (u-umlaut in
+//1252) is drawn as the cube sign (soff32: ENU362/CFI362 Arial charset FF,
+//TXT369-q shows the PS in 1252). Windows reports these faces as ANSI_CHARSET.
+//ODIN_OEMCS=0 restores the old behaviour.
+//******************************************************************************
+static void OemFix373(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA lpTextM, DWORD fontType)
+{
+  static int mode373 = -1;
+  static LONG t373 = 0;
+  if(mode373 < 0) {
+      const char *e = getenv("ODIN_OEMCS");
+      mode373 = (e && e[0] == '0') ? 0 : 1;
+  }
+  if(!mode373 || lpLogFont->elfLogFont.lfCharSet != OEM_CHARSET)
+      return;
+  if(!(fontType & TRUETYPE_FONTTYPE) && !(lpTextM->tmPitchAndFamily & TMPF_TRUETYPE))
+      return;
+  lpLogFont->elfLogFont.lfCharSet = ANSI_CHARSET;
+  lpTextM->tmCharSet = ANSI_CHARSET;
+  if(t373 < 20) { t373++; FNT362("OEM373", lpLogFont->elfLogFont.lfFaceName, fontType, 0); }
+}
+//******************************************************************************
 //******************************************************************************
 int  EXPENTRY_O32 EnumFontProcA(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA
                                 lpTextM, DWORD arg3, LPARAM arg4)
@@ -362,6 +493,7 @@ int  EXPENTRY_O32 EnumFontProcA(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA
   if(FT2Module.Ft2QueryFontType(0, lpLogFont->elfLogFont.lfFaceName) == FT2_FONTTYPE_TRUETYPE) {
       lpTextM->tmPitchAndFamily |= TMPF_TRUETYPE;
   }
+  OemFix373(lpLogFont, lpTextM, arg3);
 
   dprintfLogFont(&lpLogFont->elfLogFont);
   dprintfTextMetrics((TEXTMETRICA *)lpTextM);
@@ -385,6 +517,7 @@ int  EXPENTRY_O32 EnumFontProcW(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA lpTex
   if(FT2Module.Ft2QueryFontType(0, lpLogFont->elfLogFont.lfFaceName) == FT2_FONTTYPE_TRUETYPE) {
       lpTextM->tmPitchAndFamily |= TMPF_TRUETYPE;
   }
+  OemFix373(lpLogFont, lpTextM, arg3);
 
   dprintfLogFont(&lpLogFont->elfLogFont);
   dprintfTextMetrics((TEXTMETRICA *)lpTextM);
@@ -439,6 +572,7 @@ int  EXPENTRY_O32 EnumFontProcExA(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA
   if(FT2Module.Ft2QueryFontType(0, lpLogFont->elfLogFont.lfFaceName) == FT2_FONTTYPE_TRUETYPE) {
       lpTextM->tmPitchAndFamily |= TMPF_TRUETYPE;
   }
+  OemFix373(lpLogFont, lpTextM, FontType);
 
   dprintfLogFont(&lpLogFont->elfLogFont);
   dprintfTextMetrics((TEXTMETRICA *)lpTextM);
@@ -467,8 +601,20 @@ int EXPENTRY_O32 EnumFontProcExW(LPENUMLOGFONTA lpLogFont, LPNEWTEXTMETRICA lpTe
  USHORT selTIB = SetWin32TIB(); // save current FS selector and set win32 sel
  int rc;
 
-  if(FT2Module.Ft2QueryFontType(0, lpLogFont->elfLogFont.lfFaceName) == FT2_FONTTYPE_TRUETYPE) {
+  int ft362 = (int)FT2Module.Ft2QueryFontType(0, lpLogFont->elfLogFont.lfFaceName);
+  if(ft362 == FT2_FONTTYPE_TRUETYPE) {
       lpTextM->tmPitchAndFamily |= TMPF_TRUETYPE;
+  }
+  OemFix373(lpLogFont, lpTextM, FontType);
+  {   //patch 362 (diagnostic): every face that Odin reports to the application
+      static LONG e362 = 0;
+      if(e362 < 600) {
+          e362++;
+          FNT362("ENU362", lpLogFont->elfLogFont.lfFaceName,
+                 (FontType & 0xFFFF) | ((DWORD)(ft362 & 0xFF) << 16) | ((DWORD)(lpTextM->tmPitchAndFamily & 0xFF) << 24),
+                 (DWORD)(lpLogFont->elfLogFont.lfCharSet & 0xFF) | ((DWORD)(lpLogFont->elfLogFont.lfWeight & 0xFFFF) << 16));
+          FNT362("ENU362-full", (const char *)lpLogFont->elfFullName, 0, 0);
+      }
   }
 
   dprintfLogFont(&lpLogFont->elfLogFont);
@@ -541,6 +687,7 @@ int WIN32API EnumFontFamiliesA(HDC hdc,
   ENUMUSERDATA enumData;
   CHAR         lpstrFamilyNew[LF_FACESIZE] = "";
   int rc;
+  Ft2AutoEnable364();
 
   dprintf(("GDI32: EnumFontFamiliesA %s", lpszFontFamily));
 
@@ -564,6 +711,7 @@ int WIN32API EnumFontFamiliesW(HDC hdc,
   ENUMUSERDATA enumData;
   int          rc;
   char        *lpszFontFamilyA = UnicodeToAsciiString((LPWSTR)lpszFontFamilyW);
+  Ft2AutoEnable364();
 
   dprintf(("GDI32: EnumFontFamiliesW %s", lpszFontFamilyA));
 
@@ -587,6 +735,7 @@ INT WIN32API EnumFontFamiliesExA(HDC hdc,
 {
   ENUMUSERDATA enumData;
   int rc;
+  Ft2AutoEnable364();
 
   dprintf(("GDI32: EnumFontFamiliesExA not complete %s", lpLogFont->lfFaceName));
   dprintf(("GDI32: EnumFontFamiliesExA font name %s character set %x", lpLogFont->lfFaceName, lpLogFont->lfCharSet));
@@ -610,6 +759,7 @@ INT WIN32API EnumFontFamiliesExW(HDC hdc,
   ENUMUSERDATA enumData;
   int rc;
   char *astring = UnicodeToAsciiString((LPWSTR)lpLogFont->lfFaceName);
+  Ft2AutoEnable364();
 
   dprintf(("GDI32: EnumFontFamiliesExW not complete %s", astring));
   dprintf(("GDI32: EnumFontFamiliesExW font name %s character set %x", astring, lpLogFont->lfCharSet));
@@ -619,6 +769,13 @@ INT WIN32API EnumFontFamiliesExW(HDC hdc,
   enumData.dwFlags  = dwFlags;
 
   rc = O32_EnumFontFamilies(hdc, astring, &EnumFontProcExW, (LPARAM)&enumData);
+  {   //patch 362 (diagnostic): the enumeration request (name, charset, flags) and its result
+      static LONG x362 = 0;
+      if(x362 < 100) {
+          x362++;
+          FNT362("ENX362", astring, (DWORD)lpLogFont->lfCharSet, (DWORD)rc);
+      }
+  }
 
   FreeAsciiString(astring);
   return rc;
@@ -1002,6 +1159,54 @@ DWORD WINAPI GetGlyphIndicesA(HDC hdc, LPCSTR lpstr, INT count,
     return ret;
 }
 
+/* Patch 617: characters the font does not have. Windows programs then look for another font through
+ * DirectWrite or Uniscribe, which Odin does not have, and draw an empty box. For the hyphens and
+ * spaces that only differ from the plain ones in how a line may be broken, take the plain ones; the
+ * rest is noted once each in ODINGLY.LOG (only with ODIN_VIZSTAT=1). */
+static WCHAR glyphPlain617(WCHAR c)
+{
+    if(c >= 0x2010 && c <= 0x2015) return '-';          /* hyphens and dashes; 0x2011 is the one that does not break */
+    if(c == 0x2212) return '-';
+    if((c >= 0x2000 && c <= 0x200A) || c == 0x00A0 || c == 0x202F || c == 0x205F) return ' ';
+    return 0;
+}
+static void glyphNote617(HDC hdc, WCHAR c, WORD plain)
+{
+    static WCHAR seen[64];
+    static volatile LONG n = 0;
+    static int on = -1;
+    char  b[128], face[64];
+    DWORD wr;
+    int   i;
+    if(on < 0) { const char *e = getenv("ODIN_VIZSTAT"); on = (e && *e == '1'); }
+    if(!on || n >= 64) return;
+    for(i = 0; i < n; i++) if(seen[i] == c) return;
+    i = n; if(i >= 64) return;
+    seen[i] = c; n = i + 1;
+    face[0] = 0;
+    GetTextFaceA(hdc, 63, face); face[63] = 0;
+    sprintf(b, "MISSING U+%04X plain %d font %s\r\n", (unsigned)c, (int)plain, face);
+    HANDLE hf = CreateFileA("C:\\VAR\\TEMP\\ODINGLY.LOG", 0x40000000, 3, NULL, 4 /*OPEN_ALWAYS*/, 0x80, 0);
+    if(hf == (HANDLE)-1) return;
+    SetFilePointer(hf, 0, NULL, 2);
+    WriteFile(hf, b, strlen(b), &wr, NULL);
+    CloseHandle(hf);
+}
+static void glyphFill617(HDC hdc, LPCWSTR s, INT count, LPWORD pgi, DWORD flags)
+{
+    for(int i = 0; i < count; i++) {
+        if(pgi[i] != 0 && pgi[i] != 0xFFFF) continue;
+        WCHAR p = s[i] >= 0x20 ? glyphPlain617(s[i]) : 0;
+        WORD  g[4] = {0, 0, 0, 0};
+        if(p) {
+            WCHAR t[2]; t[0] = p; t[1] = 0;
+            if(FT2Module.Ft2GetGlyphIndices(hdc, t, 1, g, flags) != GDI_ERROR && g[0] != 0 && g[0] != 0xFFFF)
+                pgi[i] = g[0];
+            else g[0] = 0;
+        }
+        if(s[i] >= 0x20) glyphNote617(hdc, s[i], g[0]);
+    }
+}
 /*************************************************************************
  * GetGlyphIndicesW [GDI32.@]
  */
@@ -1016,6 +1221,26 @@ DWORD WINAPI GetGlyphIndicesW(HDC hdc, LPCWSTR lpstr, INT count,
     if(!hdc) return GDI_ERROR;
 
     ret = FT2Module.Ft2GetGlyphIndices(hdc, lpstr, count , pgi, flags);
+    if(ret != GDI_ERROR && lpstr && pgi && count > 0) glyphFill617(hdc, lpstr, count, pgi, flags);
+    {   //patch 358 (diagnostic): face selected in the DC, count/flags, result, first characters and glyphs
+        static LONG g358 = 0;
+        if(g358 < 40 && count > 0 && lpstr && pgi) {
+            char face[64];
+            char tag[96];
+            int n = 0;
+            const char *t = "GGI358 ";
+            face[0] = 0;
+            GetTextFaceA(hdc, 63, face);
+            g358++;
+            while(*t) tag[n++] = *t++;
+            for(int i = 0; face[i] && n < 90; i++) tag[n++] = face[i];
+            tag[n] = 0;
+            OdinTraceExt(tag, ((DWORD)flags << 16) | ((DWORD)count & 0xFFFF), (DWORD)ret);
+            if(ret != GDI_ERROR)
+                OdinTraceExt("GGI358-g", (DWORD)lpstr[0] | ((count > 1 ? (DWORD)lpstr[1] : 0) << 16),
+                                         (DWORD)pgi[0] | ((count > 1 ? (DWORD)pgi[1] : 0) << 16));
+        }
+    }
     if(ret != GDI_ERROR) {
         for(int i=0;i<ret;i++) {
             dprintf(("GetGlyphIndices: %c (%x)-> %d", lpstr[i], lpstr[i], pgi[i]));
@@ -1081,7 +1306,18 @@ DWORD WINAPI GetGlyphOutlineW( HDC hdc, UINT uChar, UINT fuFormat,
         return GDI_ERROR;
     }
 
-    return FT2Module.Ft2GetGlyphOutline(pHps->hps, uChar, fuFormat, lpgm, cbBuffer, lpBuffer, lpmat2);
+    DWORD ret = FT2Module.Ft2GetGlyphOutline(pHps->hps, uChar, fuFormat, lpgm, cbBuffer, lpBuffer, lpmat2);
+
+    /* patch 648: a bitmap font has no outlines, Windows fails the call and the program asks for the
+     * widths instead (Qt 4). An empty result is therefore checked. */
+    if(ret != GDI_ERROR && lpgm && !(fuFormat & GGO_GLYPH_INDEX) &&
+       (lpgm->gmBlackBoxX == 0 || lpgm->gmBlackBoxY == 0 || lpgm->gmCellIncX == 0))
+    {
+        TEXTMETRICW tm;
+        if(GetTextMetricsW(hdc, &tm) && !(tm.tmPitchAndFamily & (TMPF_TRUETYPE | TMPF_VECTOR)))
+            return GDI_ERROR;
+    }
+    return ret;
 }
 //******************************************************************************
 //******************************************************************************

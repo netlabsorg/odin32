@@ -24,6 +24,11 @@
 #include <string.h>
 #include <win32type.h>
 #include <win32api.h>
+// dc.cpp uses the OS/2-compatible Win32 type definitions.
+#define ODIN_PAINT338_OS2_TYPES
+#include "paint338.h"
+#undef ODIN_PAINT338_OS2_TYPES
+
 #include <winuser32.h>
 #include <winconst.h>
 #include <misc.h>
@@ -40,6 +45,21 @@
 #define INCLUDED_BY_DC
 #include "dc.h"
 extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+extern "C" void OdinPaintTrackValidated(ULONG hwnd);      //pmwindow.cpp
+//paint diagnostics (active after the first mouse click, see windowmsg.cpp)
+extern int msgDiagOn;
+static int paintDiagBudget = 2500;
+static void PaintDiag(const char *tag, HWND hwnd, DWORD a, const RECT *r)
+{
+    if(!msgDiagOn || paintDiagBudget <= 0) return;
+    paintDiagBudget--;
+    OdinTraceExt(tag, (DWORD)hwnd, a);
+    if(r) {
+        paintDiagBudget--;
+        OdinTraceExt("PNT-rect", ((DWORD)(r->left & 0xFFFF) << 16) | (r->top & 0xFFFF),
+                                 ((DWORD)(r->right & 0xFFFF) << 16) | (r->bottom & 0xFFFF));
+    }
+}
 
 #define DBG_LOCALLOG    DBG_dc
 #include "dbglocal.h"
@@ -630,6 +650,7 @@ extern "C" {
 //******************************************************************************
 HDC WIN32API BeginPaint (HWND hWnd, PPAINTSTRUCT_W lpps)
 {
+    Paint338Scope paint338("P3384");
  HWND     hwnd = hWnd ? hWnd : HWND_DESKTOP;
  pDCData  pHps = NULLHANDLE;
  HPS      hPS_ownDC = NULLHANDLE, hpsPaint = 0;
@@ -803,6 +824,8 @@ HDC WIN32API BeginPaint (HWND hWnd, PPAINTSTRUCT_W lpps)
     }
     RELEASE_WNDOBJ(wnd);
 
+    OdinPaintTrackValidated((ULONG)hWnd);
+    PaintDiag("PNT-begin", hWnd, lpps->fErase, &lpps->rcPaint);
     SetLastError(0);
     dprintf(("USER32: BeginPaint %x -> hdc %x (%d,%d)(%d,%d)", hWnd, pHps->hps, lpps->rcPaint.left, lpps->rcPaint.top, lpps->rcPaint.right, lpps->rcPaint.bottom));
     return (HDC)pHps->hps;
@@ -811,6 +834,7 @@ HDC WIN32API BeginPaint (HWND hWnd, PPAINTSTRUCT_W lpps)
 //******************************************************************************
 BOOL WIN32API EndPaint (HWND hWnd, const PAINTSTRUCT_W *pPaint)
 {
+    Paint338Scope paint338("P3385");
   HWND    hwnd = hWnd ? hWnd : HWND_DESKTOP;
   pDCData pHps;
 
@@ -1193,8 +1217,11 @@ BOOL WIN32API RedrawWindow(HWND hwnd, const RECT* pRect, HRGN hrgn, DWORD redraw
     }
     else dprintf(("RedrawWindow %x %x %x %x", hwnd, pRect, hrgn, redraw));
 
+    PaintDiag(hrgn ? "PNT-redraw-rgn" : "PNT-redraw", hwnd, redraw, pRect);
+    if(redraw & RDW_VALIDATE_W) OdinPaintTrackValidated((ULONG)hwnd);
     if(!IsWindowVisible(hwnd)) {
          dprintf(("WARNING: Invisible window -> ignoring RedrawWindow call"));
+         PaintDiag("PNT-redraw-invisible", hwnd, redraw, NULL);
          return TRUE;
     }
 
@@ -1398,6 +1425,7 @@ error:
 //******************************************************************************
 BOOL WIN32API UpdateWindow (HWND hwnd)
 {
+    Paint338Scope paint338("P3387");
   Win32BaseWindow *wnd = Win32BaseWindow::GetWindowFromHandle (hwnd);
   RECTL rectl;
   BOOL  rc;
@@ -1410,6 +1438,7 @@ BOOL WIN32API UpdateWindow (HWND hwnd)
     }
 
     //check if the application previously didn't handle a WM_PAINT msg properly
+    PaintDiag("PNT-update", hwnd, 0, NULL);
     wnd->checkForDirtyUpdateRegion();
 
 #ifdef DEBUG
@@ -1470,6 +1499,7 @@ BOOL WIN32API ValidateRgn( HWND hwnd, HRGN  hrgn)
 //******************************************************************************
 BOOL WIN32API InvalidateRect (HWND hwnd, const RECT *pRect, BOOL erase)
 {
+    Paint338Scope paint338("P3386");
    BOOL result;
 
     if(pRect) {

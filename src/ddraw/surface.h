@@ -413,7 +413,7 @@ void __cdecl TransSRCBlit32(LPDDSURFACEDESC2 pDestDesc, LPDDSURFACEDESC2 pSrcDes
 
 // DDRAW_LOG statistics: where a game spends its time in DirectDraw
 enum { DDST_BLT, DDST_BLTPRIM, DDST_BLTFAST, DDST_BLTFASTPRIM, DDST_GETDC,
-       DDST_DCHOLD, DDST_RELDC, DDST_LOCK, DDST_COUNT };
+       DDST_DCHOLD, DDST_RELDC, DDST_LOCK, DDST_FLIP, DDST_COUNT };
 long long DDStatNow();
 void    DDStatAdd(int what, long long tStart);
 // per surface activity after a mode change (DDRAW_LOG diagnostics)

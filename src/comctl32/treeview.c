@@ -89,6 +89,7 @@ typedef struct tagTREEVIEW_INFO
 {
   HWND          hwnd;
   HWND          hwndNotify;     /* Owner window to send notifications to */
+  int           inCommand696;   /* a WM_COMMAND is on its way to the owner */
   DWORD         dwStyle;
   HTREEITEM     root;
   UINT          uInternalStatus;
@@ -1091,7 +1092,8 @@ TREEVIEW_DoSetItem(TREEVIEW_INFO *infoPtr, TREEVIEW_ITEM *wineItem,
         wineItem->textWidth = 0; /* force width recalculation */
     if (tvItem->pszText != LPSTR_TEXTCALLBACKA)
     {
-        int len = lstrlenA(tvItem->pszText) + 1;
+        LPCSTR src = tvItem->pszText ? tvItem->pszText : "";    /* 707 */
+        int len = lstrlenA(src) + 1;
         LPSTR newText = COMCTL32_ReAlloc(wineItem->pszText, len);
 
         if (newText == NULL) return FALSE;
@@ -1100,7 +1102,7 @@ TREEVIEW_DoSetItem(TREEVIEW_INFO *infoPtr, TREEVIEW_ITEM *wineItem,
 
         wineItem->pszText = newText;
         wineItem->cchTextMax = len;
-        lstrcpynA(wineItem->pszText, tvItem->pszText, len);
+        lstrcpynA(wineItem->pszText, src, len);
         TRACE("setting text %s, item %p\n",
           debugstr_a(wineItem->pszText), wineItem);
     }
@@ -1390,7 +1392,8 @@ TREEVIEW_InsertItemW(TREEVIEW_INFO *infoPtr, LPARAM lParam)
     tvisA.DUMMYUNIONNAME_DOT item.cchTextMax =
     tvisW->DUMMYUNIONNAME_DOT item.cchTextMax;
 
-    if (tvisW->DUMMYUNIONNAME_DOT item.pszText)
+    tvisA.DUMMYUNIONNAME_DOT item.pszText = NULL;       /* 707: was freed uninitialized; the text only counts with TVIF_TEXT */
+    if ((tvisW->DUMMYUNIONNAME_DOT item.mask & TVIF_TEXT) && tvisW->DUMMYUNIONNAME_DOT item.pszText)
     {
     if (tvisW->DUMMYUNIONNAME_DOT item.pszText != LPSTR_TEXTCALLBACKW)
     {
@@ -2147,7 +2150,9 @@ TREEVIEW_GetItemW(TREEVIEW_INFO *infoPtr, LPTVITEMEXW tvItem)
         tvItem->iSelectedImage = wineItem->iSelectedImage;
     }
     if (tvItem->mask & TVIF_STATE) {
-        tvItem->state = wineItem->state & tvItem->stateMask;
+        /* Patch 746: Windows ignores the stateMask here, see TREEVIEW_GetItemA. SWT (Eclipse) leaves it 0
+         * and then took every item for not selected: the settings dialog never showed a page. */
+        tvItem->state = wineItem->state;
     }
 
     if (tvItem->mask & TVIF_TEXT) {
@@ -2175,12 +2180,18 @@ TREEVIEW_SetItemW(TREEVIEW_INFO *infoPtr, LPTVITEMEXW tvItem)
     TVITEMEXA tvItemA;
     INT len;
     LRESULT rc;
+    LPSTR textA = NULL;
 
+    /* Patch 707: LPSTR_TEXTCALLBACKW is -1 and no text (crash of Eclipse), and without TVIF_TEXT an
+     * uninitialized pointer was freed. */
+    tvItemA.pszText = NULL;
     tvItemA.mask = tvItem->mask;
     tvItemA.hItem = tvItem->hItem;
     tvItemA.state = tvItem->state;
     tvItemA.stateMask = tvItem->stateMask;
-    if (tvItem->mask & TVIF_TEXT) {
+    if ((tvItem->mask & TVIF_TEXT) && tvItem->pszText == LPSTR_TEXTCALLBACKW)
+        tvItemA.pszText = LPSTR_TEXTCALLBACKA;
+    else if ((tvItem->mask & TVIF_TEXT) && tvItem->pszText) {
     len = WideCharToMultiByte(CP_ACP, 0, tvItem->pszText, -1,
                   NULL ,0 , NULL,NULL);
     if (len) {
@@ -2199,6 +2210,7 @@ TREEVIEW_SetItemW(TREEVIEW_INFO *infoPtr, LPTVITEMEXW tvItem)
     }
     else
         tvItemA.pszText = NULL;
+    textA = tvItemA.pszText;
     }
     tvItemA.cchTextMax = tvItem->cchTextMax;
     tvItemA.iImage = tvItem->iImage;
@@ -2208,7 +2220,7 @@ TREEVIEW_SetItemW(TREEVIEW_INFO *infoPtr, LPTVITEMEXW tvItem)
     tvItemA.iIntegral = tvItem->iIntegral;
 
     rc = TREEVIEW_SetItemA(infoPtr,&tvItemA);
-    HeapFree(GetProcessHeap(),0,tvItemA.pszText);
+    if (textA) HeapFree(GetProcessHeap(),0,textA);
     return rc;
 }
 
@@ -3513,7 +3525,10 @@ TREEVIEW_Command(TREEVIEW_INFO *infoPtr, WPARAM wParam, LPARAM lParam)
 {
     TRACE("%x %ld\n", wParam, lParam);
 
-    switch (HIWORD(wParam))
+    /* Patch 698: only messages of the edit field for renaming an item are for the tree itself. Programs may put
+     * controls of their own into a tree (SWT/Eclipse: a text field); without an edit field and a selected
+     * item EN_UPDATE read through a NULL pointer. */
+    switch ((infoPtr->hwndEdit && (HWND)lParam == infoPtr->hwndEdit && infoPtr->selectedItem) ? HIWORD(wParam) : 0xFFFF)
     {
     case EN_UPDATE:
     {
@@ -3569,7 +3584,26 @@ TREEVIEW_Command(TREEVIEW_INFO *infoPtr, WPARAM wParam, LPARAM lParam)
     }
 
     default:
-    return SendMessageA(GetParent(infoPtr->hwnd), WM_COMMAND, wParam, lParam);
+    {
+        /* Patch 696: like all notifications to the owner from the time of the creation, not to the parent of
+         * today. SWT (Eclipse) puts a tree with columns into a window of its own later, and that one hands
+         * WM_COMMAND back to the tree: this went round until the stack was full, the view stayed empty.
+         * For the same reason a message that comes back is not sent on again. */
+        extern VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+        static int nTrace696 = 0;
+        LRESULT ret;
+
+        if (nTrace696 < 20) {
+            nTrace696++;
+            OdinTraceExt("TV696-command", wParam, lParam);
+            OdinTraceExt("TV696-owner", (DWORD)infoPtr->hwndNotify, infoPtr->inCommand696);
+        }
+        if (infoPtr->inCommand696) return 0;
+        infoPtr->inCommand696 = 1;
+        ret = SendMessageA(infoPtr->hwndNotify, WM_COMMAND, wParam, lParam);
+        infoPtr->inCommand696 = 0;
+        return ret;
+    }
     }
 
     return 0;
@@ -4837,7 +4871,7 @@ TREEVIEW_Create(HWND hwnd)
         ImageList_Create(16, 16, ILC_COLOR | ILC_MASK, 3, 0);
 
     hdc = CreateCompatibleDC(0);
-    hbm = CreateCompatibleBitmap(hdc, 48, 16);
+    hbm = CreateBitmap(48, 16, 1, 24, NULL);  /* patch 654: compatible to a new memory DC is monochrome */
     hbmOld = SelectObject(hdc, hbm);
 
     rc.left  = 0;   rc.top    = 0;

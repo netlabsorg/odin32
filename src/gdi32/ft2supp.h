@@ -85,6 +85,7 @@ class CFT2Module {
    // Functions we may call
  
    BOOL  isEnabled() { return bEnabled; };
+   void  dataOnly367();   //patch 367: keep only font data and font type, draw through GPI
     
    DWORD Ft2GetGlyphIndices(HPS hps, LPCWSTR str, int c, LPWORD pgi, DWORD fl);
    DWORD Ft2GetGlyphOutline(HPS hps, UINT glyph, UINT format, LPGLYPHMETRICS lpgm, DWORD buflen, LPVOID buf, const MAT2* lpmat); 
@@ -106,5 +107,6 @@ class CFT2Module {
 };
 
 extern CFT2Module FT2Module;
+void Ft2AutoEnable364(void);   //patch 364
 
 #endif // __FT2SUPP_H__

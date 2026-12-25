@@ -176,10 +176,16 @@ void OS2IDirectDraw::PresentPrimary(char *pBits, DWORD pitch, DWORD width, DWORD
 //******************************************************************************
 // Called after every operation that changed this surface's pixels.
 //******************************************************************************
+extern "C" VOID WIN32API OdinAlive(DWORD kind);     //kernel32 (hangdump.cpp)
+extern "C" UINT WIN32API OdinGetRealizedPalette(PALETTEENTRY *pEntries);  //gdi32 (palette.cpp)
+
 void OS2IDirectDrawSurface::PresentIfPrimary(BOOL fForce)
 {
   LPPALETTEENTRY pPal = NULL;
   HWND           hwndClip = 0;
+
+  // life sign for the run watchdog: the program changed what is on screen
+  OdinAlive(1);
 
   if(lpDraw == NULL || !lpDraw->IsDiveBlit() || !IsPrimary())
     return;
@@ -188,12 +194,21 @@ void OS2IDirectDrawSurface::PresentIfPrimary(BOOL fForce)
 
   if(lpPalette && lpPalette->GetSize() >= 256)
     pPal = lpPalette->GetEntries();
+  else if(DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount == 8)
+  {
+    // no DirectDraw palette on the primary: on Windows the screen then shows the
+    // colors of the GDI palette the game realized (in 8 bit modes the GDI palette
+    // is the hardware palette). Monster Truck Madness sets its race colors so.
+    static PALETTEENTRY aGdiPal[256];
+    if(OdinGetRealizedPalette(aGdiPal) >= 256)
+      pPal = aGdiPal;
+  }
 
   {
     static void *lastPal = (void*)-1;
-    if(DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount == 8 && (void*)lpPalette != lastPal)
+    if(DDSurfaceDesc.ddpfPixelFormat.dwRGBBitCount == 8 && (void*)(lpPalette ? (void*)lpPalette : (void*)pPal) != lastPal)
     {
-      lastPal = (void*)lpPalette;
+      lastPal = (void*)(lpPalette ? (void*)lpPalette : (void*)pPal);
       if(pPal)
         OSLibDDLog("DDRAW: present uses palette %x: 0=%02x%02x%02x 10=%02x%02x%02x 128=%02x%02x%02x",
                    lpPalette, pPal[0].peRed, pPal[0].peGreen, pPal[0].peBlue,
@@ -201,6 +216,8 @@ void OS2IDirectDrawSurface::PresentIfPrimary(BOOL fForce)
                    pPal[128].peRed, pPal[128].peGreen, pPal[128].peBlue);
       else
         OSLibDDLog("DDRAW: present: primary has NO palette -> default palette");
+      if(!lpPalette && pPal)
+        OSLibDDLog("DDRAW: present: no DirectDraw palette -> GDI realized palette");
     }
   }
   if(lpClipper)
@@ -281,7 +298,7 @@ long long DDStatNow()
 void DDStatAdd(int what, long long tStart)
 {
   static const char *names[DDST_COUNT] = { "Blt", "Blt->primary", "BltFast", "BltFast->primary",
-                                           "GetDC", "GDI drawing (DC held)", "ReleaseDC", "Lock" };
+                                           "GetDC", "GDI drawing (DC held)", "ReleaseDC", "Lock", "Flip" };
   long long now = DDStatNow();
   if(now == 0 || what < 0 || what >= DDST_COUNT)
     return;

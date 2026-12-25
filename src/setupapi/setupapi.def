@@ -133,9 +133,9 @@ EXPORTS
 ;@ stub SetupDiGetDeviceInstallParamsA
 ;@ stub SetupDiGetDeviceInstallParamsW
 ;@ stub SetupDiGetDeviceInstanceIdA
-;@ stub SetupDiGetDeviceInstanceIdW
+  SetupDiGetDeviceInstanceIdW  = "_SetupDiGetDeviceInstanceIdW@20"        @282
   SetupDiGetDeviceRegistryPropertyA = "_SetupDiGetDeviceRegistryPropertyA@28" @121
-;@ stub SetupDiGetDeviceRegistryPropertyW
+  SetupDiGetDeviceRegistryPropertyW = "_SetupDiGetDeviceRegistryPropertyW@28" @281
 ;@ stub SetupDiGetDriverInfoDetailA
 ;@ stub SetupDiGetDriverInfoDetailW
 ;@ stub SetupDiGetDriverInstallParamsA

@@ -118,6 +118,9 @@ ULONG Win32ExeBase::start()
   if(isPEImage())
       GameFixApply((ULONG)hinstance, szModule);
 
+  //patch 341: TLS callbacks of the exe (DLL_PROCESS_ATTACH), after all dlls are attached
+  tlsProcessAttach();
+
   //Set FPU control word to 0x27F (same as in NT)
   CONTROL87(0x27F, 0xFFF);
   dprintf(("KERNEL32: Win32ExeBase::start exe at %08xh\n",

@@ -97,6 +97,8 @@ class HMDeviceNamedPipeClass : public HMDeviceFileClass
                                     LPDWORD       arg3,
                                     BOOL          arg4);
 
+  virtual BOOL CancelIo(PHMHANDLEDATA pHMHandleData);                 //504
+
   virtual BOOL DuplicateHandle(HANDLE srchandle, PHMHANDLEDATA pHMHandleData, HANDLE  srcprocess,
                                PHMHANDLEDATA pHMSrcHandle, HANDLE  destprocess, 
                                DWORD   fdwAccess, BOOL    fInherit, DWORD   fdwOptions, DWORD   fdwOdinOptions);

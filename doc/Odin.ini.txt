@@ -35,10 +35,12 @@ HIGHMEM=0      (default = 1)
 Turns off high memory usage in Odin. Useful for Warp 4 (>fp12) systems
 that still use the old 16 bits TCPIP stack.
 
-LogPixels=120  (default = font resolution of the OS/2 display driver)
+LogPixels=120  (default = 96)
 Font resolution (dpi) the Win32 programs see on the screen, like the
 "large fonts" setting of Windows (96 = small, 120 = large, 144 = 150%).
 Text and dialogs of Win32 programs get bigger. Printers are not affected.
+Ignored while the environment variable ODIN_SCALE=100..400 is set (see
+README.md, "High resolution screens").
 
 OS2Look=1      (default = 0)
 Creates OS/2 Titlebar, system menu & min/max/close buttons. Also overrides

@@ -25,9 +25,40 @@
 
 #define DBG_LOCALLOG    DBG_dibitmap
 #include "dbglocal.h"
+#include "gdtrace.h"
 
 ULONG CalcBitmapSize(ULONG cBits, LONG cx, LONG cy);
 
+//******************************************************************************
+//Patch 740: the functions here change the bitmap header for Open32 and put the old
+//values back afterwards. The header belongs to the program and may be read only:
+//PowerPoint XP has bitmaps in the code of MSO.DLL and crashed in CreateDIBitmap. So
+//work with a copy (header and color table). buf needs BMICOPY740_SIZE bytes.
+//Returns the original for unknown headers.
+//******************************************************************************
+#define BMICOPY740_SIZE  (124 + 256*sizeof(RGBQUAD))
+BITMAPINFO *CopyBitmapInfo740(const BITMAPINFO *info, UINT usage, void *buf)
+{
+    DWORD cbHeader, cbTable = 0;
+
+    if(info == NULL) return NULL;
+    cbHeader = info->bmiHeader.biSize;
+    if(cbHeader < sizeof(BITMAPINFOHEADER) || cbHeader > 124) {
+        return (BITMAPINFO *)info;
+    }
+    if(info->bmiHeader.biBitCount <= 8) {
+        DWORD nColors = 1 << info->bmiHeader.biBitCount;
+        if(info->bmiHeader.biClrUsed && info->bmiHeader.biClrUsed < nColors)
+            nColors = info->bmiHeader.biClrUsed;
+        cbTable = nColors * ((usage == DIB_PAL_COLORS) ? sizeof(WORD) : sizeof(RGBQUAD));
+    }
+    else
+    if(info->bmiHeader.biCompression == BI_BITFIELDS && cbHeader == sizeof(BITMAPINFOHEADER)) {
+        cbTable = 3 * sizeof(DWORD);
+    }
+    memcpy(buf, info, cbHeader + cbTable);
+    return (BITMAPINFO *)buf;
+}
 //******************************************************************************
 //******************************************************************************
 HBITMAP WIN32API CreateDIBitmap(HDC hdc, const BITMAPINFOHEADER *lpbmih,
@@ -38,13 +69,27 @@ HBITMAP WIN32API CreateDIBitmap(HDC hdc, const BITMAPINFOHEADER *lpbmih,
     HBITMAP rc;
     DWORD bitfields[3];
     WORD *newbits = NULL;
+    DWORD hdrBuf[(124 + 3) / 4];
+    DWORD bmiBuf[BMICOPY740_SIZE / 4];
+
+    //patch 740: don't change the header of the program (see CopyBitmapInfo740)
+    if(lpbmih->biSize >= sizeof(BITMAPINFOHEADER) && lpbmih->biSize <= sizeof(hdrBuf)) {
+        memcpy(hdrBuf, lpbmih, lpbmih->biSize);
+        lpbmih = (BITMAPINFOHEADER *)hdrBuf;
+    }
+    if(lpbmih->biHeight < 0 && lpbmi && lpbmi->bmiHeader.biHeight < 0) {
+        BITMAPINFO *pCopy = CopyBitmapInfo740(lpbmi, fuUsage, bmiBuf);
+        if(pCopy != lpbmi) {
+            pCopy->bmiHeader.biHeight = -pCopy->bmiHeader.biHeight;
+            lpbmi = pCopy;
+        }
+    }
 
     //TEMPORARY HACK TO PREVENT CRASH IN OPEN32 (WSeB GA)
     iHeight = lpbmih->biHeight;
     if(lpbmih->biHeight < 0)
     {
         dprintf(("GDI32: CreateDIBitmap negative height! (%d,%d)", lpbmih->biWidth, lpbmih->biHeight));
-        //TODO: doesn't work if memory is readonly!!
         ((BITMAPINFOHEADER *)lpbmih)->biHeight = -lpbmih->biHeight;
 
         if(lpbInit && fdwInit == CBM_INIT)
@@ -219,6 +264,32 @@ HBITMAP WIN32API CreateDIBitmap(HDC hdc, const BITMAPINFOHEADER *lpbmih,
 }
 //******************************************************************************
 //******************************************************************************
+//Patch 267 (diagnostic): PSP 7 builds a monochrome mask for its disabled toolbar icons;
+//trace how its bitmaps are created (requested size, depth of the DC's own bitmap, real
+//depth of the result) for small bitmaps
+static void Bmp267(const char *tag, HDC hdc, HBITMAP hbm, int w, int h, UINT planes, UINT bpp)
+{
+    static int cnt267 = 0;
+    BITMAP bm, bmDc;
+
+    if(!hbm || h < 10 || h > 40 || w < 10 || w > 400 || cnt267 >= 400)
+        return;
+    cnt267++;
+    bm.bmBitsPixel = 0xFF; bm.bmPlanes = 0xFF; bm.bmWidth = 0;
+    bmDc.bmBitsPixel = 0xFF; bmDc.bmPlanes = 0xFF; bmDc.bmWidth = 0;
+    GetObjectA(hbm, sizeof(bm), &bm);
+    if(hdc)
+    {
+        HGDIOBJ hbmDc = GetCurrentObject(hdc, OBJ_BITMAP);
+        if(hbmDc) GetObjectA(hbmDc, sizeof(bmDc), &bmDc);
+    }
+    OdinTraceExt(tag, ((DWORD)(WORD)w << 16) | (WORD)h, (DWORD)hbm);
+    OdinTraceExt("BMP267-req", (planes << 16) | bpp, (DWORD)hdc);
+    OdinTraceExt("BMP267-res", (bm.bmPlanes << 16) | bm.bmBitsPixel, (DWORD)bm.bmWidth);
+    OdinTraceExt("BMP267-dc", (bmDc.bmPlanes << 16) | bmDc.bmBitsPixel, ((DWORD)(WORD)bmDc.bmWidth << 16) | (WORD)bmDc.bmHeight);
+}
+//******************************************************************************
+//******************************************************************************
 HBITMAP WIN32API CreateCompatibleBitmap( HDC hdc, int nWidth, int nHeight)
 {
     HBITMAP hBitmap;
@@ -233,7 +304,37 @@ HBITMAP WIN32API CreateCompatibleBitmap( HDC hdc, int nWidth, int nHeight)
         return 0;
     }
 
+    //Patch 268: on Windows a memory DC starts with a 1x1 monochrome bitmap, so
+    //CreateCompatibleBitmap on a fresh memory DC returns a monochrome bitmap (PSP 7 builds the mask
+    //of its disabled toolbar icons that way). Open32's default bitmap is 4 bpp, so we got a color
+    //bitmap and the DSPDxax blit painted the whole icon background gray.
+    //Patch 654: on by default (tested with PSP 7), ODIN_MONOMASK=0 switches it off. Only for the default bitmap
+    //with its 4 bpp: a program can also have selected a real 1x1 color bitmap, that one stays the model.
+    {
+        static int fMonoMask = -1;
+        if(fMonoMask < 0)
+        {
+            const char *szEnv = getenv("ODIN_MONOMASK");
+            fMonoMask = !(szEnv && szEnv[0] == '0');
+        }
+        if(fMonoMask && pHps->isMemoryPS)
+        {
+            HGDIOBJ hbmDc = GetCurrentObject(hdc, OBJ_BITMAP);
+            BITMAP  bmDc;
+            bmDc.bmWidth = 0; bmDc.bmHeight = 0;
+            if(hbmDc && GetObjectA(hbmDc, sizeof(bmDc), &bmDc) && bmDc.bmWidth == 1 && bmDc.bmHeight == 1 &&
+               bmDc.bmBitsPixel <= 4)
+            {
+                hBitmap = CreateBitmap(nWidth, nHeight, 1, 1, NULL);
+                OdinTraceExt("BMP268-mono", ((DWORD)(WORD)nWidth << 16) | (WORD)nHeight, (DWORD)hBitmap);
+                if(hBitmap)
+                    return hBitmap;
+            }
+        }
+    }
     hBitmap = O32_CreateCompatibleBitmap(hdc, nWidth, nHeight);
+    OdinTraceExt("BMP268-mem", pHps->isMemoryPS, (DWORD)hdc);
+    Bmp267("BMP267-compat", hdc, hBitmap, nWidth, nHeight, 0, 0);
     if(hBitmap) {
         STATS_CreateCompatibleBitmap(hBitmap,hdc, nWidth, nHeight);
         if(pHps->hwnd == 1) { //1 == HWND_DESKTOP
@@ -260,6 +361,7 @@ HBITMAP WIN32API CreateBitmap(int nWidth, int nHeight, UINT cPlanes,
     HBITMAP hBitmap;
 
     hBitmap = O32_CreateBitmap(nWidth, nHeight, cPlanes, cBitsPerPel, lpvBits);
+    Bmp267("BMP267-create", 0, hBitmap, nWidth, nHeight, cPlanes, cBitsPerPel);
     if(hBitmap) STATS_CreateBitmap(hBitmap,nWidth, nHeight, cPlanes, cBitsPerPel, lpvBits);
     return(hBitmap);
 }
@@ -318,10 +420,27 @@ HBITMAP WIN32API CreateDIBSection( HDC hdc, BITMAPINFO *pbmi, UINT iUsage,
     int     iHeight, iWidth;
     BOOL    fCreateDC = FALSE;
     BYTE    bmiBuf[sizeof(BITMAPINFOHEADER) + 256*sizeof(RGBQUAD)];
+    DWORD   copyBuf[BMICOPY740_SIZE / 4];
 
     dprintf(("GDI32: CreateDIBSection %x %x %x %x %x %d", hdc, pbmi, iUsage, ppvBits, hSection, dwOffset));
 
     pbmi = NormalizeBitmapInfo(pbmi, iUsage, bmiBuf);
+    if((BYTE *)pbmi != bmiBuf) {        //patch 740: work with a copy
+        pbmi = CopyBitmapInfo740(pbmi, iUsage, copyBuf);
+    }
+    {
+        GD_TRACE_FIRST(100) {
+            OdinTraceExt("GDI-dibsection", (DWORD)hdc, GD_XY(pbmi->bmiHeader.biBitCount, iUsage));
+            OdinTraceExt("GDI-dibsection-size", GD_XY(pbmi->bmiHeader.biWidth, pbmi->bmiHeader.biHeight),
+                         pbmi->bmiHeader.biClrUsed);
+            if(pbmi->bmiHeader.biBitCount <= 8)
+            {
+                OdinTraceExt("GDI-dibsection-col0", ((DWORD *)pbmi->bmiColors)[0], ((DWORD *)pbmi->bmiColors)[1]);
+                if(pbmi->bmiHeader.biBitCount == 8 && (pbmi->bmiHeader.biClrUsed == 0 || pbmi->bmiHeader.biClrUsed > 100))
+                    OdinTraceExt("GDI-dibsection-col10", ((DWORD *)pbmi->bmiColors)[10], ((DWORD *)pbmi->bmiColors)[100]);
+            }
+        }
+    }
 
     //SvL: 13-9-98: StarCraft uses bitmap with negative height
     iWidth = pbmi->bmiHeader.biWidth;
@@ -356,18 +475,27 @@ HBITMAP WIN32API CreateDIBSection( HDC hdc, BITMAPINFO *pbmi, UINT iUsage,
         {
             PalSize = dsect->GetBitCount();
 
-            if(!ppvBits && PalSize <= 8)
+            /* DIB_PAL_COLORS: the color "table" holds indices into the DC's palette.
+             * (This used to be done for every section created without ppvBits, also
+             * for DIB_RGB_COLORS: the section's own colors were replaced by the DC's
+             * default palette. FS98 setup: its 256 color picture lost its colors.) */
+            if(iUsage == DIB_PAL_COLORS && PalSize <= 8)
             {
-                ULONG Pal[256], nrcolors;
-                LOGPALETTE tmpPal = { 0x300,1,{0,0,0,0}};
+                PALETTEENTRY Pal[256], Tab[256];
+                UINT     nrcolors, ncols, i;
                 HPALETTE hpalCur;
+                WORD    *pIdx = (WORD *)pbmi->bmiColors;
 
                 // Now get the current Palette from the DC
-                hpalCur = GetCurrentObject(hdc, OBJ_PAL);
-
-                // and use it to set the DIBColorTable
-                nrcolors = GetPaletteEntries( hpalCur, 0, 1<<PalSize, (LPPALETTEENTRY)&Pal);
-                dsect->SetDIBColorTable(0, nrcolors, (LPPALETTEENTRY)&Pal);
+                hpalCur  = GetCurrentObject(hdc, OBJ_PAL);
+                nrcolors = GetPaletteEntries(hpalCur, 0, 256, Pal);
+                ncols    = pbmi->bmiHeader.biClrUsed ? pbmi->bmiHeader.biClrUsed : (1 << PalSize);
+                if(ncols > 256) ncols = 256;
+                if(nrcolors) {
+                    for(i = 0; i < ncols; i++)
+                        Tab[i] = Pal[pIdx[i] < nrcolors ? pIdx[i] : 0];
+                    dsect->SetDIBColorTable(0, ncols, Tab);
+                }
             }
 
             if(ppvBits!=NULL)
@@ -437,6 +565,13 @@ UINT WIN32API SetDIBColorTable(HDC hdc, UINT uStartIndex, UINT cEntries,
     DIBSection *dsect = DIBSection::findHDC(hdc);
 
     dprintf(("GDI32: SetDIBColorTable %x %d,%d %x", hdc, uStartIndex, cEntries, pColors));
+    {
+        GD_TRACE_FIRST(100) {
+            OdinTraceExt("GDI-setdibcoltab", (DWORD)hdc | (dsect ? 0 : 0x80000000), GD_XY(uStartIndex, cEntries));
+            if(pColors && cEntries > 20)
+                OdinTraceExt("GDI-setdibcoltab-col", ((DWORD *)pColors)[10], ((DWORD *)pColors)[20]);
+        }
+    }
     if(dsect)
     {
          return(dsect->SetDIBColorTable(uStartIndex, cEntries, pColors));
@@ -479,6 +614,30 @@ BOOL WIN32API SetBitmapDimensionEx( HBITMAP arg1, int arg2, int arg3, PSIZE  arg
 {
     dprintf(("GDI32: SetBitmapDimensionEx"));
     return O32_SetBitmapDimensionEx(arg1, arg2, arg3, arg4);
+}
+//******************************************************************************
+//Patch 657: PM's bitmaps need not keep the 4th byte (alpha) of 32 bpp data. Chromium makes its custom cursors with
+//SetDIBits(0, ...) followed by CreateIconIndirect, which reads the pixels with GetDIBits: the alpha values of the
+//last such SetDIBits are kept here (bottom-up) until they have been read once.
+//******************************************************************************
+#define ALPHA657_MAX 128
+static BYTE    alpha657[ALPHA657_MAX*ALPHA657_MAX];
+static HBITMAP hbmAlpha657 = 0;
+static int     cxAlpha657, cyAlpha657;
+
+static void KeepAlpha657(HBITMAP hBitmap, const BITMAPINFOHEADER *bih, const BYTE *pBits)
+{
+    int w = bih->biWidth, h = abs(bih->biHeight), x, y;
+
+    hbmAlpha657 = 0;
+    if(!pBits || w <= 0 || h <= 0 || w > ALPHA657_MAX || h > ALPHA657_MAX) return;
+    for(y = 0; y < h; y++) {
+        const BYTE *row = pBits + ((bih->biHeight < 0) ? h - 1 - y : y) * w * 4;
+        for(x = 0; x < w; x++) alpha657[y*w + x] = row[x*4 + 3];
+    }
+    cxAlpha657  = w;
+    cyAlpha657  = h;
+    hbmAlpha657 = hBitmap;
 }
 //******************************************************************************
 //******************************************************************************
@@ -554,6 +713,21 @@ int WIN32API GetDIBits(HDC hdc, HBITMAP hBitmap, UINT uStartScan, UINT cScanLine
     }
     else
         nrlines = O32_GetDIBits(hdcMem, hBitmap, uStartScan, cScanLines, lpvBits, lpbi, uUsage);
+
+    if(lpvBits && hbmAlpha657 != 0 && hBitmap == hbmAlpha657 && lpbi->bmiHeader.biBitCount == 32 &&
+       lpbi->bmiHeader.biHeight >= 0 && uStartScan == 0 && cScanLines == cyAlpha657 && nrlines > 0)
+    {//patch 657
+        for(int i657 = 0; i657 < cxAlpha657*cyAlpha657; i657++)
+            ((BYTE *)lpvBits)[i657*4 + 3] = alpha657[i657];
+        hbmAlpha657 = 0;
+    }
+
+    //691: the query without a buffer must return the size of the bits
+    if(!lpvBits && nrlines && lpbi->bmiHeader.biSizeImage == 0 && lpbi->bmiHeader.biBitCount != 0) {
+        LONG height691 = lpbi->bmiHeader.biHeight;
+        if(height691 < 0) height691 = -height691;
+        lpbi->bmiHeader.biSizeImage = DIB_GetDIBWidthBytes(lpbi->bmiHeader.biWidth, lpbi->bmiHeader.biBitCount) * height691;
+    }
 
     if(lpvBits) {
         //WGSS always sets it to BI_RGB
@@ -634,8 +808,64 @@ int WIN32API SetDIBits(HDC hdc, HBITMAP hBitmap, UINT startscan, UINT numlines, 
     int ret;
     DWORD bitfields[3];
     WORD *newbits = NULL;
+    DWORD bmiBuf[BMICOPY740_SIZE / 4];
+
+    pBitmapInfo = CopyBitmapInfo740(pBitmapInfo, usage, bmiBuf);     //patch 740
 
     dprintf(("GDI32: SetDIBits %x %x %x %x %x %x %x", hdc, hBitmap, startscan, numlines, pBits, pBitmapInfo, usage));
+    {
+        GD_TRACE_FIRST(100) {
+            OdinTraceExt("GDI-setdibits", (DWORD)hBitmap, GD_XY(pBitmapInfo->bmiHeader.biBitCount, usage));
+            OdinTraceExt("GDI-setdibits-size", GD_XY(pBitmapInfo->bmiHeader.biWidth, pBitmapInfo->bmiHeader.biHeight), GD_XY(startscan, numlines));
+            if(pBitmapInfo->bmiHeader.biBitCount == 8 && (pBitmapInfo->bmiHeader.biClrUsed == 0 || pBitmapInfo->bmiHeader.biClrUsed > 20))
+                OdinTraceExt("GDI-setdibits-col", ((DWORD *)pBitmapInfo->bmiColors)[10], ((DWORD *)pBitmapInfo->bmiColors)[20]);
+        }
+    }
+
+    if(pBitmapInfo->bmiHeader.biBitCount == 8 && DIBSection::getSection() != NULL) {
+        DIBSection *dsect = DIBSection::findObj(hBitmap);
+        if(dsect) {
+            int n = dsect->SetDIBits8(startscan, numlines, pBits, (const BITMAPINFO_W *)pBitmapInfo, usage);
+            if(n >= 0) return n;
+        }
+    }
+
+    //patch 644: see SetDIBitsToDevice_ (blit.cpp); not needed when the whole bitmap is replaced
+    if(startscan != 0 || numlines != abs(pBitmapInfo->bmiHeader.biHeight)) {
+        DIBSECTION_CHECK_IF_DIRTY_BMP(hBitmap);
+    }
+
+    //patch 656: Windows needs no DC for DIB_RGB_COLORS and Chromium passes 0 for its custom cursors. Open32 rejected
+    //that, the bitmap stayed empty. 32 bpp data for a DIB section is written into its memory: PM's bitmap need not
+    //keep the 4th byte (alpha). Everything else gets a DC.
+    if(hdc == 0) {
+        const BITMAPINFOHEADER *bih = &pBitmapInfo->bmiHeader;
+        DIBSection *dsect = (DIBSection::getSection() != NULL) ? DIBSection::findObj(hBitmap) : NULL;
+        int   h = abs(bih->biHeight);
+
+        if(usage == DIB_RGB_COLORS && bih->biBitCount == 32 && bih->biCompression == BI_RGB && startscan == 0 && numlines == h)
+            KeepAlpha657(hBitmap, bih, (const BYTE *)pBits);
+
+        if(dsect && pBits && usage == DIB_RGB_COLORS && bih->biBitCount == 32 && bih->biCompression == BI_RGB &&
+           dsect->GetBitCount() == 32 && dsect->GetWidth() == bih->biWidth && dsect->GetHeight() == h &&
+           startscan == 0 && numlines == h && dsect->GetDIBObject())
+        {
+            int   stride = bih->biWidth * 4;
+            BOOL  flip   = (bih->biHeight < 0) != (dsect->isTopDown() != 0);
+
+            if(dsect->isInvalid()) dsect->sync();
+            for(int y = 0; y < h; y++)
+                memcpy(dsect->GetDIBObject() + (flip ? h - 1 - y : y) * stride, (const char *)pBits + y * stride, stride);
+            dsect->setDirty();
+            dsect->flush();
+            return h;
+        }
+        HDC hdcTmp = CreateCompatibleDC(0);
+        if(hdcTmp == 0) return 0;
+        ret = SetDIBits(hdcTmp, hBitmap, startscan, numlines, pBits, pBitmapInfo, usage);
+        DeleteDC(hdcTmp);
+        return ret;
+    }
 
     //SvL: Open32's SetDIBits really messes things up for 1 bpp bitmaps, must use SetBitmapBits
     if(pBitmapInfo->bmiHeader.biBitCount == 1 && startscan == 0 && numlines == pBitmapInfo->bmiHeader.biHeight)
@@ -712,7 +942,6 @@ int WIN32API SetDIBits(HDC hdc, HBITMAP hBitmap, UINT startscan, UINT numlines, 
         INT rc = -1;
         long lLineByte;
 
-        //TODO: doesn't work if memory is readonly!!
         ((BITMAPINFO *)pBitmapInfo)->bmiHeader.biHeight = -pBitmapInfo->bmiHeader.biHeight;
 
         lLineByte = DIB_GetDIBWidthBytes(pBitmapInfo->bmiHeader.biWidth, pBitmapInfo->bmiHeader.biBitCount);
@@ -732,7 +961,6 @@ int WIN32API SetDIBits(HDC hdc, HBITMAP hBitmap, UINT startscan, UINT numlines, 
         }
         else DebugInt3();
 
-        //TODO: doesn't work if memory is readonly!!
         ((BITMAPINFO *)pBitmapInfo)->bmiHeader.biHeight = -pBitmapInfo->bmiHeader.biHeight;
     }
     else {

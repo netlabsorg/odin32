@@ -211,9 +211,26 @@ static LRESULT PROGRESS_Draw (PROGRESS_INFO *infoPtr, HDC hdc)
  * Draw the progress bar. The background need not be erased.
  * If dc!=0, it draws on it
  */
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 static LRESULT PROGRESS_Paint (PROGRESS_INFO *infoPtr, HDC hdc)
 {
     PAINTSTRUCT ps;
+    static unsigned long paint334 = 0;
+    RECT rc334;
+
+    /* Patch 334: does the progress bar get WM_PAINT, with what size and value */
+    if (paint334 < 40 || !(paint334 & 63))
+    {
+        GetClientRect (infoPtr->Self, &rc334);
+        OdinTraceExt("PRG334-paint", (DWORD)infoPtr->Self,
+                     ((DWORD)infoPtr->CurVal << 16) | (infoPtr->MaxVal & 0xFFFF));
+        OdinTraceExt("PRG334-rect", ((DWORD)rc334.right << 16) | (rc334.bottom & 0xFFFF),
+                     (hdc ? 1 : 0) | (IsWindowVisible(infoPtr->Self) ? 2 : 0) |
+                     ((DWORD)GetWindowLongW(infoPtr->Self, GWL_STYLE) & 0xFFFF0000));
+    }
+    paint334++;
+
     if (hdc) return PROGRESS_Draw (infoPtr, hdc);
     hdc = BeginPaint (infoPtr->Self, &ps);
     PROGRESS_Draw (infoPtr, hdc);

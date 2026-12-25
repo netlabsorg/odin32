@@ -628,7 +628,7 @@ RTFFont	*fp;
 	{
 		if ((fp = RTFGetFont (rtfParam)) != (RTFFont *) NULL)
 		{
-			if (strncmp (fp->rtfFName, "Symbol", 6) == 0)
+			if (fp->rtfFName != (char *) NULL && strncmp (fp->rtfFName, "Symbol", 6) == 0)
 				curCharSet = rtfCSSymbol;
 			else
 				curCharSet = rtfCSGeneral;
@@ -641,13 +641,15 @@ RTFFont	*fp;
 		{
 		case rtfBeginGroup:
 			if (csTop >= maxCSStack)
-				RTFPanic ("_RTFGetToken: stack overflow");
-			csStack[csTop++] = curCharSet;
+				csTop++;	/* odin 667: count only, was written behind the array */
+			else
+				csStack[csTop++] = curCharSet;
 			break;
 		case rtfEndGroup:
 			if (csTop <= 0)
-				RTFPanic ("_RTFGetToken: stack underflow");
-			curCharSet = csStack[--csTop];
+				break;
+			if (--csTop < maxCSStack)
+				curCharSet = csStack[csTop];
 			RTFSetCharSet (curCharSet);
 			break;
 		}
@@ -1160,143 +1162,73 @@ int RTFGetCharSet(void)
 
 static void ReadFontTbl(void)
 {
+	/*
+	 * odin 667: rewritten. The old reader expected every entry to look exactly
+	 * like {\f0 name;}. With other groups inside an entry (Word writes
+	 * {\*\falt ...} after the name) it lost count of the braces, read on to the
+	 * end of the text and stayed there for ever, allocating a font entry each
+	 * time (license page of msxml6_x86.msi). Now the braces are counted; groups
+	 * inside an entry are ignored, and so is everything else we don't know.
+	 */
 RTFFont	*fp = NULL;
-char	buf[rtfBufSiz], *bp;
-int	old = -1;
-char	*fn = "ReadFontTbl";
+char	buf[rtfBufSiz];
+int	len = 0, level = 1, base = 1;
 
-    TRACE("\n");
-
+	buf[0] = '\0';
 	for (;;)
 	{
 		(void) RTFGetToken ();
+		if (rtfClass == rtfEOF)
+			return;
+		if (RTFCheckCM (rtfGroup, rtfBeginGroup))
+		{
+			if (++level == 2 && fp == (RTFFont *) NULL)
+				base = 2;	/* entries with braces */
+			continue;
+		}
 		if (RTFCheckCM (rtfGroup, rtfEndGroup))
-			break;
-		if (old < 0)		/* first entry - determine tbl type */
 		{
-			if (RTFCheckCMM (rtfControl, rtfCharAttr, rtfFontNum))
-				old = 1;	/* no brace */
-			else if (RTFCheckCM (rtfGroup, rtfBeginGroup))
-				old = 0;	/* brace */
-			else			/* can't tell! */
-				RTFPanic ("%s: Cannot determine format", fn);
-		}
-		if (old == 0)		/* need to find "{" here */
-		{
-			if (!RTFCheckCM (rtfGroup, rtfBeginGroup))
-				RTFPanic ("%s: missing \"{\"", fn);
-			(void) RTFGetToken ();	/* yes, skip to next token */
-		}
-		if ((fp = New (RTFFont)) == (RTFFont *) NULL)
-			RTFPanic ("%s: cannot allocate font entry", fn);
-
-		fp->rtfNextFont = fontList;
-		fontList = fp;
-
-		fp->rtfFName = (char *) NULL;
-		fp->rtfFAltName = (char *) NULL;
-		fp->rtfFNum = -1;
-		fp->rtfFFamily = 0;
-		fp->rtfFCharSet = 0;
-		fp->rtfFPitch = 0;
-		fp->rtfFType = 0;
-		fp->rtfFCodePage = 0;
-
-		while (rtfClass != rtfEOF
-		       && !RTFCheckCM (rtfText, ';')
-		       && !RTFCheckCM (rtfGroup, rtfEndGroup))
-		{
-			if (rtfClass == rtfControl)
-			{
-				switch (rtfMajor)
-				{
-				default:
-					/* ignore token but announce it */
-					RTFMsg ("%s: unknown token \"%s\"\n",
-							fn, rtfTextBuf);
-				case rtfFontFamily:
-					fp->rtfFFamily = rtfMinor;
-					break;
-				case rtfCharAttr:
-					switch (rtfMinor)
-					{
-					default:
-						break;	/* ignore unknown? */
-					case rtfFontNum:
-						fp->rtfFNum = rtfParam;
-						break;
-					}
-					break;
-				case rtfFontAttr:
-					switch (rtfMinor)
-					{
-					default:
-						break;	/* ignore unknown? */
-					case rtfFontCharSet:
-						fp->rtfFCharSet = rtfParam;
-						break;
-					case rtfFontPitch:
-						fp->rtfFPitch = rtfParam;
-						break;
-					case rtfFontCodePage:
-						fp->rtfFCodePage = rtfParam;
-						break;
-					case rtfFTypeNil:
-					case rtfFTypeTrueType:
-						fp->rtfFType = rtfParam;
-						break;
-					}
-					break;
-				}
-			}
-			else if (RTFCheckCM (rtfGroup, rtfBeginGroup))	/* dest */
-			{
-				RTFSkipGroup ();	/* ignore for now */
-			}
-			else if (rtfClass == rtfText)	/* font name */
-			{
-				bp = buf;
-				while (rtfClass != rtfEOF
-					&& !RTFCheckCM (rtfText, ';')
-					&& !RTFCheckCM (rtfGroup, rtfEndGroup))
-				{
-					*bp++ = rtfMajor;
-					(void) RTFGetToken ();
-				}
-
-				/* FIX: in some cases the <fontinfo> isn't finished with a semi-column */
-				if(RTFCheckCM (rtfGroup, rtfEndGroup))
-				{
-				  RTFUngetToken ();
-				}
-				*bp = '\0';
+			--level;
+			if (level < base && fp != (RTFFont *) NULL)
+			{			/* name without semicolon */
 				fp->rtfFName = RTFStrSave (buf);
-				if (fp->rtfFName == (char *) NULL)
-					RTFPanic ("%s: cannot allocate font name", fn);
-				/* already have next token; don't read one */
-				/* at bottom of loop */
-				continue;
+				fp = (RTFFont *) NULL;
 			}
-			else
-			{
-				/* ignore token but announce it */
-				RTFMsg ("%s: unknown token \"%s\"\n",
-							fn, rtfTextBuf);
-			}
-			(void) RTFGetToken ();
+			if (level < 1)
+				break;
+			if (level == 1)
+				base = 1;
+			continue;
 		}
-		if (old == 0)	/* need to see "}" here */
+		if (level != base)
+			continue;
+		if (RTFCheckCMM (rtfControl, rtfCharAttr, rtfFontNum))
 		{
-			(void) RTFGetToken ();
-			if (!RTFCheckCM (rtfGroup, rtfEndGroup))
-				RTFPanic ("%s: missing \"}\"", fn);
+			if (fp != (RTFFont *) NULL)
+				fp->rtfFName = RTFStrSave (buf);
+			if ((fp = New (RTFFont)) == (RTFFont *) NULL)
+				continue;
+			memset (fp, 0, sizeof (*fp));
+			fp->rtfFNum = rtfParam;
+			fp->rtfNextFont = fontList;
+			fontList = fp;
+			len = 0;
+			buf[0] = '\0';
+		}
+		else if (fp != (RTFFont *) NULL && rtfClass == rtfText)
+		{
+			if (rtfMajor == ';')
+			{
+				fp->rtfFName = RTFStrSave (buf);
+				fp = (RTFFont *) NULL;
+			}
+			else if (len < rtfBufSiz - 1)
+			{
+				buf[len++] = (char) rtfMajor;
+				buf[len] = '\0';
+			}
 		}
 	}
-	if (fp->rtfFNum == -1)
-		RTFPanic ("%s: missing font number", fn);
-/*
- * Could check other pieces of structure here, too, I suppose.
- */
 	RTFRouteToken ();	/* feed "}" back to router */
 }
 
@@ -1321,6 +1253,8 @@ char		*fn = "ReadColorTbl";
 	for (;;)
 	{
 		(void) RTFGetToken ();
+		if (rtfClass == rtfEOF)
+			return;		/* odin 667: never loop at the end of the text */
 		if (RTFCheckCM (rtfGroup, rtfEndGroup))
 			break;
 		if ((cp = New (RTFColor)) == (RTFColor *) NULL)
@@ -1363,6 +1297,8 @@ char		*fn = "ReadStyleSheet";
 	for (;;)
 	{
 		(void) RTFGetToken ();
+		if (rtfClass == rtfEOF)
+			return;		/* odin 667: never loop at the end of the text */
 		if (RTFCheckCM (rtfGroup, rtfEndGroup))
 			break;
 		if ((sp = New (RTFStyle)) == (RTFStyle *) NULL)

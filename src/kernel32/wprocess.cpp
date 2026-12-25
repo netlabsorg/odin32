@@ -21,6 +21,10 @@
 #include <odinwrap.h>
 #include <os2win.h>
 #include "odintrace.h"
+extern "C" void OdinNoteChildProcess(HANDLE h, DWORD pid);   // process.cpp
+extern "C" void OdinNoteDetached637(HANDLE h);               // process.cpp
+extern "C" void OdinXprocLaunch531(const char *cmd, BOOL inherit, DWORD pid);   // kobjects.cpp
+extern "C" void OdinXprocInherit534(const char *cmd, BOOL inherit);             // kobjects.cpp
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,7 +103,45 @@ PDB          ProcessPDB = {0};
 ENVDB        ProcessENVDB = {0};
 CONCTRLDATA  ProcessConCtrlData = {0};
 STARTUPINFOA StartupInfo = {0};
-CHAR         unknownPDBData[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 ,0 ,0};
+/* The TEB's "PEB" is the Win9x PDB; NT programs find RTL_USER_PROCESS_PARAMETERS
+ * through PEB+0x10. Laid out as on NT (Flags = 1: normalized), filled in
+ * OdinFillProcessParameters() once the EXE path is known. */
+DWORD        unknownPDBData[0x2A0/4] = {0x2A0, 0x2A0, 1};
+/* NT reads PEB+0xA0 as LoaderLock (RTL_CRITICAL_SECTION*): chrome_elf checks
+ * LoaderLock->OwningThread == own thread id. Never held: OwningThread = 0. */
+static DWORD pdbLoaderLock[6] = {0, (DWORD)-1, 0, 0, 0, 0};
+static WCHAR ppImagePath[MAX_PATH], ppCurDir[MAX_PATH + 1];
+
+static void ppSetString(int off, WCHAR *str)
+{
+    int len = str ? lstrlenW(str) * 2 : 0;
+    unknownPDBData[off/4]     = len | ((len + 2) << 16);     /* Length, MaximumLength */
+    unknownPDBData[off/4 + 1] = (DWORD)str;
+}
+
+extern "C" void OdinFillProcessParameters(const char *exepath)
+{
+    static WCHAR empty[1] = {0};
+    int n;
+
+    if (exepath)
+        MultiByteToWideChar(CP_ACP, 0, exepath, -1, ppImagePath, MAX_PATH);
+    n = GetCurrentDirectoryW(MAX_PATH, ppCurDir);
+    if (n > 0 && n < MAX_PATH && ppCurDir[n-1] != '\\') { ppCurDir[n] = '\\'; ppCurDir[n+1] = 0; }
+
+    unknownPDBData[0x18/4] = (DWORD)GetStdHandle(STD_INPUT_HANDLE);
+    unknownPDBData[0x1C/4] = (DWORD)GetStdHandle(STD_OUTPUT_HANDLE);
+    unknownPDBData[0x20/4] = (DWORD)GetStdHandle(STD_ERROR_HANDLE);
+    ppSetString(0x24, ppCurDir);                 /* CurrentDirectory.DosPath */
+    ppSetString(0x30, empty);                    /* DllPath */
+    ppSetString(0x38, ppImagePath);              /* ImagePathName */
+    ppSetString(0x40, (WCHAR *)pszCmdLineW);     /* CommandLine */
+    unknownPDBData[0x48/4] = (DWORD)GetEnvironmentStringsW();   /* Environment */
+    ppSetString(0x70, ppImagePath);              /* WindowTitle */
+    ppSetString(0x78, empty);                    /* DesktopInfo */
+    ppSetString(0x80, empty);                    /* ShellInfo */
+    ppSetString(0x88, empty);                    /* RuntimeData */
+}
 USHORT       ProcessTIBSel = 0;
 DWORD       *TIBFlatPtr    = 0;
 
@@ -153,6 +195,38 @@ TEB *WIN32API GetTEBFromThreadId(ULONG threadId)
 }
 //******************************************************************************
 //******************************************************************************
+/* Patch 609 (only with ODIN_STKPROF=1, prof604.h): the last two words of the free area in the thread block
+ * take the place of the last indirect call of Chromium in this thread and its frame pointer. */
+#define PROF609_WORD 637                /* of pad6[639] */
+extern "C" ULONG OdinProf609Offset(void)        /* 0: no room */
+{
+    TEB *teb = (TEB *)0x10000;
+    if(sizeof(teb->o.odin) > PROF609_WORD * sizeof(DWORD)) return 0;
+    return (ULONG)&teb->o.pad6[PROF609_WORD] - 0x10000;
+}
+/* that place and its callers; under the list lock, so the thread cannot go away meanwhile */
+extern "C" int OdinProf609Walk(ULONG tid, ULONG *out, int most)
+{
+    int n = 0;
+    threadListMutex.enter();
+    for(TEB *teb = threadList; teb; teb = teb->o.odin.next) {
+        if((teb->o.odin.threadId & 0xFFFF) != tid) continue;
+        ULONG hi = (ULONG)teb->stack_top, lo = (ULONG)teb->stack_low;
+        ULONG bp = teb->o.pad6[PROF609_WORD + 1];
+        if(lo > hi) { ULONG x = lo; lo = hi; hi = x; }
+        if(!teb->o.pad6[PROF609_WORD]) break;
+        out[n++] = teb->o.pad6[PROF609_WORD];
+        while(n < most && !(bp & 3) && bp >= lo && bp < hi && hi - bp >= 8) {    /* 661: bp + 8 wrapped around for FFFFFFFC */
+            ULONG next = ((volatile ULONG *)bp)[0];
+            out[n++] = ((volatile ULONG *)bp)[1];
+            if(next <= bp) break;
+            bp = next;
+        }
+        break;
+    }
+    threadListMutex.leave();
+    return n;
+}
 TEB *WIN32API GetTEBFromThreadHandle(HANDLE hThread)
 {
  TEB *teb = threadList;
@@ -221,6 +295,9 @@ TEB *WIN32API CreateTEB(HANDLE hThread, DWORD dwThreadId)
 
     winteb->o.odin.hThread  = hThread;
     winteb->o.odin.threadId = dwThreadId;
+    /* NT ClientId at TEB+0x20/0x24: chrome_elf compares TEB+0x24 with LoaderLock->OwningThread */
+    winteb->pid = (void *)GetCurrentProcessId();
+    winteb->tid = (void *)dwThreadId;
 
     // Event semaphore (auto-reset) to signal message post to MsgWaitForMultipleObjects
     winteb->o.odin.hPostMsgEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -230,6 +307,11 @@ TEB *WIN32API CreateTEB(HANDLE hThread, DWORD dwThreadId)
 //******************************************************************************
 // Set up the TIB selector and memory for the main thread
 //******************************************************************************
+// patch 545: when (ms) the steps in here were reached, written by kobjects.cpp
+extern "C" DWORD OdinMain545[10];
+DWORD OdinMain545[10] = {0};
+#define MT545(n) (OdinMain545[n] = GetTickCount())
+
 TEB *WIN32API InitializeMainThread()
 {
     HANDLE hThreadMain;
@@ -238,6 +320,7 @@ TEB *WIN32API InitializeMainThread()
     //Allocate one dword to store the flat address of our TEB
     dprintf(("InitializeMainThread Process handle %x, id %x", GetCurrentProcess(), GetCurrentProcessId()));
 
+    MT545(0);
     TIBFlatPtr = (DWORD *)OSLibAllocThreadLocalMemory(1);
     if(TIBFlatPtr == 0) {
         dprintf(("InitializeTIB: local thread memory alloc failed!!"));
@@ -248,13 +331,16 @@ TEB *WIN32API InitializeMainThread()
     //     handle of thread 0
     hThreadMain = HMCreateThread(NULL, 0, 0, 0, 0, 0, TRUE);
 
+    MT545(1);
     //create and initialize TEB
     teb = CreateTEB(hThreadMain, GetCurrentThreadId());
+    MT545(2);
     if(teb == NULL || InitializeThread(teb, TRUE) == FALSE) {
         DebugInt3();
         return NULL;
     }
 
+    MT545(3);
     ProcessTIBSel              = teb->teb_sel;
 
     //todo initialize PDB during process creation
@@ -267,11 +353,7 @@ TEB *WIN32API InitializeMainThread()
     ProcessPDB.system_heap     = GetProcessHeap();
     ProcessPDB.parent          = 0;
     ProcessPDB.group           = &ProcessPDB;
-    {   /* PEB+0xA0 is the loader lock (RTL_CRITICAL_SECTION*): chrome_elf.dll checks whether the current thread
-         * owns it (OwningThread at +0x0C).  The Odin loader has no such lock, so point it at an one that no thread owns (a thread id of 1 never matches the TEB's, which is 0). */
-        static DWORD loaderLock[6] = {0, (DWORD)-1, 0, 1, 0, 0};   /* OwningThread (+0x0C) must differ from the TEB thread id (0 here) */
-        ProcessPDB.priority    = (DWORD)loaderLock;
-    }
+    ProcessPDB.priority        = (DWORD)&pdbLoaderLock[0];  /* PEB+0xA0 = NT LoaderLock (field unused by Odin) */
     {   /* the TEB's "PEB" pointer is this PDB: NT programs read OSMajorVersion/OSMinorVersion/OSBuildNumber
          * at PEB offsets 0xA4/0xA8/0xAC (unused PDB fields here) */
         DWORD ver = GetVersion();
@@ -286,6 +368,7 @@ TEB *WIN32API InitializeMainThread()
     ProcessPDB.tls_bits[0]     = 0; //all tls slots are free
     ProcessPDB.tls_bits[1]     = 0;
 
+    MT545(4);
     GetSystemTime(&ProcessPDB.creationTime);
 
     /* Initialize the critical section */
@@ -307,7 +390,9 @@ TEB *WIN32API InitializeMainThread()
 
     ProcessPDB.unknown10       = (PVOID)&unknownPDBData[0];
     //initialize the startup info part of the db entry.
+    MT545(5);
     O32_GetStartupInfo(&StartupInfo);
+    MT545(6);
     StartupInfo.cb             = sizeof(StartupInfo);
     /* Set some defaults as GetStartupInfo() used to set... */
     if (!(StartupInfo.dwFlags & STARTF_USESHOWWINDOW))
@@ -323,6 +408,7 @@ TEB *WIN32API InitializeMainThread()
     ProcessENVDB.hStdout = StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     ProcessENVDB.hStderr = StartupInfo.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
 
+    MT545(7);
     return teb;
 }
 //******************************************************************************
@@ -360,8 +446,10 @@ BOOL WIN32API InitializeThread(TEB *winteb, BOOL fMainThread)
     SID_IDENTIFIER_AUTHORITY sidIdAuth = {0};
     winteb->o.odin.threadinfo.dwType = SECTYPE_PROCESS | SECTYPE_INITIALIZED;
 
+    if(fMainThread) MT545(8);
     RtlAllocateAndInitializeSid(&sidIdAuth, 1, 0, 0, 0, 0, 0, 0, 0, 0, &winteb->o.odin.threadinfo.SidUser.User.Sid);
 
+    if(fMainThread) MT545(9);
     winteb->o.odin.threadinfo.SidUser.User.Attributes = 0; //?????????
 
     winteb->o.odin.threadinfo.pTokenGroups = (TOKEN_GROUPS*)malloc(sizeof(TOKEN_GROUPS));
@@ -576,12 +664,41 @@ int _LNK_CONV callback_function(const void *pentry, size_t sz, int useflag, int 
 //******************************************************************************
 //******************************************************************************
 #endif
+extern "C" void __stdcall OdinExitWatchdog(unsigned long reason);    //hangdump.cpp
+
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+// patch 546: the OS/2 thread that ends the process, see exceptions.cpp
+extern "C" unsigned long OdinCurrentTid(void);      // hangdump.cpp
+extern "C" volatile unsigned long OdinExitTid546;
+volatile unsigned long OdinExitTid546 = 0;
+extern "C" void OdinMarkFlush553(void);              // patch 553, oslibdos.cpp
+
 VOID WIN32API ExitProcess(DWORD exitcode)
 {
     HANDLE hThread = GetCurrentThread();
     TEB   *teb;
 
+    OdinEvent348("EXIT", exitcode, (DWORD)__builtin_return_address(0), 0);
+    OdinMarkFlush553();
     OdinTrace("ExitProcess", NULL, exitcode, (DWORD)__builtin_return_address(0));
+    //Patch 353 (diagnostic): exit code 3 is abort() of the C runtime. Show who
+    //called it: every stack value that points into the code of a loaded module
+    //(LibreOffice ends with abort() without a C++ exception, soff17.log).
+    if(exitcode == 3 && getenv("ODIN_TRACE")) {
+        DWORD *stk = (DWORD *)&hThread;
+        int    found = 0, i;
+        for(i = 0; i < 2048 && found < 32; i++) {
+            if(IsBadReadPtr(stk + i, 4)) break;
+            DWORD v = stk[i];
+            if(v < 0x00400000 || v >= 0xC0000000) continue;
+            Win32ImageBase *img = Win32DllBase::findModuleByAddr(v);
+            if(img == NULL && WinExe && WinExe->insideModule(v)) img = WinExe;
+            if(img == NULL || !img->insideModuleCode(v)) continue;
+            OdinTrace("ABRT353-ra", img->getModuleName(), v - (DWORD)img->getInstanceHandle(), (DWORD)(stk + i));
+            found++;
+        }
+    }
+    OdinExitWatchdog(2);        //hangdump.cpp: asks the user if a DirectX program hangs while ending
     dprintf(("KERNEL32:  ExitProcess %d (time %x)", exitcode, GetCurrentTime()));
     dprintf(("KERNEL32:  ExitProcess FS = %x\n", GetFS()));
 
@@ -589,6 +706,7 @@ VOID WIN32API ExitProcess(DWORD exitcode)
     // before we destroy internal structures including the Win32 TIB
     RtlUnwind(NULL, 0, 0, 0);
 
+    OdinExitTid546 = OdinCurrentTid();
     fExitProcess = TRUE;
 
     // Lower priority of all threads to minimize the chance that they're scheduled
@@ -685,7 +803,23 @@ VOID WIN32API ExitProcess(DWORD exitcode)
 }
 //******************************************************************************
 //******************************************************************************
+static void procCacheClearModule(HMODULE hMod);
+static BOOL odinFreeLibrary(HINSTANCE hinstance);
+static void llCacheClearModule(HINSTANCE hInst);
+
 BOOL WIN32API FreeLibrary(HINSTANCE hinstance)
+{
+    BOOL  rc  = odinFreeLibrary(hinstance);
+    DWORD err = GetLastError();
+    if(Win32DllBase::findModule(hinstance) == NULL) {
+        procCacheClearModule((HMODULE)hinstance);
+        llCacheClearModule(hinstance);
+    }
+    SetLastError(err);
+    return rc;
+}
+
+static BOOL odinFreeLibrary(HINSTANCE hinstance)
 {
  Win32DllBase *winmod;
  BOOL rc;
@@ -834,8 +968,14 @@ HINSTANCE WIN32API LoadLibraryA(LPCTSTR lpszLibFile)
  *            knut st. osmundsen (knut.stange.osmundsen@pmsc.no)
  * @remark    Forwards to LoadLibraryExA.
  */
+static int loader436Name(LPCWSTR wide, char *name);
+static HINSTANCE loader436Fast(int index, const char *name, BOOL ex);
+
 HINSTANCE WIN32API LoadLibraryW(LPCWSTR lpszLibFile)
 {
+    char hotName[11];
+    int hot=loader436Name(lpszLibFile,hotName);
+    if(hot>=0) return loader436Fast(hot,hotName,FALSE);
     char *      pszAsciiLibFile;
     HINSTANCE   hDll;
 
@@ -961,7 +1101,260 @@ BOOL WIN32API ODIN_SetLxDllLoadCallback(PFNLXDLLLOAD pfn)
  *            knut st. osmundsen (knut.stange.osmundsen@pmsc.no)
  * @remark    Forwards to LoadLibraryExA.
  */
+/* Win32 loader lock: a LoadLibrary of a dll whose DLL_PROCESS_ATTACH is still
+ * running on another thread must wait until that entry point has returned.
+ * Supermium's P_*.DLL wrappers fill their function tables in DllMain; a second
+ * thread that got the handle early called through an empty table entry (EIP 0).
+ * The lock is recursive, so loads from inside a DllMain keep working. */
+static VMutex loaderLockMutex;
+static HINSTANCE odinLoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlags);
+
+/* Names a program loads again and again (Supermium: LoadLibrary("dwmapi.dll") for every
+ * frame on the UI thread) went the whole way each time: module search, file search on disk,
+ * PE check, DosLoadModule - all under the loader lock, which the other threads waited for.
+ * The requested name (upper case, with extension) -> instance handle of the module it
+ * loaded; a hit only takes the references the normal path takes for a loaded module.
+ * Entries go when their module is unloaded (FreeLibrary). Used under the loader lock. */
+#define LLCACHE_SIZE 32
+static struct { char name[64]; HINSTANCE hInst; } llCache[LLCACHE_SIZE];
+static int llCacheNext = 0;
+
+static BOOL llCacheKey(LPCTSTR lpszLibFile, char *key)
+{
+    char *dot;
+    const char *p = ODINHelperStripUNC((char*)lpszLibFile);
+    if(!p || strlen(p) >= 60) return FALSE;
+    strcpy(key, p);
+    strupr(key);
+    dot = strrchr(key, '.');
+    if(dot == NULL || strchr(dot, '\\') || strchr(dot, '/')) strcat(key, DLL_EXTENSION);
+    else if(dot[1] == 0) *dot = 0;
+    return TRUE;
+}
+
+static HINSTANCE llCacheHit(const char *key)
+{
+    int i;
+    for(i = 0; i < LLCACHE_SIZE; i++) {
+        if(llCache[i].hInst && !strcmp(llCache[i].name, key)) {
+            Win32DllBase *pModule = Win32DllBase::findModule(llCache[i].hInst);
+            if(pModule == NULL) {
+                //an OS/2 dll without a Win32 module object (odinLoadLibraryExA returned
+                //the DosLoadModule handle): FreeLibrary does not count it, it stays loaded
+                if(OSLibGetDllName(llCache[i].hInst) != NULL) return llCache[i].hInst;
+                llCache[i].hInst = 0;
+                return 0;
+            }
+            //the references odinLoadLibraryExA takes for a module that is already loaded
+            if(pModule->isLxDll()) {
+                if(fPeLoader) pModule->AddRef();
+            }
+            else pModule->AddRef();
+            pModule->incDynamicLib();
+            return pModule->getInstanceHandle();
+        }
+    }
+    return 0;
+}
+
+static void llCacheStore(const char *key, HINSTANCE hInst)
+{
+    int i;
+    if(WinExe && hInst == WinExe->getInstanceHandle()) return;
+    if(Win32DllBase::findModule(hInst) == NULL && OSLibGetDllName(hInst) == NULL) return;
+    for(i = 0; i < LLCACHE_SIZE; i++)
+        if(llCache[i].hInst && !strcmp(llCache[i].name, key)) return;
+    i = llCacheNext;
+    llCacheNext = (llCacheNext + 1) % LLCACHE_SIZE;
+    strcpy(llCache[i].name, key);
+    llCache[i].hInst = hInst;
+}
+
+static void llCacheClearModule(HINSTANCE hInst)
+{
+    int i;
+    loaderLockMutex.enter();
+    for(i = 0; i < LLCACHE_SIZE; i++)
+        if(llCache[i].hInst == hInst) llCache[i].hInst = 0;
+    loaderLockMutex.leave();
+}
+
+/* 436: both ordinary ANSI calls and the two hot Unicode names enter
+ * exactly the same locked loader/refcount path. Only the name preparation
+ * differs. Optional timing is used for a small sample of the hot calls. */
+extern "C" ULONG OdinMs553(void);                    // patch 553, oslibdos.cpp
+extern "C" void  OdinMark553(const char *tag, const char *name, ULONG start, ULONG minms, ULONG a, ULONG b);
+static HINSTANCE loader436Load(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlags,
+                              const char *key, DWORD *lockMs, BOOL *hit)
+{
+    HINSTANCE hDll;
+    DWORD start=lockMs ? GetTickCount() : 0;
+    loaderLockMutex.enter();
+    if(lockMs) *lockMs=GetTickCount()-start;
+    if(key && (hDll = llCacheHit(key)) != 0) {
+        if(hit) *hit=TRUE;
+        loaderLockMutex.leave();
+        SetLastError(ERROR_SUCCESS);
+        return hDll;
+    }
+    if(hit) *hit=FALSE;
+    ULONG t556 = OdinMs553();
+    if(t556 && VALID_PSZ(lpszLibFile)) OdinMark553("LL-in", (const char *)lpszLibFile, t556, 0, dwFlags, 0);
+    hDll = odinLoadLibraryExA(lpszLibFile, hFile, dwFlags);
+    if(t556 && VALID_PSZ(lpszLibFile)) OdinMark553("LL-out", (const char *)lpszLibFile, t556, 0, dwFlags, hDll != 0);
+    DWORD err = GetLastError();
+    if(key && hDll) llCacheStore(key, hDll);
+    loaderLockMutex.leave();
+    SetLastError(err);
+    return hDll;
+}
+
 HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlags)
+{
+    char key[72];
+    BOOL fKey = (dwFlags == 0 && hFile == 0 && VALID_PSZ(lpszLibFile) &&
+                 llCacheKey(lpszLibFile, key));
+    return loader436Load(lpszLibFile,hFile,dwFlags,fKey?key:NULL,NULL,NULL);
+}
+
+/* The Supermium titlebar calls these two bare names thousands of times.
+ * Do not change any other names, path resolution, flags or reference counts.
+ * Match one WCHAR at a time (never beyond a terminator); preserve input case
+ * for the miss path, and use the exact same uppercase cache key as before. */
+static volatile ULONG loader436Enabled=1;
+static const char * const loader436Keys[2]={"DWMAPI.DLL","P_DWMA.DLL"};
+/* calls, failures, samples, sampled hits, total sampled ms, max ms,
+ * sampled lock wait ms, max lock wait ms, samples >= 20 ms */
+static volatile ULONG loader436Stats[2][9];
+extern "C" void OdinLoader436Configure(ULONG enabled)
+{
+    loader436Enabled=enabled ? 1 : 0;
+}
+extern "C" ULONG OdinLoader436Stats(ULONG *out)
+{
+    for(int i=0;i<2;++i)
+        for(int j=0;j<9;++j) out[i*9+j]=loader436Stats[i][j];
+    return loader436Enabled;
+}
+static int loader436Name(LPCWSTR wide, char *name)
+{
+    if(!loader436Enabled || !VALID_PTRSIZE(wide,sizeof(WCHAR))) return -1;
+    WCHAR first=wide[0];
+    int index=(first=='d'||first=='D')?0:((first=='p'||first=='P')?1:-1);
+    if(index<0) return -1;
+    const char *key=loader436Keys[index];
+    for(int i=0;i<10;++i) {
+        WCHAR c=wide[i];
+        WCHAR upper=(c>='a'&&c<='z')?c-('a'-'A'):c;
+        if(upper!=(WCHAR)key[i]) return -1;
+        name[i]=(char)c;
+    }
+    if(wide[10]) return -1;
+    name[10]=0;
+    return index;
+}
+static void loader436Max(volatile ULONG *p, ULONG value)
+{
+    ULONG old=*p;
+    while(value>old) {
+        ULONG seen=__sync_val_compare_and_swap(p,old,value);
+        if(seen==old) break;
+        old=seen;
+    }
+}
+static HINSTANCE loader436Fast(int index, const char *name, BOOL ex)
+{
+    volatile ULONG *v=loader436Stats[index];
+    ULONG count=__sync_add_and_fetch(v,1);
+    BOOL sample=(count<=8 || (count&63)==0);
+    DWORD start=sample?GetTickCount():0, lockMs=0;
+    BOOL hit=FALSE;
+    HINSTANCE hDll=loader436Load(name,0,0,loader436Keys[index],
+                                 sample?&lockMs:NULL,sample?&hit:NULL);
+    DWORD err=GetLastError();
+    if(sample) {
+        DWORD elapsed=GetTickCount()-start;
+        __sync_fetch_and_add(v+2,1);
+        if(hit) __sync_fetch_and_add(v+3,1);
+        __sync_fetch_and_add(v+4,elapsed);
+        loader436Max(v+5,elapsed);
+        __sync_fetch_and_add(v+6,lockMs);
+        loader436Max(v+7,lockMs);
+        if(elapsed>=20) __sync_fetch_and_add(v+8,1);
+    }
+    if(!hDll) __sync_fetch_and_add(v+1,1);
+    /* Preserve all failures and first eight successes; thereafter one
+     * trace per 256 calls. The watcher writes exact call counts separately.
+     * No loader lock is taken by the watcher. */
+    if(!hDll || count<=8)
+        OdinTrace(ex?"LoadLibraryExW":"LoadLibraryW",name,(DWORD)hDll,ex?0:err);
+    else if((count&255)==0)
+        OdinTrace("LoadLibrary436-sample",name,(DWORD)hDll,count);
+    SetLastError(err);
+    return hDll;
+}
+
+/* Patch 704: the file name if the path is that of the system directory Odin reports, otherwise NULL */
+static const char *SystemDirName704(const char *path)
+{
+    char  dir[CCHMAXPATH];
+    UINT  len;
+    const char *bs = strrchr(path, '\\');
+
+    if (!bs) return NULL;
+    len = GetSystemDirectoryA(dir, sizeof(dir));
+    if (!len || len >= sizeof(dir) || (UINT)(bs - path) != len || strnicmp(path, dir, len) != 0) return NULL;
+    return bs + 1;
+}
+/* Patch 704: a command line that starts msiexec.exe of the system directory (or without a path, which finds the same
+ * file) gets Odin's own MSIEXEC.EXE from the PATH. An old one from Microsoft wants an installer service.
+ * Returns a new command line (malloc) or NULL. */
+static char *OwnMsiexec704(const char *cmd)
+{
+    char  name[CCHMAXPATH], file[CCHMAXPATH + 16];
+    const char *s = cmd, *e, *p, *base, *rest;
+    char *ret;
+    DWORD c1, c2;
+    int   n;
+
+    while (*s == ' ') s++;
+    if (*s == '"') {
+        e = strchr(++s, '"');
+        if (!e) return NULL;
+        rest = e + 1;
+    }
+    else {
+        for (e = s; *e && *e != ' '; e++) ;
+        rest = e;
+    }
+    n = e - s;
+    if (n <= 0 || n >= (int)sizeof(name)) return NULL;
+    memcpy(name, s, n);
+    name[n] = 0;
+    base = strchr(name, '\\') ? SystemDirName704(name) : name;
+    if (!base || (stricmp(base, "msiexec.exe") && stricmp(base, "msiexec"))) return NULL;
+
+    for (p = getenv("PATH"); p && *p; p = *e ? e + 1 : e) {
+        for (e = p; *e && *e != ';'; e++) ;
+        n = e - p;
+        if (n <= 0 || n >= CCHMAXPATH) continue;
+        memcpy(file, p, n);
+        if (file[n - 1] == '\\') n--;
+        strcpy(file + n, "\\msiexec.exe");
+        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) continue;
+        if (Win32ImageBase::isPEImage(file, &c1, &c2) == ERROR_SUCCESS) continue;      //one for Windows
+        ret = (char *)malloc(strlen(file) + strlen(rest) + 32);
+        if (ret) {
+            sprintf(ret, "\"%s\"%s", file, rest);
+            OdinTrace("CP704-msiexec", ret, 0, 0);
+        }
+        return ret;
+    }
+    OdinTrace("CP704-notfound", cmd, 0, 0);
+    return NULL;
+}
+
+static HINSTANCE odinLoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlags)
 {
     HINSTANCE       hDll;
     Win32DllBase *  pModule;
@@ -971,6 +1364,11 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
     ULONG           fPE;                /* isPEImage return value. */
     DWORD           Characteristics;    //file header's Characteristics
     char           *dot;
+
+    if(dwFlags) {
+        static int cnt = 0;
+        if(cnt++ < 100) OdinTrace("LoadLibraryExA-flags", lpszLibFile, dwFlags, (DWORD)hFile);
+    }
 
     /** @sketch
      * Some parameter validations is probably useful.
@@ -988,6 +1386,29 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
                  lpszLibFile, hFile, dwFlags, strlen(lpszLibFile)));
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
+    }
+    /* patch 374: the LOAD_LIBRARY_SEARCH_* flags (Windows 7 KB2533623 and later)
+     * were rejected with ERROR_INVALID_PARAMETER. Python 3.11 loads every
+     * extension module with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS|DLL_LOAD_DIR
+     * (0x1100); _socket.pyd failed, pyuno raised and LibreOffice aborted when
+     * Writer started (soff33). Odin's normal search already covers the
+     * application and system directories, so those flags are dropped;
+     * DLL_LOAD_DIR with a path behaves like LOAD_WITH_ALTERED_SEARCH_PATH and the
+     * image/exclusive data file flags like LOAD_LIBRARY_AS_DATAFILE.
+     * ODIN_LLSEARCH=0 restores the old check. */
+    {
+        static int mode374 = -1;
+        if(mode374 < 0) { const char *e = getenv("ODIN_LLSEARCH"); mode374 = (e && e[0] == '0') ? 0 : 1; }
+        DWORD in374 = dwFlags;
+        if(mode374 && (dwFlags & 0x3FF0)) {
+            if((dwFlags & 0x100) && (strchr(lpszLibFile, '\\') || strchr(lpszLibFile, '/')))
+                dwFlags |= LOAD_WITH_ALTERED_SEARCH_PATH;
+            if(dwFlags & 0x60)  /* AS_IMAGE_RESOURCE, AS_DATAFILE_EXCLUSIVE */
+                dwFlags |= LOAD_LIBRARY_AS_DATAFILE;
+            dwFlags &= ~0x3FF0;
+            static int cnt374 = 0;
+            if(cnt374++ < 50) OdinTrace("LLS374", lpszLibFile, in374, dwFlags);
+        }
     }
     if ((dwFlags & ~(DONT_RESOLVE_DLL_REFERENCES | LOAD_WITH_ALTERED_SEARCH_PATH | LOAD_LIBRARY_AS_DATAFILE)) != 0)
     {
@@ -1025,6 +1446,39 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
             *dot = 0;
         }
     }
+    /* odin: refuse to load Adobe Acrobat/Reader's InterTrust DRM plugin
+     * DocBox.api. During its start-up ("Loading & Certifying") it crashes with
+     * an access violation at DocBox.api+0x23F4B (write to address 4, NULL list
+     * node; probably it walks a Windows structure Odin does not provide, e.g.
+     * the loaded-module list - not verified) and takes the whole Reader down.
+     * The plugin is only needed for InterTrust-protected e-books/documents
+     * (those DRM servers are long gone); the Reader copes with a plugin that
+     * fails to load and runs normally without it. */
+    {
+        const char *base = strrchr(szModname, '\\');
+        const char *base2 = strrchr(szModname, '/');
+        if (base2 > base) base = base2;
+        base = base ? base + 1 : szModname;
+        if (!strcmp(base, "DOCBOX.API"))
+        {
+            OdinTrace("LoadLibrary-skipped-DocBox", lpszLibFile, 0, 0);
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return NULL;
+        }
+    }
+
+    /* Patch 704: the Windows Installer asked for with the path of the system directory. An old MSI.DLL there (Office 2000
+     * and others leave a 1.0) won over Odin's own, and Office XP refused to install. MSIEXEC.EXE is only looked at
+     * for its version (data file), which has to be the same as that of MSI.DLL. */
+    {
+        const char *name = SystemDirName704(szModname);
+        if (name && (!strcmp(name, "MSI.DLL") || (!strcmp(name, "MSIEXEC.EXE") && (dwFlags & LOAD_LIBRARY_AS_DATAFILE))))
+        {
+            OdinTrace("LL704-msi", szModname, dwFlags, 0);
+            strcpy(szModname, "MSI.DLL");
+        }
+    }
+
     if (WinExe != NULL && WinExe->matchModName(szModname))
         return WinExe->getInstanceHandle();
 
@@ -1050,7 +1504,48 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
      *  Endif
      */
     fPath = strchr(szModname, '\\') || strchr(szModname, '/');
-    Win32DllBase::renameDll(szModname);
+
+    /* Patch 219: programs build "<GetSystemDirectory>\\x.dll" (e.g. PuTTY's
+     * load_system32_dll for ws2_32/wsock32). The reported system directory
+     * (<windir>\\SYSTEM) is not Odin's DLL folder; if the file isn't there,
+     * load it by name so findDll finds Odin's own DLL. */
+    if (fPath)
+    {
+        char  szSysDir[CCHMAXPATH];
+        char *bs = strrchr(szModname, '\\');
+        UINT  len = GetSystemDirectoryA(szSysDir, sizeof(szSysDir));
+        if (bs && len && len < sizeof(szSysDir) &&
+            (UINT)(bs - szModname) == len &&
+            strnicmp(szModname, szSysDir, len) == 0 &&
+            GetFileAttributesA(szModname) == INVALID_FILE_ATTRIBUTES)
+        {
+            OdinTrace("LL219-sysdir", szModname, 0, 0);
+            memmove(szModname, bs + 1, strlen(bs + 1) + 1);
+            fPath = FALSE;
+        }
+    }
+    {
+        char szBefore295[CCHMAXPATH];
+        strcpy(szBefore295, szModname);
+        Win32DllBase::renameDll(szModname);
+        /* 295: a Windows dll that Odin replaces by its own OS/2 dll (OLEAUT32 ->
+         * OLAUTOS2, OLE32 -> OLE32OS2 ...) keeps the caller's directory, where the
+         * OS/2 dll does not exist ("msiexec /y C:\...\SYSTEM\OLEAUT32.DLL" failed
+         * with error 2, MSI error 1904). Load the replacement by name instead. */
+        if (fPath && stricmp(szBefore295, szModname) != 0 &&
+            GetFileAttributesA(szModname) == INVALID_FILE_ATTRIBUTES)
+        {
+            char *bs = strrchr(szModname, '\\');
+            char *fs = strrchr(szModname, '/');
+            if (fs > bs) bs = fs;
+            if (bs)
+            {
+                OdinTrace("LL295-builtin", szModname, 0, 0);
+                memmove(szModname, bs + 1, strlen(bs + 1) + 1);
+                fPath = FALSE;
+            }
+        }
+    }
 
     if (!fPath)
     {
@@ -1244,8 +1739,11 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
          */
         if(peldrDll->init(0) == LDRERROR_SUCCESS)
         {
+            OdinTrace("LL269-init", szModname, dwFlags, (DWORD)peldrDll);   //patch 269
             peldrDll->AddRef();
-            if (peldrDll->attachProcess())
+            BOOL fAttach269 = peldrDll->attachProcess();
+            OdinTrace("LL269-attach", NULL, fAttach269, (DWORD)peldrDll);
+            if (fAttach269)
             {
                 hDll = peldrDll->getInstanceHandle();
                 //Must be called *after* attachprocess, since attachprocess may also
@@ -1256,6 +1754,7 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
                 //     this means that in ExitProcess, PNRS3260 needs to be removed
                 //     first since RPAP3260 depends on it
                 peldrDll->incDynamicLib();
+                OdinTrace("LL269-done", NULL, (DWORD)hDll, 0);
             }
             else
             {
@@ -1376,6 +1875,11 @@ HINSTANCE WIN32API LoadLibraryExA(LPCTSTR lpszLibFile, HFILE hFile, DWORD dwFlag
  */
 HINSTANCE WIN32API LoadLibraryExW(LPCWSTR lpszLibFile, HFILE hFile, DWORD dwFlags)
 {
+    if(!hFile && !dwFlags) {
+        char hotName[11];
+        int hot=loader436Name(lpszLibFile,hotName);
+        if(hot>=0) return loader436Fast(hot,hotName,TRUE);
+    }
     char *      pszAsciiLibFile;
     HINSTANCE   hDll;
 
@@ -2106,12 +2610,53 @@ DWORD WIN32API GetModuleFileNameW(HMODULE hModule, LPWSTR lpszPath, DWORD cchPat
     if (pMod != NULL)
     {
         const char *pszFn = pMod->getFullPath();
-        if (pszFn || *pszFn != '\0')
+        if (pszFn && *pszFn != '\0')
         {
-            cch = strlen(pszFn) + 1;
-            if (cch > cchPath)
-                cch = cchPath;
-            AsciiToUnicodeN(pszFn, lpszPath, cch);
+            //Patch 339: Windows returns the number of characters WITHOUT the
+            //terminating zero (see GetModuleFileNameA above). Odin returned
+            //strlen+1, so LibreOffice's soffice.exe launcher, which replaces
+            //the last three characters of the returned name by "bin", did not
+            //find ".exe" at the end, left the name unchanged and started
+            //itself again and again. A too small buffer gets the truncated,
+            //zero terminated name, the full size is returned and the last
+            //error is ERROR_INSUFFICIENT_BUFFER.
+            //ODIN_MODFILENAMEW=0 restores the old result.
+            static int fOld339 = -1;
+            if (fOld339 < 0) {
+                const char *env = getenv("ODIN_MODFILENAMEW");
+                fOld339 = (env && env[0] == '0') ? 1 : 0;
+            }
+            if (fOld339)
+            {
+                cch = strlen(pszFn) + 1;
+                if (cch > cchPath)
+                    cch = cchPath;
+                AsciiToUnicodeN(pszFn, lpszPath, cch);
+            }
+            else
+            {
+                DWORD len = strlen(pszFn);
+                if (cchPath == 0)
+                {
+                    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                    cch = 0;
+                }
+                else if (len >= cchPath)
+                {
+                    AsciiToUnicodeN(pszFn, lpszPath, cchPath - 1);
+                    lpszPath[cchPath - 1] = 0;
+                    cch = cchPath;
+                    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                }
+                else
+                {
+                    AsciiToUnicodeN(pszFn, lpszPath, len + 1);
+                    cch = len;
+                    SetLastError(ERROR_SUCCESS);
+                }
+                if (!hModule)
+                    OdinTrace("GMF339", pszFn, len, cchPath);
+            }
         }
         else
         {
@@ -2193,6 +2738,8 @@ HANDLE WIN32API GetModuleHandleA(LPCTSTR lpszModule)
         }
     }
     dprintf(("KERNEL32:  GetModuleHandle %s returned %X\n", lpszModule, hMod));
+    /* Patch 671: callers load the dll themselves if the error says so (setup of Office 2010, msimg32.dll) */
+    if(hMod == 0) SetLastError(ERROR_MOD_NOT_FOUND);
     return(hMod);
 }
 //******************************************************************************
@@ -2211,6 +2758,7 @@ HMODULE WIN32API GetModuleHandleW(LPCWSTR lpwszModuleName)
   if (NULL != astring)
     FreeAsciiString(astring);
 
+  if (rc == 0) SetLastError(ERROR_MOD_NOT_FOUND);  // patch 671
   return(rc);
 }
 //******************************************************************************
@@ -2247,6 +2795,17 @@ extern "C" BOOL WINAPI GetModuleHandleExA(DWORD dwFlags, LPCSTR lpModuleName, HM
     if(hMod == 0) {
         SetLastError(ERROR_MOD_NOT_FOUND);
         return FALSE;
+    }
+    //Without GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT the caller owns a
+    //reference and calls FreeLibrary later (Supermium does): take one, or
+    //that FreeLibrary unloads a dll that is still in use (chrome.dll got
+    //DLL_PROCESS_DETACH while YouTube was loading).  PIN keeps one forever.
+    if(!(dwFlags & 2)) {
+        Win32DllBase *pDll = Win32DllBase::findModule((HINSTANCE)hMod);
+        if(pDll && pDll->isDynamicLib()) {
+            pDll->incDynamicLib();
+            pDll->AddRef();
+        }
     }
     *phModule = hMod;
     SetLastError(ERROR_SUCCESS);
@@ -2430,7 +2989,77 @@ static void OSLibQueryBeginLibpathA(char *lpszBeginlibpath, int size)
     OemToCharA(lpszBeginlibpath, lpszBeginlibpath);
 }
 //******************************************************************************
+/* Patch 712: OS/2 command line programs that shall run without a window, see hangdump.cpp. The process and thread
+ * handles are events that a small thread sets when the process has ended; GetExitCodeProcess goes by the process
+ * number (patch 637). The exit code of a detached OS/2 process is not available, it is always reported as 0. */
 //******************************************************************************
+extern "C" unsigned long OdinStartDetached712(const char *exe, const char *args, const char *env, const char *cwd,
+                                              const unsigned long *hStd, unsigned long *err);
+extern "C" int OdinPidAlive(unsigned long pid);
+
+typedef struct { DWORD pid; HANDLE event; } WATCH712;
+
+static DWORD WINAPI Watch712(LPVOID arg)
+{
+    WATCH712 w = *(WATCH712 *)arg;
+    free(arg);
+    while(OdinPidAlive(w.pid)) Sleep(30);
+    SetEvent(w.event);
+    CloseHandle(w.event);
+    return 0;
+}
+
+static BOOL StartNoWindow712(LPCSTR exe, LPCSTR args, LPCSTR env, LPCSTR cwd, LPSTARTUPINFOA si, BOOL useStd,
+                             LPPROCESS_INFORMATION pi)
+{
+    unsigned long h[3] = { 0, 0, 0 }, err = 0, pid;
+    char   name[48], *oemExe, *oemArgs, *oemCwd = NULL;
+    HANDLE hThread;
+    DWORD  tid;
+    WATCH712 *w;
+
+    if(!pi) return FALSE;
+    if(useStd) {
+        h[0] = (unsigned long)si->hStdInput;
+        h[1] = (unsigned long)si->hStdOutput;
+        h[2] = (unsigned long)si->hStdError;
+    }
+    oemExe  = (char *)malloc(strlen(exe) + 1);
+    oemArgs = (char *)malloc(strlen(args) + 1);
+    if(cwd) oemCwd = (char *)malloc(strlen(cwd) + 1);
+    w = (WATCH712 *)malloc(sizeof(WATCH712));
+    if(!oemExe || !oemArgs || !w || (cwd && !oemCwd)) return FALSE;
+    CharToOemA(exe, oemExe);
+    CharToOemA(args, oemArgs);
+    if(cwd) CharToOemA(cwd, oemCwd);
+    pid = OdinStartDetached712(oemExe, oemArgs, env, oemCwd, h, &err);
+    free(oemExe);
+    free(oemArgs);
+    if(oemCwd) free(oemCwd);
+    OdinTrace("CP712-nowindow", exe, pid, err);
+    if(!pid) { free(w); return FALSE; }
+
+    sprintf(name, "OdinProc712.%08x.%08x", (unsigned)pid, (unsigned)GetTickCount());
+    w->pid   = pid;
+    w->event = CreateEventA(NULL, TRUE, FALSE, name);
+    pi->hProcess    = CreateEventA(NULL, TRUE, FALSE, name);
+    pi->hThread     = CreateEventA(NULL, TRUE, FALSE, name);
+    pi->dwProcessId = pid;
+    pi->dwThreadId  = 1;
+    hThread = CreateThread(NULL, 0x8000, Watch712, w, 0, &tid);
+    if(hThread) CloseHandle(hThread);
+    else { SetEvent(w->event); CloseHandle(w->event); free(w); }
+    return TRUE;
+}
+//******************************************************************************
+//******************************************************************************
+//Patch 729: a directory is not a program
+static BOOL IsFile729(LPCSTR name)
+{
+    DWORD attr = GetFileAttributesA(name);
+    return attr != (DWORD)-1 && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
                             LPSECURITY_ATTRIBUTES lpProcessAttributes,
                             LPSECURITY_ATTRIBUTES lpThreadAttributes,
@@ -2452,6 +3081,30 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
                   (DWORD)dwCreationFlags, (DWORD)lpCurrentDirectory);
         OdinTrace("W95-CreateProcess-Cmd", lpCommandLine ? lpCommandLine : "(null)",
                   (DWORD)bInheritHandles, (DWORD)lpEnvironment);
+    }
+
+    /* Patch 222: trace every CreateProcess (program, command line, result) */
+    OdinTrace("CP222-App", lpApplicationName ? lpApplicationName : "(null)", (DWORD)dwCreationFlags, 0);
+    OdinTrace("CP222-Cmd", lpCommandLine ? lpCommandLine : "(null)", (DWORD)bInheritHandles, 0);
+
+    /* 478: with ODIN_NOCRASHPAD=1 the Crashpad handler (chrome.exe --type=crashpad-handler)
+       is not started. Under Odin it aborts at once (ud2 in chrome.dll), and every
+       attempt maps the 228 MB chrome.dll again. Opt-in. */
+    if(lpCommandLine && getenv("ODIN_NOCRASHPAD") && getenv("ODIN_NOCRASHPAD")[0] == '1' &&
+       strstr(lpCommandLine, "--type=crashpad-handler")) {
+        OdinTrace("CP478-skip", lpCommandLine, 0, 0);
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    /* Patch 284: Open32 cannot hold a child process suspended (a thread of
+       another process can't be resumed with DosResumeThread). A child created
+       with CREATE_SUSPENDED (Office 2000 setup custom action FIXMAPI.EXE) then
+       never ran and the installer waited for it forever. With
+       ODIN_NOSUSPEND=1 the flag is dropped, the child simply starts. */
+    if((dwCreationFlags & CREATE_SUSPENDED) && !(getenv("ODIN_NOSUSPEND") && getenv("ODIN_NOSUSPEND")[0] == '0')) { /* patch 317: default on */
+        dwCreationFlags &= ~CREATE_SUSPENDED;
+        OdinTrace("CP284-nosuspend", lpCommandLine ? lpCommandLine : "(null)", (DWORD)dwCreationFlags, 0);
     }
 
     dprintf(("KERNEL32: CreateProcessA %s cline:%s inherit:%d cFlags:%x Env:%x CurDir:%s StartupFlags:%x\n",
@@ -2504,9 +3157,19 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
     }
 
     if(lpApplicationName) {
+        //Patch 729: the name is a complete path here. Without quotes the search below stops at the first
+        //blank where something exists: D:\Microsoft Office XP\Office10\WINWORD.EXE became the directory
+        //D:\Microsoft Office and the start failed with "file not found".
+        const char *q729 = (strchr(lpApplicationName, ' ') && *lpApplicationName != '"') ? "\"" : "";
         if(lpCommandLine) {
             //skip exe name in lpCommandLine
-            //TODO: doesn't work for directories with spaces!
+            //Patch 653: a name in quotes ends at the second quote, not at the first space. "C:\Paint Shop Pro 7\PSP.EXE"
+            //left  Shop Pro 7\PSP.EXE"  as parameters, and the program tried to open a file of that name.
+            if(*lpCommandLine == '"') {
+                lpCommandLine++;
+                while(*lpCommandLine != 0 && *lpCommandLine != '"')
+                    lpCommandLine++;
+            }
             while(*lpCommandLine != 0 && *lpCommandLine != ' ')
                 lpCommandLine++;
 
@@ -2514,16 +3177,23 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
                 lpCommandLine++;
             }
             cmdline = (char *)malloc(strlen(lpApplicationName)+strlen(lpCommandLine) + 16);
-            sprintf(cmdline, "%s %s", lpApplicationName, lpCommandLine);
+            sprintf(cmdline, "%s%s%s %s", q729, lpApplicationName, q729, lpCommandLine);
         }
         else {
             cmdline = (char *)malloc(strlen(lpApplicationName) + 16);
-            sprintf(cmdline, "%s", lpApplicationName);
+            sprintf(cmdline, "%s%s%s", q729, lpApplicationName, q729);
         }
     }
     else {
         cmdline = (char *)malloc(strlen(lpCommandLine) + 16);
         sprintf(cmdline, "%s", lpCommandLine);
+    }
+    {
+        char *own704 = OwnMsiexec704(cmdline);
+        if(own704) {
+            free(cmdline);
+            cmdline = own704;
+        }
     }
 
     char szAppName[MAX_PATH];
@@ -2564,15 +3234,15 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
                   fTerminate = TRUE;
              }
              dprintf(("Trying '%s'", buffer ));
-             if (SearchPathA( NULL, buffer, ".exe", sizeof(szAppName), szAppName, NULL ) ||
-                 SearchPathA( NULL, buffer, NULL, sizeof(szAppName), szAppName, NULL ))
+             if ((SearchPathA( NULL, buffer, ".exe", sizeof(szAppName), szAppName, NULL ) && IsFile729(szAppName)) ||
+                 (SearchPathA( NULL, buffer, NULL, sizeof(szAppName), szAppName, NULL ) && IsFile729(szAppName)))
              {
                  if(fTerminate) exename++;
                  break;
              }
              else
              {//maybe it's a short name
-                 if(GetLongPathNameA(buffer, szAppName, sizeof(szAppName)))
+                 if(GetLongPathNameA(buffer, szAppName, sizeof(szAppName)) && IsFile729(szAppName))
                  {
                      if(fTerminate) exename++;
                      break;
@@ -2669,6 +3339,16 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
     if(dwCreationFlags & DEBUG_ONLY_THIS_PROCESS)
       dwCreationFlags |= DEBUG_PROCESS;
 
+    if(!fPEExe && !fNEExe && (dwCreationFlags & (CREATE_NO_WINDOW | DETACHED_PROCESS)) &&       /* patch 712 */
+       StartNoWindow712(szAppName, lpCommandLine, (LPCSTR)lpEnvironment, lpCurrentDirectory, lpStartupInfo,
+                        lpStartupInfo == &startinfo, lpProcessInfo))
+    {
+        lpProcessInfo->dwThreadId = MAKE_THREADID(lpProcessInfo->dwProcessId, lpProcessInfo->dwThreadId);
+        dwCreationFlags |= DETACHED_PROCESS;    /* GetExitCodeProcess, patch 637 */
+        rc = TRUE;
+        goto finished;
+    }
+
     //Only use WGSS to launch the app if it's not PE or PE & win32k loaded
     if(!fPEExe || (fPEExe && fWin32k))
     {
@@ -2743,15 +3423,33 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
     //probably a win32 exe, so run it in the pe loader
     dprintf(("KERNEL32: CreateProcess %s %s", szAppName, lpCommandLine));
 
+    // pe.exe takes the Win32 executable as the first word of its command line:
+    // a path with spaces ("C:\Program Files\Common Files\...\x.exe", started
+    // by Acrobat 5) must go there in quotes, else pe.exe looks for
+    // "C:\...\Program.exe" ("File not found")
+    char szAppArg[MAX_PATH + 2];
+    if(strchr(szAppName, ' ') && szAppName[0] != '"')
+        sprintf(szAppArg, "\"%s\"", szAppName);
+    else
+        strcpy(szAppArg, szAppName);
+
     if(fPEExe)
     {
       LPCSTR    lpszExecutable;
       int  iNewCommandLineLength;
 
       // calculate base length for the new command line
-      iNewCommandLineLength = strlen(szAppName) + strlen(lpCommandLine);
+      iNewCommandLineLength = strlen(szAppArg) + strlen(lpCommandLine);
 
-      if(SubSystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+      // 380: a console program started with DETACHED_PROCESS or CREATE_NO_WINDOW gets no console
+      //      on Windows (LibreOffice starts soffice.bin like this). Start it with the PM loader and
+      //      tell it not to set up a console, instead of opening a PEC window. ODIN_DETACH=0 turns it off.
+      const char *opt380 = "";
+      if(SubSystem == IMAGE_SUBSYSTEM_WINDOWS_CUI && (dwCreationFlags & (DETACHED_PROCESS | CREATE_NO_WINDOW))) {
+          const char *e380 = getenv("ODIN_DETACH");
+          if(!(e380 && !strcmp(e380, "0"))) opt380 = ",NOCONSOLE";
+      }
+      if(SubSystem == IMAGE_SUBSYSTEM_WINDOWS_CUI && !*opt380)
         lpszExecutable = szPECmdLoader;
       else
         lpszExecutable = szPEGUILoader;
@@ -2780,19 +3478,31 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
 
         //SvL: Allright. Before we call O32_CreateProcess, we must take care of
         //     lpCurrentDirectory ourselves. (Open32 ignores it!)
+        //290: OS/2 rejects a current directory with a trailing backslash (error 3,
+        //     path not found) - all CreateProcess calls with such a dir failed in x51
+        char szCwd290[CCHMAXPATH + 4];
+        if(lpCurrentDirectory && strlen(lpCurrentDirectory) < CCHMAXPATH) {
+            int l290 = strlen(lpCurrentDirectory);
+            strcpy(szCwd290, lpCurrentDirectory);
+            if(l290 > 3 && (szCwd290[l290-1] == '\\' || szCwd290[l290-1] == '/')) szCwd290[l290-1] = 0;
+            lpCurrentDirectory = szCwd290;
+        }
         if(lpCurrentDirectory) {
             char *newcmdline;
 
             newcmdline = (char *)malloc(strlen(lpCurrentDirectory) + iNewCommandLineLength + 64);
-            sprintf(newcmdline, "%s /OPT:[CURDIR=%s] %s %s", pszDebugChildArg, lpCurrentDirectory, szAppName, lpCommandLine);
+            sprintf(newcmdline, "%s /OPT:[CURDIR=%s%s] %s %s", pszDebugChildArg, lpCurrentDirectory, opt380, szAppArg, lpCommandLine);
             free(cmdline);
             cmdline = newcmdline;
         }
         else {
             char *newcmdline;
 
-            newcmdline = (char *)malloc(iNewCommandLineLength + 16);
-            sprintf(newcmdline, "%s %s %s", pszDebugChildArg, szAppName, lpCommandLine);
+            newcmdline = (char *)malloc(iNewCommandLineLength + 32);
+            if(*opt380)
+                sprintf(newcmdline, "%s /OPT:[NOCONSOLE] %s %s", pszDebugChildArg, szAppArg, lpCommandLine);
+            else
+                sprintf(newcmdline, "%s %s %s", pszDebugChildArg, szAppArg, lpCommandLine);
             free(cmdline);
             cmdline = newcmdline;
         }
@@ -2801,10 +3511,16 @@ BOOL WINAPI CreateProcessA( LPCSTR lpApplicationName, LPSTR lpCommandLine,
                  lpszExecutable,
                  cmdline));
 
+        OdinTrace("CP289-dir", lpCurrentDirectory ? lpCurrentDirectory : "(null)", (DWORD)lpEnvironment, (DWORD)lpStartupInfo);
+        OdinTrace("CP289-ldr", lpszExecutable, (DWORD)SubSystem, (DWORD)bInheritHandles);
+        OdinTrace("CP289-line", cmdline, (DWORD)dwCreationFlags, *opt380 ? 0x380 : 0);
+        OdinXprocInherit534(cmdline, TRUE);     /* patch 534 */
         rc = O32_CreateProcessA(lpszExecutable, (LPCSTR)cmdline,lpProcessAttributes,
                                 lpThreadAttributes, bInheritHandles, dwCreationFlags,
                                 lpEnvironment, lpCurrentDirectory, lpStartupInfo,
                                 lpProcessInfo);
+        OdinXprocInherit534(cmdline, FALSE);
+        OdinTrace("CP289-rc", cmdline, (DWORD)rc, rc ? 0 : GetLastError());
     }
     else
     if(fNEExe) {//16 bits windows app
@@ -2869,6 +3585,20 @@ finished:
 
     if(fInheritEnvSet)
         SetEnvironmentVariableA("ODIN_INHERIT", NULL);
+    if(rc && lpProcessInfo)     /* patch 530 */
+    {
+        OdinNoteChildProcess(lpProcessInfo->hProcess, lpProcessInfo->dwProcessId);
+        if(dwCreationFlags & DETACHED_PROCESS)  /* patch 637, process.cpp */
+            OdinNoteDetached637(lpProcessInfo->hProcess);
+    }
+    if(rc && lpProcessInfo)     /* patch 531 */
+        /* patch 533: lpCommandLine may point into a freed buffer here */
+        OdinXprocLaunch531(cmdline, bInheritHandles, lpProcessInfo->dwProcessId);
+
+    OdinTrace("CP222-Result", lpCommandLine ? lpCommandLine : "(null)", (DWORD)rc, rc ? 0 : GetLastError());
+    if(rc && lpProcessInfo)
+        OdinTrace("CP282-pid", lpCommandLine ? lpCommandLine : "(null)", lpProcessInfo->dwProcessId, (DWORD)lpProcessInfo->hProcess);
+
     if(oldlibpath) {
         OSLibSetBeginLibpathA(oldlibpath);
         free(oldlibpath);
@@ -3088,7 +3818,297 @@ static FARPROC o95RegMaybeWrap(HMODULE mod, LPCSTR name, FARPROC proc)
     return proc;
 }
 
+/* Diagnostics for ODBC driver setup (patch 303).  MSI's InstallODBC reports
+ * error 1919 when a driver's ConfigDSN returns FALSE.  With ODIN_ODBCTRACE=1
+ * the ConfigDSN/ConfigDSNW exports are wrapped so that the request, driver
+ * name, attribute list and result are traced.  Behaviour is unchanged.
+ */
+typedef BOOL (WIN32API *ODBCCFGPROC)(HWND, WORD, LPCVOID, LPCVOID);
+static ODBCCFGPROC odbcCfgOrig[8] = {0};
+static HMODULE     odbcCfgMod[8]  = {0};
+static int         odbcCfgWide[8] = {0};
+static void odbcCfgDump(char *out, int max, LPCVOID p, int wide, int multi)
+{
+    int n = 0;
+    if(!p) { strcpy(out, "(null)"); return; }
+    for(;;) {
+        unsigned c = wide ? ((const unsigned short *)p)[n] : ((const unsigned char *)p)[n];
+        unsigned c2 = 1;
+        if(n >= max - 2) break;
+        if(c == 0) {
+            if(!multi) break;
+            c2 = wide ? ((const unsigned short *)p)[n+1] : ((const unsigned char *)p)[n+1];
+            if(c2 == 0) break;
+            out[n++] = '|';
+            continue;
+        }
+        out[n++] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    out[n] = 0;
+}
+static BOOL odbcCfgDispatch(unsigned idx, HWND h, WORD req, LPCVOID drv, LPCVOID attr)
+{
+    char buf[420], d[100], a[260];
+    BOOL rc;
+    odbcCfgDump(d, sizeof(d), drv, odbcCfgWide[idx], 0);
+    odbcCfgDump(a, sizeof(a), attr, odbcCfgWide[idx], 1);
+    sprintf(buf, "req=%u hwnd=%08lX drv=[%s] attr=[%s]", (unsigned)req, (unsigned long)h, d, a);
+    OdinTrace("ODBC303-call", buf, (DWORD)odbcCfgMod[idx], (DWORD)odbcCfgWide[idx]);
+    rc = odbcCfgOrig[idx](h, req, drv, attr);
+    OdinTrace("ODBC303-ret", d, (DWORD)rc, GetLastError());
+    return rc;
+}
+#define ODBC_CFG_WRAPPER(n) static BOOL WIN32API odbcCfgWrapper##n(HWND h, WORD r, LPCVOID d, LPCVOID a) { return odbcCfgDispatch(n, h, r, d, a); }
+ODBC_CFG_WRAPPER(0)
+ODBC_CFG_WRAPPER(1)
+ODBC_CFG_WRAPPER(2)
+ODBC_CFG_WRAPPER(3)
+ODBC_CFG_WRAPPER(4)
+ODBC_CFG_WRAPPER(5)
+ODBC_CFG_WRAPPER(6)
+ODBC_CFG_WRAPPER(7)
+#undef ODBC_CFG_WRAPPER
+static FARPROC odbcCfgWrappers[8] = {
+    (FARPROC)odbcCfgWrapper0, (FARPROC)odbcCfgWrapper1,
+    (FARPROC)odbcCfgWrapper2, (FARPROC)odbcCfgWrapper3,
+    (FARPROC)odbcCfgWrapper4, (FARPROC)odbcCfgWrapper5,
+    (FARPROC)odbcCfgWrapper6, (FARPROC)odbcCfgWrapper7
+};
+static FARPROC odbcCfgMaybeWrap(HMODULE mod, LPCSTR name, FARPROC proc)
+{
+    unsigned i;
+    int wide;
+    const char *e;
+    if(!proc || !name || (DWORD)name <= 0xFFFF || strncmp(name, "ConfigDSN", 9))
+        return proc;
+    if(!strcmp(name, "ConfigDSN")) wide = 0;
+    else if(!strcmp(name, "ConfigDSNW")) wide = 1;
+    else return proc;
+    e = getenv("ODIN_ODBCTRACE");
+    if(!e || *e != '1') return proc;
+    for(i = 0; i < 8; ++i)
+        if(odbcCfgMod[i] == mod && odbcCfgOrig[i] == (ODBCCFGPROC)proc && odbcCfgWide[i] == wide)
+            return odbcCfgWrappers[i];
+    for(i = 0; i < 8; ++i) {
+        if(!odbcCfgOrig[i]) {
+            odbcCfgOrig[i] = (ODBCCFGPROC)proc;
+            odbcCfgMod[i] = mod;
+            odbcCfgWide[i] = wide;
+            OdinTrace("ODBC303-wrapped", name, (DWORD)mod, i);
+            return odbcCfgWrappers[i];
+        }
+    }
+    return proc;
+}
+
+/******************************************************************************
+ * GetProcAddress cache for lookups by name.
+ * Supermium's P_*.DLL wrappers look up FlsGetValue/WerpInitiateRemoteRecovery
+ * for almost every call (35000 times per run); every lookup in an LX dll is a
+ * DosQueryProcAddr kernel call.  Hits and misses are cached; the entries of a
+ * module are dropped when it is really unloaded, all of them when an export
+ * changes (ODIN_SetProcAddress).
+ ******************************************************************************/
+#define PROCCACHE_SIZE   512
+#define PROCCACHE_NAME   48
+typedef struct {
+    HMODULE hMod;
+    ULONG   hash;
+    FARPROC proc;
+    char    name[PROCCACHE_NAME];
+} PROCCACHEENTRY;
+static PROCCACHEENTRY procCache[PROCCACHE_SIZE];
+static VMutex         procCacheMutex;
+
+static ULONG procCacheHash(HMODULE hMod, LPCSTR name)
+{
+    ULONG h = (ULONG)hMod * 2654435761UL;
+    while(*name) h = (h ^ (UCHAR)*name++) * 16777619UL;
+    return h;
+}
+
+static BOOL procCacheLookup(HMODULE hMod, LPCSTR name, ULONG hash, FARPROC *pproc)
+{
+    BOOL found = FALSE;
+    PROCCACHEENTRY *e = &procCache[hash % PROCCACHE_SIZE];
+
+    procCacheMutex.enter();
+    if(e->hMod == hMod && e->hash == hash && !strcmp(e->name, name)) {
+        *pproc = e->proc;
+        found  = TRUE;
+    }
+    procCacheMutex.leave();
+    return found;
+}
+
+static void procCacheStore(HMODULE hMod, LPCSTR name, ULONG hash, FARPROC proc)
+{
+    PROCCACHEENTRY *e = &procCache[hash % PROCCACHE_SIZE];
+
+    if(strlen(name) >= PROCCACHE_NAME) return;
+    procCacheMutex.enter();
+    e->hMod = hMod;
+    e->hash = hash;
+    e->proc = proc;
+    strcpy(e->name, name);
+    procCacheMutex.leave();
+}
+
+static void procCacheClear(void)
+{
+    procCacheMutex.enter();
+    memset(procCache, 0, sizeof(procCache));
+    procCacheMutex.leave();
+}
+
+static void procCacheClearModule(HMODULE hMod)
+{
+    procCacheMutex.enter();
+    for(int i = 0; i < PROCCACHE_SIZE; i++)
+        if(procCache[i].hMod == hMod) procCache[i].hMod = 0;
+    procCacheMutex.leave();
+}
+
+static FARPROC odinGetProcAddressInner(HMODULE hModule, LPCSTR lpszProc, BOOL trace);
+/* 437: the bootstrap makes thousands of unique queries. Keep normal resolver
+ * semantics and profile a small sample. Do not write a log line for every
+ * normal resolution; full original tracing can be restored by ODIN_PROC437=0.
+ * Separate trace-selected timings from non-traced timings. */
+static volatile ULONG proc437Enabled=1;
+/* attempts, found, notFound, traceSelected, plainSamples, plainMs, plainMax,
+ * traceSamples, traceMs, traceMax */
+static volatile ULONG proc437Stats[10];
+extern "C" void OdinProc437Configure(ULONG enabled)
+{
+    proc437Enabled=enabled ? 1 : 0;
+}
+extern "C" ULONG OdinProc437Stats(ULONG *out)
+{
+    for(int i=0;i<10;++i) out[i]=proc437Stats[i];
+    return proc437Enabled;
+}
+static FARPROC odinGetProcAddress(HMODULE hModule, LPCSTR lpszProc)
+{
+    volatile ULONG *v=proc437Stats;
+    ULONG count=__sync_add_and_fetch(v,1);
+    BOOL trace=(!proc437Enabled || count<=32 || (count&127)==0);
+    /* Include examples selected for the old verbose trace, but most samples
+     * deliberately fall on a different residue to measure lookup itself. */
+    BOOL sample=(count<=16 || (count&31)==1 || (count&511)==0);
+    DWORD start=sample?GetTickCount():0;
+    FARPROC result=odinGetProcAddressInner(hModule,lpszProc,trace);
+    DWORD err=GetLastError();
+    if(result) __sync_fetch_and_add(v+1,1);
+    else __sync_fetch_and_add(v+2,1);
+    if(trace) __sync_fetch_and_add(v+3,1);
+    if(sample) {
+        DWORD ms=GetTickCount()-start;
+        int bucket=trace?7:4;
+        __sync_fetch_and_add(v+bucket,1);
+        __sync_fetch_and_add(v+bucket+1,ms);
+        loader436Max(v+bucket+2,ms);
+    }
+    SetLastError(err);
+    return result;
+}
+
+/* patch 305: ODBCCP32 DSN helpers called by the Jet driver (ODIN_ODBCTRACE=1).
+ * Logs the wide DSN/driver strings char by char (non-ASCII as \xHHHH). */
+typedef BOOL (WIN32API *ODBCW2PROC)(LPCWSTR, LPCWSTR);
+typedef BOOL (WIN32API *ODBCW1PROC)(LPCWSTR);
+static FARPROC odbcW_write = 0, odbcW_remove = 0, odbcW_valid = 0;
+static void odbcWDump(char *out, int max, LPCWSTR p)
+{
+    int n = 0, i;
+    if(!p) { strcpy(out, "(null)"); return; }
+    if(IsBadReadPtr(p, 2)) { strcpy(out, "(bad)"); return; }
+    for(i = 0; p[i] && i < 80 && n < max - 8; i++) {
+        if(p[i] >= 32 && p[i] < 127 && p[i] != '\\') out[n++] = (char)p[i];
+        else n += sprintf(out + n, "\\x%04X", (unsigned)p[i]);
+    }
+    sprintf(out + n, "|len=%d", i);
+}
+static BOOL WIN32API odbcWWrite305(LPCWSTR dsn, LPCWSTR drv)
+{
+    char b[400], a[180], d[180]; BOOL rc;
+    odbcWDump(a, sizeof(a), dsn); odbcWDump(d, sizeof(d), drv);
+    sprintf(b, "dsn=[%s] drv=[%s]", a, d);
+    OdinTrace("ODBC305-WriteDSNW", b, (DWORD)dsn, (DWORD)drv);
+    rc = ((ODBCW2PROC)odbcW_write)(dsn, drv);
+    OdinTrace("ODBC305-WriteDSNW-ret", "-", (DWORD)rc, GetLastError());
+    return rc;
+}
+static BOOL WIN32API odbcWRemove305(LPCWSTR dsn)
+{
+    char b[220], a[180]; BOOL rc;
+    odbcWDump(a, sizeof(a), dsn);
+    sprintf(b, "dsn=[%s]", a);
+    OdinTrace("ODBC305-RemoveDSNW", b, (DWORD)dsn, 0);
+    rc = ((ODBCW1PROC)odbcW_remove)(dsn);
+    OdinTrace("ODBC305-RemoveDSNW-ret", "-", (DWORD)rc, GetLastError());
+    return rc;
+}
+static BOOL WIN32API odbcWValid305(LPCWSTR dsn)
+{
+    char b[220], a[180]; BOOL rc;
+    odbcWDump(a, sizeof(a), dsn);
+    sprintf(b, "dsn=[%s]", a);
+    rc = ((ODBCW1PROC)odbcW_valid)(dsn);
+    OdinTrace("ODBC305-ValidDSNW", b, (DWORD)dsn, (DWORD)rc);
+    return rc;
+}
+static FARPROC odbcWMaybeWrap(LPCSTR name, FARPROC proc)
+{
+    const char *e;
+    if(!proc || !name || (DWORD)name <= 0xFFFF || strncmp(name, "SQL", 3)) return proc;
+    e = getenv("ODIN_ODBCTRACE");
+    if(!e || *e != '1') return proc;
+    if(!strcmp(name, "SQLWriteDSNToIniW"))    { odbcW_write = proc;  return (FARPROC)odbcWWrite305; }
+    if(!strcmp(name, "SQLRemoveDSNFromIniW")) { odbcW_remove = proc; return (FARPROC)odbcWRemove305; }
+    if(!strcmp(name, "SQLValidDSNW"))         { odbcW_valid = proc;  return (FARPROC)odbcWValid305; }
+    return proc;
+}
+static FARPROC GetProcAddress_impl(HMODULE hModule, LPCSTR lpszProc);
+static int odbcTraceOn(void)
+{
+    static int on = -1;
+    if(on < 0) { const char *e = getenv("ODIN_ODBCTRACE"); on = (e && *e == '1') ? 1 : 0; }
+    return on;
+}
 FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
+{
+    FARPROC proc = GetProcAddress_impl(hModule, lpszProc);
+    if(odbcTraceOn()) {
+        proc = odbcWMaybeWrap(lpszProc, proc);
+        DWORD err = GetLastError();
+        if((ULONG)lpszProc <= 0xFFFF) OdinTrace("GP304-ord", "(ordinal)", (DWORD)hModule, (DWORD)lpszProc);
+        else OdinTrace(proc ? "GP304-hit" : "GP304-miss", lpszProc, (DWORD)hModule, (DWORD)proc);
+        SetLastError(err);
+    }
+    return proc;
+}
+static FARPROC GetProcAddress_impl(HMODULE hModule, LPCSTR lpszProc)
+{
+    FARPROC proc;
+    ULONG   hash;
+
+    if((ULONG)lpszProc <= 0xFFFF || !*lpszProc || hModule == 0 || hModule == (HMODULE)-1)
+        return odinGetProcAddress(hModule, lpszProc);
+
+    hash = procCacheHash(hModule, lpszProc);
+    if(procCacheLookup(hModule, lpszProc, hash, &proc)) {
+        SetLastError(proc ? ERROR_SUCCESS : ERROR_PROC_NOT_FOUND);
+        return proc;
+    }
+    proc = odinGetProcAddress(hModule, lpszProc);
+    DWORD err = GetLastError();
+    if(proc || err == ERROR_PROC_NOT_FOUND)
+        procCacheStore(hModule, lpszProc, hash, proc);
+    SetLastError(err);
+    return proc;
+}
+
+static FARPROC odinGetProcAddressInner(HMODULE hModule, LPCSTR lpszProc, BOOL trace)
 {
  Win32ImageBase *winmod;
  FARPROC   proc = 0;
@@ -3115,25 +4135,25 @@ FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
                 }
                 else    dprintf(("GetProcAddress %x %s not found!", hModule, lpszProc));
 #endif
-                OdinTrace("GetProcAddress-MISS", (ulAPIOrdinal <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, ulAPIOrdinal);
+                if(trace) OdinTrace("GetProcAddress-MISS", (ulAPIOrdinal <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, ulAPIOrdinal);
                 SetLastError(ERROR_PROC_NOT_FOUND);
                 return 0;
         }
-        OdinTrace("GetProcAddress-HIT", (ulAPIOrdinal <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, (DWORD)proc);
+        if(trace) OdinTrace("GetProcAddress-HIT", (ulAPIOrdinal <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, (DWORD)proc);
         if(HIWORD(lpszProc))
                 dprintf(("KERNEL32:  GetProcAddress %s from %X returned %X\n", lpszProc, hModule, proc));
         else    dprintf(("KERNEL32:  GetProcAddress %x from %X returned %X\n", lpszProc, hModule, proc));
 
-        proc = o95RegMaybeWrap(hModule, lpszProc, proc);
+        proc = odbcCfgMaybeWrap(hModule, lpszProc, o95RegMaybeWrap(hModule, lpszProc, proc));
         SetLastError(ERROR_SUCCESS);
         return proc;
   }
   proc = (FARPROC)OSLibDosGetProcAddress(hModule, lpszProc);
-  if(proc == 0) OdinTrace("GetProcAddress-MISS-OS2", ((DWORD)lpszProc <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, (DWORD)lpszProc);
+  if(trace && proc == 0) OdinTrace("GetProcAddress-MISS-OS2", ((DWORD)lpszProc <= 0xFFFF) ? "(ordinal)" : (const char *)lpszProc, (DWORD)hModule, (DWORD)lpszProc);
   if(HIWORD(lpszProc))
         dprintf(("KERNEL32:  GetProcAddress %s from %X returned %X\n", lpszProc, hModule, proc));
   else  dprintf(("KERNEL32:  GetProcAddress %x from %X returned %X\n", lpszProc, hModule, proc));
-  proc = o95RegMaybeWrap(hModule, lpszProc, proc);
+  proc = odbcCfgMaybeWrap(hModule, lpszProc, o95RegMaybeWrap(hModule, lpszProc, proc));
   SetLastError(ERROR_SUCCESS);
   return(proc);
 }
@@ -3149,9 +4169,11 @@ FARPROC WIN32API GetProcAddress(HMODULE hModule, LPCSTR lpszProc)
 //          Failure -> -1
 //
 //******************************************************************************
+static void procCacheClear(void);
 FARPROC WIN32API ODIN_SetProcAddress(HMODULE hModule, LPCSTR lpszProc,
                                      FARPROC pfnNewProc)
 {
+ procCacheClear();
  Win32ImageBase *winmod;
  FARPROC   proc;
  ULONG     ulAPIOrdinal;

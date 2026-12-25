@@ -269,7 +269,7 @@ FreeSid( PSID pSid )
 BOOL WINAPI
 CopySid( DWORD nDestinationSidLength, PSID pDestinationSid, PSID pSourceSid )
 {
-	return RtlCopySid(nDestinationSidLength, pDestinationSid, pSourceSid);
+	return set_ntstatus(RtlCopySid(nDestinationSidLength, pDestinationSid, pSourceSid));	/* 674: 0 is success */
 }
 
 /******************************************************************************
@@ -695,35 +695,7 @@ GetFileSecurityW( LPCWSTR lpFileName,
 /******************************************************************************
  * LookupAccountSidA [ADVAPI32.@]
  */
-BOOL WINAPI
-LookupAccountSidA(
-	IN LPCSTR system,
-	IN PSID sid,
-	OUT LPSTR account,
-	IN OUT LPDWORD accountSize,
-	OUT LPSTR domain,
-	IN OUT LPDWORD domainSize,
-	OUT PSID_NAME_USE name_use )
-{
-	static const char ac[] = "Administrator";
-	static const char dm[] = "DOMAIN";
-	FIXME("(%s,sid=%p,%p,%p(%lu),%p,%p(%lu),%p): semi-stub\n",
-	      debugstr_a(system),sid,
-	      account,accountSize,accountSize?*accountSize:0,
-	      domain,domainSize,domainSize?*domainSize:0,
-	      name_use);
-
-	if (accountSize) *accountSize = strlen(ac)+1;
-	if (account && (*accountSize > strlen(ac)))
-	  strcpy(account, ac);
-
-	if (domainSize) *domainSize = strlen(dm)+1;
-	if (domain && (*domainSize > strlen(dm)))
-	  strcpy(domain,dm);
-
-	if (name_use) *name_use = SidTypeUser;
-	return TRUE;
-}
+/* Patch 674: now in ffcompat.cpp */
 
 /******************************************************************************
  * LookupAccountSidW [ADVAPI32.@]
@@ -737,35 +709,7 @@ LookupAccountSidA(
  *   domainSize  []
  *   name_use    []
  */
-BOOL WINAPI
-LookupAccountSidW(
-	IN LPCWSTR system,
-	IN PSID sid,
-	OUT LPWSTR account,
-	IN OUT LPDWORD accountSize,
-	OUT LPWSTR domain,
-	IN OUT LPDWORD domainSize,
-	OUT PSID_NAME_USE name_use )
-{
-    static const WCHAR ac[] = {'A','d','m','i','n','i','s','t','r','a','t','o','r',0};
-    static const WCHAR dm[] = {'D','O','M','A','I','N',0};
-	FIXME("(%s,sid=%p,%p,%p(%lu),%p,%p(%lu),%p): semi-stub\n",
-	      debugstr_w(system),sid,
-	      account,accountSize,accountSize?*accountSize:0,
-	      domain,domainSize,domainSize?*domainSize:0,
-	      name_use);
-
-	if (accountSize) *accountSize = strlenW(ac)+1;
-	if (account && (*accountSize > strlenW(ac)))
-            strcpyW(account, ac);
-
-	if (domainSize) *domainSize = strlenW(dm)+1;
-	if (domain && (*domainSize > strlenW(dm)))
-            strcpyW(domain,dm);
-
-	if (name_use) *name_use = SidTypeUser;
-	return TRUE;
-}
+/* Patch 674: now in ffcompat.cpp */
 
 /******************************************************************************
  * SetFileSecurityA [ADVAPI32.@]
@@ -971,6 +915,20 @@ RevertToSelf( void )
 }
 
 /******************************************************************************
+ * ImpersonateAnonymousToken [ADVAPI32.@]   (Windows XP and later)
+ *
+ * ODIN 471: Odin has no thread tokens, so impersonation is a no-op that
+ * succeeds, matching RevertToSelf above. Chromium calls this pair around
+ * CloseClipboard (ui/base/clipboard/clipboard_win.cc, AnonymousImpersonator).
+ */
+BOOL WINAPI
+ImpersonateAnonymousToken( HANDLE ThreadHandle )
+{
+	FIXME("(%p), stub\n", ThreadHandle);
+	return TRUE;
+}
+
+/******************************************************************************
  * ImpersonateSelf [ADVAPI32.@]
  */
 BOOL WINAPI
@@ -1014,31 +972,12 @@ BOOL WINAPI SetKernelObjectSecurity (
 /******************************************************************************
  *  AddAccessAllowedAce [ADVAPI32.@]
  */
-BOOL WINAPI AddAccessAllowedAce(
-        IN OUT PACL pAcl,
-        IN DWORD dwAceRevision,
-        IN DWORD AccessMask,
-        IN PSID pSid)
-{
-        return RtlAddAccessAllowedAce(pAcl, dwAceRevision, AccessMask, pSid);
-}
+/* Patch 674: now in ffcompat.cpp */
 
 /******************************************************************************
  * LookupAccountNameA [ADVAPI32.@]
  */
-BOOL WINAPI
-LookupAccountNameA(
-	IN LPCSTR system,
-	IN LPCSTR account,
-	OUT PSID sid,
-	OUT LPDWORD cbSid,
-	LPSTR ReferencedDomainName,
-	IN OUT LPDWORD cbReferencedDomainName,
-	OUT PSID_NAME_USE name_use )
-{
-    FIXME("(%s,%s,%p,%p,%p,%p,%p), stub.\n",system,account,sid,cbSid,ReferencedDomainName,cbReferencedDomainName,name_use);
-    return FALSE;
-}
+/* Patch 674: now in ffcompat.cpp */
 
 /******************************************************************************
  * ConvertSidToStringSidW [ADVAPI32.@]

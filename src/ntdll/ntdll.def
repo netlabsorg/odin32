@@ -37,7 +37,7 @@ EXPORTS
 ;   CsrProbeForWrite                                			@18
 ;   CsrSetPriorityClass                             			@19
     DbgBreakPoint                                   			@20
-    _DbgPrint                                        			@21
+    DbgPrint                      = _DbgPrint                            @21
 ;   DbgPrompt                                       			@22
 ;   DbgSsHandleKmApiMsg                            			@23
 ;   DbgSsInitialize                                 			@24
@@ -56,9 +56,9 @@ EXPORTS
 ;   LdrFindResourceDirectory_U            	          		@37
 ;   LdrFindResource_U                       	        		@38
 ;   LdrGetDllHandle                                 			@39
-;   LdrGetProcedureAddress                          			@40
+    LdrGetProcedureAddress        = "_LdrGetProcedureAddress@16"          @40
 ;   LdrInitializeThunk                              			@41
-;   LdrLoadDll                                      			@42
+    LdrLoadDll                    = "_LdrLoadDll@16"                      @42
 ;   LdrProcessRelocationBlock                       			@43
 ;   LdrQueryImageFileExecutionOptions               			@44
 ;   LdrQueryProcessModuleInformation                			@45
@@ -80,7 +80,7 @@ EXPORTS
     NtAlertThread                 = "_NtAlertThread@8"                    @61
     NtAllocateLocallyUniqueId     = "_NtAllocateLocallyUniqueId@4"        @62
     NtAllocateUuids               = "_NtAllocateUuids@16"                 @63
-;   NtAllocateVirtualMemory                         			@64
+    NtAllocateVirtualMemory       = "_NtAllocateVirtualMemory@24"         @64
 ;   NtCallbackReturn                                			@65
 ;   NtCancelIoFile                                  			@66
 ;   NtCancelTimer                                   			@67
@@ -436,7 +436,7 @@ EXPORTS
 ;   RtlFreeUserThreadStack                      			@411
 ;   RtlGenerate8dot3Name                        			@412
     RtlGetAce                     = "_RtlGetAce@12"                       @413
-;   RtlGetCallersAddress                        			@414
+    RtlGetCallersAddress          = "_RtlGetCallersAddress@8"             @414
 ;   RtlGetCompressionWorkSpaceSize                  			@415
     RtlGetControlSecurityDescriptor = "_RtlGetControlSecurityDescriptor@12" @416
 ;   RtlGetCurrentDirectory_U                        			@417
@@ -517,7 +517,7 @@ EXPORTS
     RtlOemToUnicodeN              = "_RtlOemToUnicodeN@20"                @491
 ;   RtlOnMappedStreamEvent                      			@492
     RtlOpenCurrentUser            = "_RtlOpenCurrentUser@8"               @493
-;   RtlPcToFileHeader                           			@494
+    RtlPcToFileHeader             = "_RtlPcToFileHeader@8"                @494
 ;   RtlPinAtomInAtomTable                       			@495
     RtlPrefixString               = "_RtlPrefixString@12"                 @496
     RtlPrefixUnicodeString        = "_RtlPrefixUnicodeString@12"          @497
@@ -648,7 +648,7 @@ EXPORTS
     ZwAlertThread                 = "_NtAlertThread@8"                    @616
 ;   ZwAllocateLocallyUniqueId                       			@617
     ZwAllocateUuids               = "_NtAllocateUuids@16"             	@618
-;   ZwAllocateVirtualMemory                     			@619
+    ZwAllocateVirtualMemory       = "_NtAllocateVirtualMemory@24"         @619
 ;   ZwCallbackReturn                            			@620
 ;   ZwCancelIoFile                          				@621
 ;   ZwCancelTimer                           				@622
@@ -1135,9 +1135,83 @@ EXPORTS
     RtlImageDirectoryEntryToData   = "_FF_RtlImageDirectoryEntryToData@16"  @2118
     NtCreateKeyedEvent             = "_FF_NtCreateKeyedEvent@16"  @2119
     NtOpenKeyedEvent               = "_FF_NtOpenKeyedEvent@12"  @2120
-    LdrLoadDll                     = "_FF_LdrLoadDll@16"  @2121
-    LdrGetProcedureAddress         = "_FF_LdrGetProcedureAddress@16"  @2122
-    NtAllocateVirtualMemory        = "_FF_NtAllocateVirtualMemory@24"  @2123
-    RtlPcToFileHeader              = "_FF_RtlPcToFileHeader@8"  @2124
-    RtlGetCallersAddress           = "_FF_RtlGetCallersAddress@8"  @2125
     strstr                         = "_FF_strstr"  @2126
+    strchr                         = _NTCRT_strchr  @2122
+    strrchr                        = _NTCRT_strrchr  @2123
+    strlen                         = _NTCRT_strlen  @2124
+    strcmp                         = _NTCRT_strcmp  @2125
+    strncmp                        = _NTCRT_strncmp  @2201
+    strcpy                         = _NTCRT_strcpy  @2127
+    strncpy                        = _NTCRT_strncpy  @2128
+    strcat                         = _NTCRT_strcat  @2129
+    strncat                        = _NTCRT_strncat  @2130
+    strcspn                        = _NTCRT_strcspn  @2131
+    strspn                         = _NTCRT_strspn  @2132
+    strpbrk                        = _NTCRT_strpbrk  @2133
+    strtol                         = _NTCRT_strtol  @2134
+    strtoul                        = _NTCRT_strtoul  @2135
+    memchr                         = _NTCRT_memchr  @2136
+    strnlen                        = _NTCRT_strnlen  @2137
+    wcsnlen                        = _NTCRT_wcsnlen  @2138
+    memcpy_s                       = _NTCRT_memcpy_s  @2139
+    memmove_s                      = _NTCRT_memmove_s  @2140
+    strcpy_s                       = _NTCRT_strcpy_s  @2141
+    strcat_s                       = _NTCRT_strcat_s  @2142
+    strncpy_s                      = _NTCRT_strncpy_s  @2143
+    wcscpy_s                       = _NTCRT_wcscpy_s  @2144
+    wcscat_s                       = _NTCRT_wcscat_s  @2145
+    wcsncpy_s                      = _NTCRT_wcsncpy_s  @2146
+    isalnum                        = _NTCRT_isalnum  @2147
+    isalpha                        = _NTCRT_isalpha  @2148
+    iscntrl                        = _NTCRT_iscntrl  @2149
+    isdigit                        = _NTCRT_isdigit  @2150
+    isgraph                        = _NTCRT_isgraph  @2151
+    islower                        = _NTCRT_islower  @2152
+    isprint                        = _NTCRT_isprint  @2153
+    ispunct                        = _NTCRT_ispunct  @2154
+    isspace                        = _NTCRT_isspace  @2155
+    isupper                        = _NTCRT_isupper  @2156
+    isxdigit                       = _NTCRT_isxdigit  @2157
+    tolower                        = _NTCRT_tolower  @2158
+    toupper                        = _NTCRT_toupper  @2159
+    __isascii                      = _NTCRT___isascii  @2160
+    __toascii                      = _NTCRT___toascii  @2161
+    iswascii                       = _NTCRT_iswascii  @2162
+    iswalnum                       = _NTCRT_iswalnum  @2163
+    iswgraph                       = _NTCRT_iswgraph  @2164
+    iswprint                       = _NTCRT_iswprint  @2165
+    atoi                           = _NTCRT_atoi  @2166
+    atol                           = _NTCRT_atol  @2167
+    _atoi64                        = _NTCRT__atoi64  @2168
+    abs                            = _NTCRT_abs  @2169
+    labs                           = _NTCRT_labs  @2170
+    _wtoi                          = _NTCRT__wtoi  @2171
+    _wtol                          = _NTCRT__wtol  @2172
+    _wtoi64                        = _NTCRT__wtoi64  @2173
+    _i64toa                        = _NTCRT__i64toa  @2174
+    _ui64toa                       = _NTCRT__ui64toa  @2175
+    _i64tow                        = _NTCRT__i64tow  @2176
+    _ui64tow                       = _NTCRT__ui64tow  @2177
+    _itow                          = _NTCRT__itow  @2178
+    _ltow                          = _NTCRT__ltow  @2179
+    _ultow                         = _NTCRT__ultow  @2180
+    vsprintf                       = _NTCRT_vsprintf  @2181
+    _vscprintf                     = _NTCRT__vscprintf  @2182
+    sprintf                        = _NTCRT_sprintf  @2183
+    _snprintf                      = _NTCRT__snprintf  @2184
+    sscanf                         = _NTCRT_sscanf  @2185
+    qsort                          = _NTCRT_qsort  @2186
+    bsearch                        = _NTCRT_bsearch  @2187
+    floor                          = _NTCRT_floor  @2188
+    ceil                           = _NTCRT_ceil  @2189
+    sqrt                           = _NTCRT_sqrt  @2190
+    pow                            = _NTCRT_pow  @2191
+    sin                            = _NTCRT_sin  @2192
+    cos                            = _NTCRT_cos  @2193
+    tan                            = _NTCRT_tan  @2194
+    atan                           = _NTCRT_atan  @2195
+    atan2                          = _NTCRT_atan2  @2196
+    log                            = _NTCRT_log  @2197
+    fabs                           = _NTCRT_fabs  @2198
+    _errno                         = _NTCRT__errno  @2199
+    _fltused                       = _NTCRT__fltused  @2200

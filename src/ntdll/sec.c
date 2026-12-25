@@ -149,7 +149,9 @@ DWORD WINAPI RtlLengthRequiredSid(DWORD nrofsubauths)
   dprintf (("NTDLL: RtlLengthRequiredSid(%08xh)\n",
             nrofsubauths));
 
-  return sizeof(DWORD)*nrofsubauths+sizeof(SID);
+  /* 683: SID already contains one sub authority. Four bytes too many made RtlEqualSid compare the
+   * memory behind the SIDs, so equal ones could be different (Java 8: "not an administrator"). */
+  return sizeof(SID)-sizeof(DWORD)+sizeof(DWORD)*nrofsubauths;
 }
 
 
@@ -164,7 +166,7 @@ DWORD WINAPI RtlLengthSid(PSID sid)
   if (!sid)
     return FALSE;
 
-  return sizeof(DWORD)*sid->SubAuthorityCount+sizeof(SID);
+  return sizeof(SID)-sizeof(DWORD)+sizeof(DWORD)*sid->SubAuthorityCount;   /* 683 */
 }
 
 

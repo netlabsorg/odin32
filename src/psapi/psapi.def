@@ -28,3 +28,4 @@ EXPORTS
 ;   QueryWorkingSet							@19
     GetProcessImageFileNameW        = "_GetProcessImageFileNameW@12" @20
     QueryWorkingSet                 = "_QueryWorkingSet@12" @21
+    QueryWorkingSetEx               = "_QueryWorkingSetEx@12" @22

@@ -1,3 +1,32 @@
+0.9.1a18 (2026-12-25)
+---------------------
+    Merge of the "0.9.1-0.dx7" source changes (odin-0.9.1-dx7-source.zip: all changes since upstream a4f60a2,
+    including dx1) on top of 0.9.1a17.  Details of what dx7 adds: Windows Installer (msi, cabinet, advpack,
+    msiexec) and rich edit (riched20) from Wine, gdiplus, small stubs (hlink, pdh, tbs, ncrypt, dwrite, d2d1,
+    d3d9), tools/odincfg (settings per program), kernel32 memory above 512 MB / fibers / timer queues /
+    condition variables / I/O completion ports / many Vista and 7 functions / registry in Odin's own store /
+    hang and crash diagnostics, user32, gdi32 (smooth text), comctl32, ole32, shell32 and many missing
+    functions in other DLLs.  Programs that start with it (author's tests): Supermium, LibreOffice, Office XP,
+    Java 8, Eclipse 4.3.2.
+
+    How it was merged with 0.9.1a9-a17 (27 files conflicted; dx7 had solved several of the same Supermium /
+    Chromium start-up problems independently):
+    - Where both sides implemented the same thing the dx7 version was taken (process handle bookkeeping,
+      named-pipe pre-listen and ConnectNamedPipe, VirtualAlloc reserve rules, MEM_RESET, I/O completion ports,
+      hang dump, fibers (fiber.cpp), ConvertStringSidToSid, ProcThreadAttribute lists, Set/GetProcessMitigationPolicy,
+      GetComputerNameExW, userenv, clipboard Vista functions).  Our duplicates were removed.
+    - Kept from 0.9.1a9-a17: the 32 bpp workarounds of 0.9.1a16 (gdi32 StretchDIBits / CreateDIBitmap), opengl32
+      (WGL over Mesa 7), ODIN_INHERIT, TLS callback relocation check, trace lines, GetRawInputDeviceList,
+      and the 0.9.1a17 changes (Win9x version rule with subsystem version, ODIN_WINDIR).
+    - .def files: exports of both sides were merged by name; ordinals that were used twice got new numbers.
+    - Known loss: ODIN_WATCH (hang dump helper) and the stack scan of the old hang dump are gone, dx7 has its own.
+    - The default Windows directory of dx7 is %UNIXROOT%\var\lib\odin; ODIN_WINDIR overrides it (the Java 21
+      package sets it).
+
+    Built with kmk (full build, no errors).  Tested: java -version, Hello, AWT tray test and Pixelitor 4.3.1
+    with Liberica JDK 21.  Not retested after the merge: the programs listed for dx1 and dx7 (games, Office,
+    LibreOffice, Supermium, Eclipse).
+
 0.9.1a17 (2026-12-11)
 ---------------------
     DirectX / game work, based on the "0.9.1-0.dx1" changes (patch odin-0.9.1-dx1.patch for Windows 95 era

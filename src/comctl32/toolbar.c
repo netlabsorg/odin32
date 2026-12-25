@@ -604,6 +604,10 @@ TOOLBAR_DrawMasked (TOOLBAR_INFO *infoPtr, TBUTTON_INFO *btnPtr,
 }
 
 
+#ifdef __WIN32OS2__
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+#endif
+
 /* Disabled button without a disabled image list: draw the image desaturated and lightened
  * (the common controls v6 look) instead of the Win95 emboss of the mask, which turns images
  * with an (almost) opaque mask into a solid square. */
@@ -640,6 +644,21 @@ TOOLBAR_DrawGreyed (TOOLBAR_INFO *infoPtr, TBUTTON_INFO *btnPtr,
     DeleteObject (hbr);
     ImageList_Draw (himl, btnPtr->iBitmap, hdcImg, 0, 0, ILD_NORMAL);
 
+#ifdef __WIN32OS2__
+    {
+        /* diagnostics: how much of the mask is transparent? */
+        static int nT = 0;
+        if (nT < 16) {
+            INT nTrans = 0;
+            nT++;
+            for (yy = 0; yy < cy; yy++)
+                for (xx = 0; xx < cx; xx++)
+                    if (GetPixel (hdcMask, xx, yy) != 0) nTrans++;
+            OdinTraceExt("TB-greyed", (btnPtr->iBitmap << 16) | (cx * cy), nTrans);
+            OdinTraceExt("TB-greyed-pix", GetPixel (hdcMask, 0, 0), GetPixel (hdcImg, 0, 0));
+        }
+    }
+#endif
     for (yy = 0; yy < cy; yy++)
 	for (xx = 0; xx < cx; xx++) {
 	    COLORREF m = GetPixel (hdcMask, xx, yy), c;
@@ -841,6 +860,15 @@ TOOLBAR_DrawButton (HWND hwnd, TBUTTON_INFO *btnPtr, HDC hdc)
     /* disabled */
     if (!(btnPtr->fsState & TBSTATE_ENABLED)) {
 	HIMAGELIST himlDis = GETDISIMAGELIST(infoPtr, GETHIMLID(infoPtr, btnPtr->iBitmap));
+#ifdef __WIN32OS2__
+	{
+	    static int nT = 0;
+	    if (nT++ < 30) {
+	        OdinTraceExt("TB-disabled", (DWORD)hwnd, (btnPtr->iBitmap << 16) | (btnPtr->fsState << 8) | (btnPtr->fsStyle & 0xFF));
+	        OdinTraceExt("TB-disabled-iml", (DWORD)himlDis, dwStyle);
+	    }
+	}
+#endif
 	if (!(dwStyle & TBSTYLE_FLAT) && !(infoPtr->dwItemCDFlag & TBCDRF_NOEDGES))
 	{
 	    DrawEdge (hdc, &rc, EDGE_RAISED,
@@ -920,6 +948,12 @@ TOOLBAR_DrawButton (HWND hwnd, TBUTTON_INFO *btnPtr, HDC hdc)
 
     /* indeterminate */
     if (btnPtr->fsState & TBSTATE_INDETERMINATE) {
+#ifdef __WIN32OS2__
+	{
+	    static int nT = 0;
+	    if (nT++ < 30) OdinTraceExt("TB-indeterminate", (DWORD)hwnd, (btnPtr->iBitmap << 16) | (btnPtr->fsState << 8) | (btnPtr->fsStyle & 0xFF));
+	}
+#endif
 	if (!(infoPtr->dwItemCDFlag & TBCDRF_NOEDGES))
 	    DrawEdge (hdc, &rc, EDGE_RAISED,
 		      BF_SOFT | BF_RECT | BF_MIDDLE | BF_ADJUST);
@@ -1182,6 +1216,31 @@ TOOLBAR_CalcStrings (HWND hwnd, LPSIZE lpSize)
 * vertical toolbar lists.
 */
 
+/* Patch 697: width of a button as TOOLBAR_CalcToolbar will place it */
+static INT
+TOOLBAR_RealWidth697 (HWND hwnd, TOOLBAR_INFO *infoPtr, TBUTTON_INFO *btnPtr, DWORD dwStyle)
+{
+    INT cx = infoPtr->nButtonWidth;
+
+    if (btnPtr->fsStyle & TBSTYLE_AUTOSIZE)
+    {
+        SIZE  sz;
+        HDC   hdc = GetDC (hwnd);
+        HFONT hOldFont = SelectObject (hdc, infoPtr->hFont);
+
+        TOOLBAR_MeasureString (infoPtr, btnPtr, hdc, &sz);
+        SelectObject (hdc, hOldFont);
+        ReleaseDC (hwnd, hdc);
+        cx = sz.cx + 6 + 5 + 5;
+        if ((dwStyle & TBSTYLE_LIST) &&
+            (TOOLBAR_TestImageExist (infoPtr, btnPtr, GETDEFIMAGELIST(infoPtr,0))))
+            cx += infoPtr->nBitmapWidth;
+    }
+    if (TOOLBAR_HasDropDownArrows (infoPtr->dwExStyle) && (btnPtr->fsStyle & TBSTYLE_DROPDOWN))
+        cx += DDARROW_WIDTH;
+    return cx;
+}
+
 static void
 TOOLBAR_WrapToolbar( HWND hwnd, DWORD dwStyle )
 {
@@ -1204,6 +1263,13 @@ TOOLBAR_WrapToolbar( HWND hwnd, DWORD dwStyle )
      * this toolbar.  We cannot use its height, as there may be multiple
      * toolbars in a rebar control
      */
+    /* Patch 697: with CCS_NORESIZE the program sets the size of the toolbar, so its own width counts. SWT
+     * (Eclipse) makes it very wide to measure the buttons while the parent has no size yet; every button
+     * came into a row of its own.
+     */
+    if (dwStyle & CCS_NORESIZE)
+	GetClientRect( hwnd, &rc );
+    else
     GetClientRect( GetParent(hwnd), &rc );
     infoPtr->nWidth = rc.right - rc.left;
     bButtonWrap = FALSE;
@@ -1230,6 +1296,8 @@ TOOLBAR_WrapToolbar( HWND hwnd, DWORD dwStyle )
 	    !(btnPtr[i].fsStyle & TBSTYLE_DROPDOWN))
 	    cx = (btnPtr[i].iBitmap > 0) ?
 			btnPtr[i].iBitmap : SEPARATOR_WIDTH;
+	else if ((dwStyle & CCS_NORESIZE) && !(btnPtr[i].fsStyle & TBSTYLE_SEP))
+	    cx = TOOLBAR_RealWidth697 (hwnd, infoPtr, &btnPtr[i], dwStyle);
 	else
 	    cx = infoPtr->nButtonWidth;
 

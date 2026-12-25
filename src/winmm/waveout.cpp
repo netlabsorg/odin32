@@ -40,12 +40,14 @@ void wmlog(const char *fmt, ...);   // mci.cpp (WINMM_LOG)
 
 /******************************************************************************/
 /******************************************************************************/
-MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATEX pwfx,
+MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATEX pwfxIn,
                             DWORD dwCallback, DWORD dwInstance, DWORD fdwOpen)
 {
     MMRESULT rc;
+    LPWAVEFORMATEX pwfx = pwfxIn;
 
-    BOOL fNull = (fMMPMAvailable == FALSE);   // no MMPM/2: silent null device
+    BOOL audio416=OdinAudio416Enabled();
+    BOOL fNull=audio416 ? FALSE : (fMMPMAvailable == FALSE);
 
     if (pwfx)
         wmlog("WINMM: waveOutOpen device %x flags %lx: %d bit %lu Hz %d ch", uDeviceID, fdwOpen,
@@ -54,7 +56,28 @@ MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATE
     if (pwfx == NULL)
         return(WAVERR_BADFORMAT);
 
+    // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with PCM samples is plain PCM for DART. Chromium's
+    // waveOut path (used when Core Audio is missing) only opens this format; refusing it
+    // gave "Fehler bei der Audiowiedergabe" on every video.
+    WAVEFORMATEX wfxPcm;
+    if (pwfx->wFormatTag == 0xFFFE && pwfx->cbSize >= 22) {
+        const BYTE *sub = (const BYTE *)pwfx + sizeof(WAVEFORMATEX) + 6;  // SubFormat GUID
+        wmlog("WINMM: waveOutOpen extensible, subformat %08lx", *(const DWORD *)sub);
+        if (*(const DWORD *)sub == 1 /*KSDATAFORMAT_SUBTYPE_PCM*/) {
+            memcpy(&wfxPcm, pwfx, sizeof(WAVEFORMATEX));
+            wfxPcm.wFormatTag = 1 /*WAVE_FORMAT_PCM*/;
+            wfxPcm.cbSize     = 0;
+            pwfx = &wfxPcm;
+        }
+    }
+    else wmlog("WINMM: waveOutOpen format tag %x", pwfx->wFormatTag);
+
     if (fdwOpen & WAVE_FORMAT_QUERY) {
+        if(audio416)
+            return (pwfx->wFormatTag==1 && (pwfx->nChannels==1 || pwfx->nChannels==2) &&
+                    (pwfx->wBitsPerSample==8 || pwfx->wBitsPerSample==16) &&
+                    pwfx->nSamplesPerSec>=8000 && pwfx->nSamplesPerSec<=48000)
+                   ? MMSYSERR_NOERROR : WAVERR_BADFORMAT;
         if (fNull)
             return NullWaveOut::queryFormat(pwfx->wFormatTag, pwfx->nChannels,
                                             pwfx->nSamplesPerSec,
@@ -70,8 +93,15 @@ MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATE
     if (phwo == NULL)
         return(MMSYSERR_INVALPARAM);
 
+    if(audio416) {
+        wmlog("AUDIO416 playback init begin");
+        fNull=!MMPMEnsure();
+        wmlog("AUDIO416 playback init end null %d",fNull);
+    }
     if (fNull)
         *phwo = (HWAVEOUT)new NullWaveOut(pwfx, fdwOpen, dwCallback, dwInstance);
+    else if(audio416)
+        *phwo = (HWAVEOUT)new DartWaveOut(pwfx,fdwOpen,dwCallback,dwInstance);
     else
     if (ODIN_IsFlashAudioEnabled())
         *phwo = (HWAVEOUT)new FlashWaveOut(pwfx, fdwOpen, dwCallback, dwInstance);
@@ -85,8 +115,25 @@ MMRESULT WINAPI waveOutOpen(LPHWAVEOUT phwo, UINT uDeviceID, const LPWAVEFORMATE
         return(MMSYSERR_NODRIVER);
 
     rc = ((WaveOut *)*phwo)->open();
-    if (rc != MMSYSERR_NOERROR)
+    wmlog("WINMM: waveOutOpen -> %p rc %d (%s)", *phwo, rc,
+          fNull ? "null device" : audio416 ? "DART416" : ODIN_IsFlashAudioEnabled() ? "flash" :
+          DAudioWaveOut::isDirectAudioAvailable() ? "DirectAudio" : "DART");
+    if (rc != MMSYSERR_NOERROR) {
         delete (WaveOut *)*phwo;
+        *phwo = 0;
+        // No usable audio device (a VM without sound, a busy or broken driver):
+        // play silently instead of failing. Chromium shows "Fehler bei der
+        // Audiowiedergabe" and stops the video when the open fails.
+        if (!fNull) {
+            *phwo = (HWAVEOUT)new NullWaveOut(pwfx, fdwOpen, dwCallback, dwInstance);
+            if (*phwo) {
+                rc = ((WaveOut *)*phwo)->open();
+                wmlog("WINMM: waveOutOpen fallback to null device rc %d", rc);
+                if (rc != MMSYSERR_NOERROR) { delete (WaveOut *)*phwo; *phwo = 0; }
+            }
+            else rc = MMSYSERR_NODRIVER;
+        }
+    }
 
     return rc;
 }
@@ -110,7 +157,30 @@ MMRESULT WINAPI waveOutWrite(HWAVEOUT hwo, LPWAVEHDR pwh, UINT cbwh)
         pwh->dwFlags &= ~WHDR_DONE;
 
         dprintf(("waveOutWrite ptr %x size %d %x %x %x %x %x %x", pwh->lpData, pwh->dwBufferLength, pwh->dwBytesRecorded, pwh->dwUser, pwh->dwFlags, pwh->dwLoops, pwh->lpNext, pwh->reserved));
-        return(dwave->write(pwh, cbwh));
+        // Snapshot before callbacks can return/reuse the caller's header.
+        static volatile ULONG pcm418=0;
+        ULONG seq418=__sync_fetch_and_add(&pcm418,1)+1;
+        ULONG len418=pwh->dwBufferLength, flags418=pwh->dwFlags, loops418=pwh->dwLoops;
+        if(OdinAudio416Enabled() && (seq418<=20 || seq418%200==0)) {
+            ULONG nonzero=0, peak=0;
+            const BYTE *p=(const BYTE *)pwh->lpData;
+            ULONG count=len418<65536UL ? len418 : 65536UL;
+            for(ULONG i=0;i<count;i++) if(p[i]) nonzero++;
+            for(ULONG j=0;j+1<count;j+=2) {
+                LONG v=(short)(p[j]|((ULONG)p[j+1]<<8));
+                ULONG a=(ULONG)(v<0 ? -v : v);
+                if(a>peak) peak=a;
+            }
+            wmlog("AUDIO418 PCM tick %lu write %lu len %lu checked %lu nonzeroBytes %lu peak16 %lu",GetTickCount(),seq418,len418,count,nonzero,peak);
+        }
+        MMRESULT rcw = dwave->write(pwh, cbwh);
+        {
+            ULONG c=seq418;
+            if(c <= 20 || (c % 200) == 0 || rcw)
+                wmlog("WINMM: waveOutWrite #%lu %p: %lu bytes, loops %lu, flags %lx -> rc %d",
+                      c, hwo, len418, loops418, flags418, rcw);
+        }
+        return rcw;
     }
     else  return(MMSYSERR_INVALHANDLE);
 }
@@ -121,7 +191,14 @@ MMRESULT WINAPI waveOutReset(HWAVEOUT hwaveout)
   WaveOut *dwave = (WaveOut *)hwaveout;
 
   if(WaveOut::find(dwave) == TRUE)
-        return(dwave->reset());
+  {
+        wmlog("AUDIO418 reset begin tick %lu handle %p position %lu",GetTickCount(),hwaveout,dwave->getPosition());
+        MMRESULT rcr = dwave->reset();
+        static ULONG c = 0;
+        if(++c <= 20 || (c % 200) == 0 || rcr)
+            wmlog("WINMM: waveOutReset #%lu %p -> rc %d", c, hwaveout, rcr);
+        return rcr;
+  }
   else  return(MMSYSERR_INVALHANDLE);
 }
 /******************************************************************************/
@@ -159,8 +236,10 @@ MMRESULT WINAPI waveOutPause(HWAVEOUT hwaveout)
 {
     WaveOut *dwave = (WaveOut *)hwaveout;
 
-    if(WaveOut::find(dwave) == TRUE)
+    if(WaveOut::find(dwave) == TRUE) {
+        wmlog("AUDIO419 pause tick %lu handle %p",GetTickCount(),hwaveout);
         return(dwave->pause());
+    }
     else  return(MMSYSERR_INVALHANDLE);
 }
 /******************************************************************************/
@@ -169,8 +248,10 @@ MMRESULT WINAPI waveOutRestart(HWAVEOUT hwaveout)
 {
     WaveOut *dwave = (WaveOut *)hwaveout;
 
-    if(WaveOut::find(dwave) == TRUE)
-         return(dwave->resume());
+    if(WaveOut::find(dwave) == TRUE) {
+        wmlog("AUDIO419 restart tick %lu handle %p",GetTickCount(),hwaveout);
+        return(dwave->resume());
+    }
     else return(MMSYSERR_INVALHANDLE);
 }
 /******************************************************************************/
@@ -222,6 +303,10 @@ MMRESULT WINAPI waveOutGetPosition(HWAVEOUT hwo, LPMMTIME pmmt, UINT cbmmt)
         ULONG position;
 
         position = dwave->getPosition();
+        static volatile ULONG pos419=0;
+        ULONG call419=__sync_fetch_and_add(&pos419,1)+1;
+        if(OdinAudio416Enabled() && (call419<=24 || call419%200==0))
+            wmlog("AUDIO419 position tick %lu handle %p type %u bytes %lu",GetTickCount(),hwo,pmmt->wType,position);
         if(position == -1) {
             return MMSYSERR_HANDLEBUSY; //todo correct error value
         }
@@ -231,9 +316,15 @@ MMRESULT WINAPI waveOutGetPosition(HWAVEOUT hwo, LPMMTIME pmmt, UINT cbmmt)
             dprintf2(("WINMM:waveOutGetPosition: TIME_BYTES %d (%x)", position, GetCurrentTime()));
             break;
         case TIME_SAMPLES:
-            pmmt->u.sample = position * 8 / dwave->getBitsPerSample();
+        {
+            // Windows TIME_SAMPLES is measured in sample frames, not in
+            // interleaved channel samples. Avoid 32-bit multiplication.
+            ULONG frameBytes419=(dwave->getBitsPerSample()/8)*dwave->getnumChannels();
+            if(!frameBytes419) return MMSYSERR_INVALPARAM;
+            pmmt->u.sample = position / frameBytes419;
             dprintf2(("WINMM:waveOutGetPosition: TIME_SAMPLES %d", pmmt->u.sample));
             break;
+        }
         case TIME_SMPTE:
         {
             ULONG timeval = position / (dwave->getAvgBytesPerSecond() / 1000);
@@ -265,9 +356,10 @@ MMRESULT WINAPI waveOutGetPosition(HWAVEOUT hwo, LPMMTIME pmmt, UINT cbmmt)
 MMRESULT WINAPI waveOutGetDevCapsA(UINT uDeviceID, LPWAVEOUTCAPSA pwoc, UINT cbwoc)
 {
   { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutGetDevCapsA", c); }
-    BOOL fNull = (fMMPMAvailable == FALSE);
+    BOOL audio416=OdinAudio416Enabled();
+    BOOL fNull=audio416 ? FALSE : (fMMPMAvailable == FALSE);
 
-    if(!fNull && WaveOut::getNumDevices() == 0) {
+    if(!audio416 && !fNull && WaveOut::getNumDevices() == 0) {
         memset(pwoc, 0, sizeof(*pwoc));
         return MMSYSERR_NODRIVER;
     }
@@ -294,9 +386,10 @@ MMRESULT WINAPI waveOutGetDevCapsA(UINT uDeviceID, LPWAVEOUTCAPSA pwoc, UINT cbw
 /******************************************************************************/
 MMRESULT WINAPI waveOutGetDevCapsW(UINT uDeviceID, LPWAVEOUTCAPSW pwoc, UINT cbwoc)
 {
-    BOOL fNull = (fMMPMAvailable == FALSE);
+    BOOL audio416=OdinAudio416Enabled();
+    BOOL fNull=audio416 ? FALSE : (fMMPMAvailable == FALSE);
 
-    if(!fNull && WaveOut::getNumDevices() == 0) {
+    if(!audio416 && !fNull && WaveOut::getNumDevices() == 0) {
         memset(pwoc, 0, sizeof(*pwoc));
         return MMSYSERR_NODRIVER;
     }
@@ -323,6 +416,7 @@ MMRESULT WINAPI waveOutGetDevCapsW(UINT uDeviceID, LPWAVEOUTCAPSW pwoc, UINT cbw
 UINT WINAPI waveOutGetNumDevs()
 {
   { static ULONG c = 0; if(++c <= 10 || (c % 100) == 0) wmlog("WINMM: %s #%lu", "waveOutGetNumDevs", c); }
+  if(OdinAudio416Enabled()) return 1;    // defer native probe until playback
   if(fMMPMAvailable == FALSE) return 1;    // silent null device
 
   return WaveOut::getNumDevices();

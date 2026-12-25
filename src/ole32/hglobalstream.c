@@ -599,7 +599,17 @@ HRESULT WINAPI HGLOBALStreamImpl_Seek(
    * make the file larger. This is how it is documented.
    */
 #ifdef __WIN32OS2__
-  *(LARGE_INTEGER *)&newPosition = RtlpLargeIntegerAdd( (LARGE_INTEGER *)&newPosition, &dlibMove );
+  /* ODIN 211: RtlpLargeIntegerAdd (ntdll asm) expects a hidden result pointer,
+   * GCC returns the 8 byte struct in EDX:EAX. Add the 64 bit values directly. */
+  {
+    unsigned long long pos = ((unsigned long long)(ULONG)newPosition.DUMMYSTRUCTNAME_DOT HighPart << 32)
+                             | newPosition.DUMMYSTRUCTNAME_DOT LowPart;
+    unsigned long long mov = ((unsigned long long)(ULONG)dlibMove.DUMMYSTRUCTNAME_DOT HighPart << 32)
+                             | dlibMove.DUMMYSTRUCTNAME_DOT LowPart;
+    pos += mov;
+    newPosition.DUMMYSTRUCTNAME_DOT LowPart  = (DWORD)pos;
+    newPosition.DUMMYSTRUCTNAME_DOT HighPart = (DWORD)(pos >> 32);
+  }
 #else
   newPosition.QuadPart = RtlLargeIntegerAdd(newPosition.QuadPart, dlibMove.QuadPart);
 #endif

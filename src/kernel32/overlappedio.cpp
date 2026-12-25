@@ -178,8 +178,10 @@ DWORD OverlappedIOHandler::Release(BOOL fSignalExit)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" void OdinNameThread(const char *name);      /* hangdump.cpp */
 DWORD CALLBACK OverlappedIOHandler::OverlappedIOThread(LPVOID lpThreadParam)
 {
+    OdinNameThread("OdinOvlIO");
     LPOVERLAPPED_THREAD_PARAM threadparam = (LPOVERLAPPED_THREAD_PARAM)lpThreadParam;
     DWORD dwOperation;
     OverlappedIOHandler *lpOverlappedObj;

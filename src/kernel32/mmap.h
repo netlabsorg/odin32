@@ -51,6 +51,14 @@ typedef enum
 typedef BOOL (WIN32API * PFNEXCEPTIONNOTIFY)(LPVOID lpBase, ULONG offset, BOOL fWriteAccess, DWORD dwSize, DWORD dwUserData);
 #endif
 
+//pool for small maps without file: one high memory object with one alias below 512 MB,
+//so a second view of such a map needs no alias (and no 64 KB of low address space) of its own
+LPVOID mmPoolAlloc(ULONG size);
+BOOL   mmPoolFree(LPVOID p);
+BOOL   mmPoolIsHi(ULONG addr);
+LPVOID mmPoolLo(LPVOID hi);
+BOOL   mmPoolQuery(ULONG addr, ULONG *pBase, ULONG *pSize);
+
 class Win32MemMapView;
 class Win32PeLdrImage;
 
@@ -84,11 +92,11 @@ Win32PeLdrImage *getImage()              { return image; };
 
    BOOL   isImageMap()                   { return image != NULL; };
 
-   void   AddRef()                       { ++referenced; };
+   void   AddRef()                       { __sync_fetch_and_add(&referenced, 1); };
    int    Release();
 
-   void   AddView()                      { ++nrMappings; };
-   void   RemoveView()                   { --nrMappings; };
+   void   AddView()                      { __sync_fetch_and_add(&nrMappings, 1); };
+   void   RemoveView()                   { __sync_fetch_and_sub(&nrMappings, 1); };
 
 
    void   markDirtyPages(int startpage, int nrpages);
@@ -101,7 +109,9 @@ virtual BOOL   commitGuardPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAcces
         BOOL   commitRange(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess, int nrpages);
 
 static Win32MemMap *findMap(LPSTR lpszName);
+static Win32MemMap *findOwn538(LPSTR lpszName);     // only maps of this process
 static Win32MemMap *findMapByFile(HANDLE hFile);
+static void         invalidateFileRange(HANDLE hFile, ULONG offset, ULONG size);
 static Win32MemMap *findMap(ULONG address);
 
 //Should only be called in ExitProcess
@@ -128,6 +138,7 @@ static void deleteAll();
 #endif
 
 protected:
+   void   publish443();
    HANDLE hMemFile;
    HANDLE hOrgMemFile;
    LPSTR  lpszFileName;
@@ -151,6 +162,7 @@ protected:
    Win32MemMapView *views;
 
 private:
+   void unlink443Locked();
    static Win32MemMap *memmaps;
           Win32MemMap *next;
 };
@@ -210,6 +222,12 @@ static Win32MemMap     *findMapByView(ULONG address, ULONG *offset = NULL,
                                       ULONG accessType = MEMMAP_ACCESS_READ);
 static int              findViews(Win32MemMap *map, int nrViews, Win32MemMapView *viewarray[]);
 static Win32MemMapView *findView(ULONG address);
+static BOOL             hasDirectView(Win32MemMap *map, ULONG offset, ULONG size);
+static ULONG            matchingDirect372(Win32MemMap *map, ULONG offset, ULONG size, ULONG pid, LPVOID addr);
+static void             traceSharedProtect372(ULONG addr, ULONG size, ULONG prot);
+static void             traceSharedQuery375(ULONG addr, ULONG allocationBase, ULONG regionSize);
+static BOOL             hasPoolView(Win32MemMap *map, ULONG offset, ULONG size);
+static void             traceLowMem();
 static void             traceViews(ULONG address);
 
 #ifdef __DEBUG_ALLOC__
@@ -237,6 +255,8 @@ protected:
    ULONG  mProcessId;
    ULONG  mfAccess, mOffset;
    void  *pMapView, *pShareViewAddr;
+   BOOL   fDirectView;   //view uses the mapping memory itself (no alias)
+   BOOL   fPoolView;     //view uses the low alias of the shared map pool (no alias of its own)
 
    char  *pCOWBitmap;
 

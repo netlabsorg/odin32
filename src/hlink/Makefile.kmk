@@ -1,0 +1,21 @@
+## @file
+# HLINK library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,hlink)
+
+DLLS               += hlink
+hlink_TEMPLATE = OdinSimpleDLL
+
+hlink_SOURCES = \
+    hlink.cpp \
+    hlinkrsrc.orc \
+    hlink.def
+
+hlink_LIBS = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

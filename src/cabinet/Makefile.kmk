@@ -1,0 +1,24 @@
+## @file
+# CABINET library (FDI/FCI, port of Wine 1.0 dlls/cabinet)
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,cabinet)
+
+DLLS               += cabinet
+cabinet_TEMPLATE    = OdinSimpleDLL
+
+cabinet_SOURCES     = \
+    cabinet_main.c \
+    fci.c \
+    fdi.c \
+    cabinetrsrc.orc \
+    cabinet.def
+
+cabinet_LIBS        = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/ntdll.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

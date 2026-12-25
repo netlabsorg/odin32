@@ -700,6 +700,11 @@ DWORD WINAPI RtlComputeCrc32(DWORD dwInitial, PBYTE pData, INT iLen)
   return ~crc;
 }
 
+/* Patch 663: the prototype was missing, so the compiler took the result for a 32 bit int. The comparison with the
+ * 64 bit list head failed for every list that is not empty: the entry was added to itself (setup of Office 2010
+ * looped forever in RtlInterlockedPopEntrySList). Implemented in kernel32\interlock.asm */
+extern __int64 interlocked_cmpxchg64(__int64 *dest, __int64 xchg, __int64 compare);
+
 /*************************************************************************
  * RtlInitializeSListHead   [NTDLL.@]
  */

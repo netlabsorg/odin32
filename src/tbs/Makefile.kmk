@@ -1,0 +1,21 @@
+## @file
+# TBS library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,tbs)
+
+DLLS               += tbs
+tbs_TEMPLATE   = OdinSimpleDLL
+
+tbs_SOURCES    = \
+    tbs.cpp \
+    tbsrsrc.orc \
+    tbs.def
+
+tbs_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

@@ -216,6 +216,101 @@ static void FixRedAlert95Blit(ULONG base)
 //******************************************************************************
 // called once for the EXE, before its entry point
 //******************************************************************************
+/*
+ * Patch 735, measuring aid: ODIN_WATCH=<hex address> writes a trace line each
+ * time the program gets to this address (the first 20 times): return address,
+ * argument, last error and the registers, then the program's own addresses
+ * found on the stack. For questions like "which failed call leads to this
+ * message". The instruction at the address must be five bytes long and must
+ * not contain a relative address: mov eax,[mem32] (A1), mov eax,imm32 (B8) or
+ * push imm32 (68). Without ODIN_WATCH nothing is changed.
+ */
+extern "C" VOID WIN32API SetLastError(DWORD dwError);
+extern "C" DWORD WIN32API GetLastError(void);
+
+static ULONG ulWatchBase = 0, ulWatchEnd = 0;
+
+static void __cdecl WatchHit735(ULONG *p)
+{
+    static int nHits = 0;
+    ULONG  err = GetLastError();
+    ULONG *s   = p + 9;             /* pushad (8), pushfd (1) */
+    int    k, n;
+
+    if(nHits < 20) {
+        nHits++;
+        OdinTrace("WATCH735", NULL, s[0], s[1]);
+        OdinTrace("WATCH735-err", NULL, err, nHits);
+        OdinTrace("WATCH735-ax-cx", NULL, p[7], p[6]);
+        OdinTrace("WATCH735-dx-bx", NULL, p[5], p[4]);
+        OdinTrace("WATCH735-si-di", NULL, p[1], p[0]);
+        for(k = 2, n = 0; k < 160 && n < 16; k++) {
+            if(s[k] >= ulWatchBase && s[k] < ulWatchEnd) {
+                OdinTrace("WATCH735-st", NULL, s[k], k);
+                n++;
+            }
+        }
+    }
+    SetLastError(err);
+}
+
+static void Watch735(ULONG base)
+{
+    const char *env = getenv("ODIN_WATCH");
+    ULONG  addr, cb = 0x1000000, fl = 0;
+    BYTE  *q, *c, *cave = NULL;
+    volatile BYTE touch;
+    unsigned char op;               /* BYTE is a signed char here (737) */
+
+    if(!env || !*env) return;
+    addr = strtoul(env, NULL, 16);
+    if(addr < base || addr >= base + cb) return;
+    q = (BYTE *)addr;
+
+    fl = 0;
+    cb = 0x1000;
+    if(DosQueryMem((PVOID)(addr & ~0xFFFUL), &cb, &fl) != 0 || (fl & PAG_FREE)) {
+        OdinTrace("WATCH735-badaddr", NULL, addr, fl);
+        return;
+    }
+    touch = q[0];                   /* the loader reads pages on first access */
+    touch = q[4];
+    op = (unsigned char)q[0];
+    if(!MemOk(q, 5) || (op != 0xA1 && op != 0xB8 && op != 0x68)) {
+        OdinTrace("WATCH735-badcode", NULL, addr, op);
+        return;
+    }
+    if(DosAllocMem((PPVOID)&cave, 4096, PAG_COMMIT | PAG_READ | PAG_WRITE | PAG_EXECUTE) != 0)
+        return;
+
+    c = cave;
+    *c++ = 0x9C;                                          /* pushfd           */
+    *c++ = 0x60;                                          /* pushad           */
+    *c++ = 0x8B; *c++ = 0xC4;                             /* mov  eax,esp     */
+    *c++ = 0xFC;                                          /* cld              */
+    *c++ = 0x50;                                          /* push eax         */
+    *c++ = 0xB8; Put32(c, (ULONG)WatchHit735); c += 4;    /* mov  eax,func    */
+    *c++ = 0xFF; *c++ = 0xD0;                             /* call eax         */
+    *c++ = 0x83; *c++ = 0xC4; *c++ = 0x04;                /* add  esp,4       */
+    *c++ = 0x61;                                          /* popad            */
+    *c++ = 0x9D;                                          /* popfd            */
+    memcpy(c, q, 5); c += 5;                              /* the instruction  */
+    *c++ = 0xE9; Put32(c, (addr + 5) - ((ULONG)c + 4));   /* jmp  back        */
+
+    {
+        ULONG page = addr & ~0xFFFUL;
+        ULONG end  = (addr + 5 + 0xFFFUL) & ~0xFFFUL;
+        if(DosSetMem((PVOID)page, end - page, PAG_READ | PAG_WRITE | PAG_EXECUTE) != 0) {
+            OdinTrace("WATCH735-noaccess", NULL, addr, 0);
+            return;
+        }
+    }
+    ulWatchBase = base;
+    ulWatchEnd  = base + 0x1000000;
+    q[0] = 0xE9; Put32(q + 1, (ULONG)cave - (addr + 5));
+    OdinTrace("WATCH735-set", NULL, addr, (ULONG)cave);
+}
+
 void GameFixApply(ULONG base, const char *pszModule)
 {
     const char *name = pszModule, *p;
@@ -227,6 +322,7 @@ void GameFixApply(ULONG base, const char *pszModule)
             name = p + 1;
 
     GameFixAffinity(name);
+    Watch735(base);
     if(!stricmp(name, "RA95.EXE")) {
         FixRedAlert95Blit(base);
         FixRedAlert95(base);

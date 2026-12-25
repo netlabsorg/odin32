@@ -143,6 +143,63 @@ int _vsnwprintf(MSVCRT_wchar_t *str, unsigned int len,
 }
 
 /*********************************************************************
+ *		_snwprintf (MSVCRT.@)
+ *
+ * 290: was forwarded to NTDLL.958, which the PE loader does not resolve
+ *      ("MSVCRT.DLL->_snwprintf non-existing api", MSJETOLEDB40.DLL).
+ */
+int MSVCRT_snwprintf_o290(MSVCRT_wchar_t *str, unsigned int len,
+                          const MSVCRT_wchar_t *format, ...)
+{
+    int ret;
+    va_list valist;
+    va_start(valist, format);
+    ret = vsnprintfW(str, len, format, valist);
+    va_end(valist);
+    return ret;
+}
+
+/*********************************************************************
+ *		towupper / towlower / iswalpha (MSVCRT.@)
+ *
+ * 306: Microsoft's wint_t is 16 bit.  MS code pushes the character in a
+ *      32 bit register whose upper half is undefined (ODBCJT32 keyword
+ *      compare: "mov cx,[edi]; push ecx; call towupper").  These were
+ *      exported from the C library, which uses a 32 bit wint_t and left
+ *      such values unconverted; the Jet ODBC driver then did not find
+ *      the "DSN" keyword (MSI error 1919).  Only the low 16 bits count.
+ */
+unsigned int MSVCRT_towupper_o306(unsigned int c)
+{
+    return toupperW((WCHAR)(c & 0xFFFF));
+}
+
+unsigned int MSVCRT_towlower_o306(unsigned int c)
+{
+    return tolowerW((WCHAR)(c & 0xFFFF));
+}
+
+/*********************************************************************
+ *		iswctype / is_wctype (MSVCRT.@)
+ *
+ * 307: MS semantics: the second argument is a bit mask of the _UPPER,
+ *      _LOWER, _DIGIT, _SPACE ... flags (same values as C1_*).  The C
+ *      library's iswctype expects a handle from wctype() instead, so
+ *      iswctype(c, _SPACE) gave nonsense.  The Jet ODBC driver skips
+ *      blanks in "DSN=..." with it and lost the whole attribute string
+ *      (DSN NULL, MSI error 1919).
+ */
+int MSVCRT_iswctype_o307(unsigned int c, unsigned int type)
+{
+    return (get_char_typeW((WCHAR)(c & 0xFFFF)) & 0xfff) & (type & 0xFFFF);
+}
+
+int MSVCRT_iswalpha_o306(unsigned int c)
+{
+    return isalphaW((WCHAR)(c & 0xFFFF));
+}
+
+/*********************************************************************
  *		vswprintf (MSVCRT.@)
  */
 int MSVCRT(vswprintf)( MSVCRT_wchar_t* str, const MSVCRT_wchar_t* format, va_list args )

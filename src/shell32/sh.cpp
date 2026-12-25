@@ -50,24 +50,7 @@ static LPUNKNOWN SHELL32_IExplorerInterface=0;
 
 
 
-/*****************************************************************************
- * Name      : LPITEMIDLIST SHBrowseForFolderW
- * Purpose   :
- * Parameters: LPBROWSEINFOW lpbi
- * Variables :
- * Result    :
- * Remark    : SHELL32.238
- * Status    : UNTESTED STUB
- *
- * Author    : Patrick Haller [Tue, 1999/06/09 20:02]
- *****************************************************************************/
-
-LPITEMIDLIST WIN32API SHBrowseForFolderW(LPBROWSEINFOW lpbi)
-{
-  dprintf(("SHELL32: SHBrowseForFolderW not implemented.\n"));
-
-  return(NULL);
-}
+/* Patch 673: SHBrowseForFolderW now in brsfolder.c */
 
 
 /*****************************************************************************

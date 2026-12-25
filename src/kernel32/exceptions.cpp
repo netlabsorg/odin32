@@ -60,6 +60,11 @@
 #include <time.h>
 #include <string.h>
 #include <pmscan.h>
+extern "C" volatile unsigned long OdinExitTid546;     // wprocess.cpp
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+extern "C" void OdinCrashNote(unsigned long code, unsigned long eip, unsigned long info0, unsigned long info1);
+extern "C" void OdinUnhNote(unsigned long code, unsigned long eip, unsigned long info0, unsigned long info1, unsigned long flt);
+extern "C" void OdinCrashContext337(PCONTEXTRECORD ctx);
 #include "exceptions.h"
 #include "exceptutil.h"
 #include <misc.h>
@@ -214,6 +219,7 @@ static inline WINEXCEPTION_FRAME * EXC_pop_frame( WINEXCEPTION_FRAME *frame )
 
 void WIN32API RtlRaiseException(WINEXCEPTION_RECORD *rec, WINCONTEXT *context);
 
+extern "C" { char odin390Type[6][96], odin390Msg[6][112]; unsigned long odin390Eip[6]; unsigned odin390Idx; }
 VOID __cdecl OS2RaiseException(DWORD dwExceptionCode,
                                DWORD dwExceptionFlags,
                                DWORD cArguments,
@@ -232,6 +238,11 @@ VOID __cdecl OS2RaiseException(DWORD dwExceptionCode,
   dprintf(("KERNEL32: RaiseException(%08xh)\n",
            dwExceptionCode));
   OdinTrace("RaiseException", NULL, dwExceptionCode, eip);
+  if(dwExceptionCode == 0x406D1388 && cArguments >= 3 && lpArguments &&
+     !IsBadReadPtr((LPCVOID)lpArguments[1], 4))
+  {   //patch 357 (diagnostic): SetThreadName exception, log the thread name and the target thread id
+      OdinTrace("THN357", (const char *)lpArguments[1], lpArguments[2], eip);
+  }
   if((dwExceptionCode & 0xFFFFFFF0) == 0xC06D0070 && cArguments >= 1 && lpArguments &&
      !IsBadReadPtr((LPCVOID)lpArguments[0], 24))
   {   //delay-load failure (VcppException): log the DLL and the function name
@@ -240,6 +251,97 @@ VOID __cdecl OS2RaiseException(DWORD dwExceptionCode,
       OdinTrace("DelayLoad-fail-dll", (dll && !IsBadReadPtr(dll, 4)) ? dll : "?", dwExceptionCode, dli[8]);
       if(dli[4] && dli[5] && !IsBadReadPtr((LPCVOID)dli[5], 4))
           OdinTrace("DelayLoad-fail-func", (const char *)dli[5], 0, 0);
+  }
+
+  if(dwExceptionCode == 0xE06D7363 && cArguments >= 3 && lpArguments)
+  {   //MSVC C++ throw: log the thrown type, the first words of the object
+      //and the first return addresses into the program (who threw)
+      {   //patch 390: always-on ring of the last C++ throws (type, UNO/std message, thrower), dumped at abort
+          DWORD *o2 = (DWORD *)lpArguments[1], *ti2 = (DWORD *)lpArguments[2];
+          unsigned slot = (odin390Idx++) % 6, k;
+          const char *nm = "?";
+          if(ti2 && !IsBadReadPtr(ti2, 16)) {
+              DWORD *cta = (DWORD *)ti2[3];
+              if(cta && !IsBadReadPtr(cta, 8) && cta[0] > 0) {
+                  DWORD *ct = (DWORD *)cta[1];
+                  if(ct && !IsBadReadPtr(ct, 8)) {
+                      DWORD *td = (DWORD *)ct[1];
+                      if(td && !IsBadReadPtr(td, 12)) nm = (const char *)(td + 2);
+                  }
+              }
+          }
+          for(k = 0; k < 95 && !IsBadReadPtr(nm + k, 1) && nm[k]; k++) odin390Type[slot][k] = nm[k];
+          odin390Type[slot][k] = 0;
+          odin390Msg[slot][0] = 0; odin390Eip[slot] = eip;
+          if(o2 && !IsBadReadPtr(o2, 8) && strstr(nm, "@star@sun@com@@") && o2[0] && !IsBadReadPtr((LPCVOID)o2[0], 12)) {
+              DWORD *us = (DWORD *)o2[0];
+              if(us[1] > 0 && us[1] < 4096 && !IsBadReadPtr(us + 2, 120)) {
+                  const WCHAR *w = (const WCHAR *)(us + 2);
+                  for(k = 0; k < 110 && k < us[1]; k++) odin390Msg[slot][k] = (w[k] >= 32 && w[k] < 127) ? (char)w[k] : '?';
+                  odin390Msg[slot][k] = 0;
+              }
+          }
+          else if(o2 && !IsBadReadPtr(o2, 8) && strstr(nm, "@std@@") && o2[1] && !IsBadReadPtr((LPCVOID)o2[1], 1)) {
+              const char *src = (const char *)o2[1];
+              for(k = 0; k < 110 && !IsBadReadPtr(src + k, 1) && src[k]; k++) odin390Msg[slot][k] = (src[k] >= 32 && src[k] < 127) ? src[k] : '?';
+              odin390Msg[slot][k] = 0;
+          }
+      }
+      static int cxxTrace = 60;
+      if(cxxTrace > 0) {
+          DWORD *obj = (DWORD *)lpArguments[1];
+          DWORD *ti  = (DWORD *)lpArguments[2];
+          const char *name = "?";
+          cxxTrace--;
+          if(ti && !IsBadReadPtr(ti, 16)) {
+              DWORD *cta = (DWORD *)ti[3];
+              if(cta && !IsBadReadPtr(cta, 8) && cta[0] > 0) {
+                  DWORD *ct = (DWORD *)cta[1];
+                  if(ct && !IsBadReadPtr(ct, 8)) {
+                      DWORD *td = (DWORD *)ct[1];
+                      if(td && !IsBadReadPtr(td, 12)) name = (const char *)(td + 2);
+                  }
+              }
+          }
+          /* "throw pEx" (pointer types, ".PAV..."): look at the object itself;
+             for MFC exceptions [3]/[4] are m_cause and m_lOsError */
+          if(name[0] == '.' && name[1] == 'P' && obj && !IsBadReadPtr(obj, 4) &&
+             obj[0] && !IsBadReadPtr((LPCVOID)obj[0], 24))
+              obj = (DWORD *)obj[0];
+          if(obj && !IsBadReadPtr(obj, 24)) {
+              OdinTrace("CxxThrow", name, obj[1], obj[2]);
+              OdinTrace("CxxThrow-obj", name, obj[3], obj[4]);
+              /* patch 349: the message of the exception.  std::exception
+                 (MSVC): [0] vptr, [1] const char *what.  UNO exceptions:
+                 [0] rtl_uString *Message = { refCount, length, buffer[] } */
+              if(strstr(name, "@std@@") && obj[1] && !IsBadReadPtr((LPCVOID)obj[1], 1)) {
+                  char        w349[160];
+                  const char *src = (const char *)obj[1];
+                  int         k;
+                  for(k = 0; k < 159 && !IsBadReadPtr(src + k, 1) && src[k]; k++)
+                      w349[k] = (src[k] >= 32 && src[k] < 127) ? src[k] : '?';
+                  w349[k] = 0;
+                  OdinTrace("CxxThrow-what", w349, obj[2], 0);
+              }
+              else if(strstr(name, "@star@sun@com@@") && obj[0] && !IsBadReadPtr((LPCVOID)obj[0], 12)) {
+                  DWORD *us = (DWORD *)obj[0];
+                  if(us[1] > 0 && us[1] < 4096 && !IsBadReadPtr(us + 2, us[1] * 2 + 2))
+                      OdinTraceW("CxxThrow-msg", (const WCHAR *)(us + 2), us[1], us[0]);
+              }
+          }
+          else OdinTrace("CxxThrow", name, (DWORD)obj, 0);
+          {
+              DWORD *stk = (DWORD *)esp;
+              int    found = 0;
+              for(i = 0; i < 256 && found < 4; i++) {
+                  if(IsBadReadPtr(stk + i, 4)) break;
+                  if(stk[i] >= 0x00401000 && stk[i] < 0x01000000) {
+                      OdinTrace("CxxThrow-ra", NULL, (DWORD)(stk + i), stk[i]);
+                      found++;
+                  }
+              }
+          }
+      }
   }
 
   memset(&record, 0, sizeof(record));
@@ -654,6 +756,11 @@ LONG WIN32API UnhandledExceptionFilter(PWINEXCEPTION_POINTERS lpexpExceptionInfo
     DWORD     rc;
 
     dprintf(("KERNEL32: Default UnhandledExceptionFilter, CurrentErrorMode=%X", CurrentErrorMode));
+    OdinUnhNote(lpexpExceptionInfo->ExceptionRecord->ExceptionCode,
+                lpexpExceptionInfo->ContextRecord ? lpexpExceptionInfo->ContextRecord->Eip : (ULONG)lpexpExceptionInfo->ExceptionRecord->ExceptionAddress,
+                lpexpExceptionInfo->ExceptionRecord->NumberParameters > 0 ? lpexpExceptionInfo->ExceptionRecord->ExceptionInformation[0] : 0,
+                lpexpExceptionInfo->ExceptionRecord->NumberParameters > 1 ? lpexpExceptionInfo->ExceptionRecord->ExceptionInformation[1] : 0,
+                (ULONG)CurrentUnhExceptionFlt);
 
     // We must not care about ErrorMode here!! The app expects that its own
     // UnhandledExceptionFilter will be cared even if it never touched ErrorMode.
@@ -1272,6 +1379,9 @@ ULONG APIENTRY OS2ExceptionHandler(PEXCEPTIONREPORTRECORD       pERepRec,
                                    PCONTEXTRECORD               pCtxRec,
                                    PVOID                        p);
 
+extern "C" int OdinBpxHandle(ULONG num, PCONTEXTRECORD ctx);
+extern "C" void OdinBpxDump(ULONG eip);
+extern "C" volatile ULONG g_stExc;      /* hangdump.cpp (patch 314) */
 ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec,
                                            PEXCEPTIONREGISTRATIONRECORD pERegRec,
                                            PCONTEXTRECORD               pCtxRec,
@@ -1281,6 +1391,31 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
     // (was "(_ERR *)__seh_handler": the loose /usr/include/bsexcpt.h on this
     // system lacks the _ERR typedef, so cast to the field's own type instead)
     BOOL fSEH = pERegRec->ExceptionHandler == (decltype(pERegRec->ExceptionHandler))__seh_handler;
+
+    {
+        if(!(pERepRec->fHandlerFlags & (EH_UNWINDING | EH_EXIT_UNWIND)))
+            __sync_fetch_and_add(&g_stExc, 1);
+    }
+    //breakpoint tracer (ODIN_BPX, see hangdump.cpp)
+    if((pERepRec->ExceptionNum == XCPT_BREAKPOINT || pERepRec->ExceptionNum == XCPT_SINGLE_STEP) &&
+       !(pERepRec->fHandlerFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) &&
+       OdinBpxHandle(pERepRec->ExceptionNum, pCtxRec))
+        return XCPT_CONTINUE_EXECUTION;
+
+    //patch 550: see PARK546 below - for faults that no page commit can cure, before
+    //they are logged as a crash
+    //patch 555: also int 3 / ud2 - Chromium's own checks (CHECK) fail in threads that
+    //still run while the process ends (two threads, 60 ms after ExitProcess)
+    if(((pERepRec->ExceptionNum == XCPT_ACCESS_VIOLATION && pERepRec->ExceptionInfo[1] < 0x10000) ||
+        pERepRec->ExceptionNum == XCPT_BREAKPOINT || pERepRec->ExceptionNum == XCPT_ILLEGAL_INSTRUCTION) &&
+       fExitProcess && OdinExitTid546 && !(pERepRec->fHandlerFlags & (EH_UNWINDING | EH_EXIT_UNWIND))) {
+        PTIB ptib550; PPIB ppib550;
+        DosGetInfoBlocks(&ptib550, &ppib550);
+        if(ptib550->tib_ptib2->tib2_ultid != OdinExitTid546) {
+            OdinEvent348("PARK550", pCtxRec ? pCtxRec->ctx_RegEip : 0, pERepRec->ExceptionInfo[1], pERepRec->ExceptionNum);
+            for(int i550 = 0; i550 < 100; i550++) DosSleep(100);
+        }
+    }
 
     //release-build trace (ODIN_TRACE): every real fault, not guard pages
     //(access violations on addresses >= 0x10000 are mostly Odin's own demand
@@ -1301,6 +1436,13 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
             OdinTrace("EXC-info", NULL, pERepRec->ExceptionInfo[0], pERepRec->ExceptionInfo[1]);
         }
         else {
+        if(!(pERepRec->fHandlerFlags & (EH_UNWINDING | EH_EXIT_UNWIND))) {
+            OdinCrashNote(pERepRec->ExceptionNum, pCtxRec ? pCtxRec->ctx_RegEip : (ULONG)pERepRec->ExceptionAddress,
+                          pERepRec->ExceptionInfo[0], pERepRec->ExceptionInfo[1]);
+            /* HS362: recurring non-AV was logged without register context. */
+            if(pCtxRec && pERepRec->ExceptionNum == 0xC000009FUL)
+                OdinCrashContext337(pCtxRec);
+        }
         if(pCtxRec) OdinTraceModule("EXC-mod", pCtxRec->ctx_RegEip);
         if(pCtxRec) {                                   //code at a fault outside any module (thunks, generated code)
             DWORD eip = pCtxRec->ctx_RegEip, base = eip & ~0xF;
@@ -1633,8 +1775,26 @@ ULONG APIENTRY OS2ExceptionHandler2ndLevel(PEXCEPTIONREPORTRECORD       pERepRec
     }
 continueFail:
     if(pERepRec->ExceptionNum == XCPT_ACCESS_VIOLATION && pCtxRec) {
+        //patch 546: Windows ends all other threads before the dlls are detached,
+        //Odin only lowers their priority. A thread that still runs then works with
+        //data the C runtime has already freed (Supermium: file table, _commit) and
+        //crashed at every other exit. Let it wait here, the process is ending; if
+        //that takes unusually long, go on as before.
+        if(fExitProcess && OdinExitTid546) {
+            PTIB ptib546; PPIB ppib546;
+            DosGetInfoBlocks(&ptib546, &ppib546);
+            if(ptib546->tib_ptib2->tib2_ultid != OdinExitTid546) {
+                OdinEvent348("PARK546", pCtxRec->ctx_RegEip, pERepRec->ExceptionInfo[1], 0);
+                for(int i546 = 0; i546 < 100; i546++) DosSleep(100);
+            }
+        }
         //an access violation that could not be resolved by demand loading: this ends the program
         OdinTrace("EXC-unresolved", NULL, pERepRec->ExceptionInfo[1], pCtxRec->ctx_RegEip);
+        //also without ODIN_TRACE: an access violation that ends the program
+        OdinCrashNote(pERepRec->ExceptionNum, pCtxRec->ctx_RegEip,
+                      pERepRec->ExceptionInfo[0], pERepRec->ExceptionInfo[1]);
+        OdinCrashContext337(pCtxRec);
+        OdinBpxDump(pCtxRec->ctx_RegEip);
         OdinTraceModule("EXC-unresolved-mod", pCtxRec->ctx_RegEip);
         OdinTrace("EXC-unresolved-regs", NULL, pCtxRec->ctx_RegEsp, pCtxRec->ctx_RegEbp);
         OdinTrace("EXC-unresolved-eax-ebx", NULL, pCtxRec->ctx_RegEax, pCtxRec->ctx_RegEbx);
@@ -1938,19 +2098,16 @@ CrashAndBurn:
         }
         else
         {
-            // Throw EXCEPTION_GUARD_PAGE_VIOLATION in the Win32 context
-            if((!fIsOS2Image || fForceWin32TIB || fSEH) && !fExitProcess)  //Only for real win32 apps or when forced
-            {
-                if(OSLibDispatchException(pERepRec, pERegRec, pCtxRec, p, fSEH) == TRUE)
-                {
-                    goto continueexecution;
-                }
-            }
-
             //check for memory map guard page exception
+            //odin: this must come BEFORE the Win32 dispatch. The guard pages of
+            //a file mapping view are an Odin implementation detail; Windows
+            //never raises EXCEPTION_GUARD_PAGE_VIOLATION for them. Passing them
+            //to the application's SEH handler first made e.g. the Acrobat 5
+            //installer (catch-all filter -> ExitProcess(0x80000001)) quit as
+            //soon as it touched a mapped file.
             Win32MemMap *map;
-            BOOL  fWriteAccess = FALSE, ret;
-            ULONG offset, accessflag;
+            BOOL  fWriteAccess = FALSE, ret, fKnownAccess = TRUE;
+            ULONG offset, accessflag = 0;
 
             switch(pERepRec->ExceptionInfo[0]) {
             case XCPT_READ_ACCESS:
@@ -1961,15 +2118,28 @@ CrashAndBurn:
                 fWriteAccess = TRUE;
                 break;
             default:
-                goto continueGuardException;
+                fKnownAccess = FALSE;
+                break;
             }
 
-            map = Win32MemMapView::findMapByView(pERepRec->ExceptionInfo[1], &offset, accessflag);
-            if(map) {
-                ret = map->commitGuardPage(pERepRec->ExceptionInfo[1], offset, fWriteAccess);
-                map->Release();
-                if(ret == TRUE)
+            if(fKnownAccess) {
+                map = Win32MemMapView::findMapByView(pERepRec->ExceptionInfo[1], &offset, accessflag);
+                if(map) {
+                    ret = map->commitGuardPage(pERepRec->ExceptionInfo[1], offset, fWriteAccess);
+                    map->Release();
+                    if(ret == TRUE)
+                        goto continueexecution;
+                }
+            }
+
+            // Not one of our mapped views: throw EXCEPTION_GUARD_PAGE_VIOLATION
+            // in the Win32 context
+            if((!fIsOS2Image || fForceWin32TIB || fSEH) && !fExitProcess)  //Only for real win32 apps or when forced
+            {
+                if(OSLibDispatchException(pERepRec, pERegRec, pCtxRec, p, fSEH) == TRUE)
+                {
                     goto continueexecution;
+                }
             }
         }
 

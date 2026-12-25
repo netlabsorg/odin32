@@ -41,6 +41,12 @@
 #define DBG_LOCALLOG    DBG_win32wbasenonclient
 #include "dbglocal.h"
 
+//Patch 733: height of the small caption in a real frame. The frame is a PM frame and does not scale;
+//only programs that draw their own small captions get the scaled SM_CYSMCAPTION.
+#define FRAME_CYSMCAPTION  16
+
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 /* bits in the dwKeyData */
 #define KEYDATA_ALT         0x2000
 #define KEYDATA_PREVSTATE   0x4000
@@ -117,7 +123,10 @@ VOID Win32BaseWindow::TrackMinMaxHelpBox(WORD wParam)
     state = GetMenuState(hSysMenu, SC_MAXIMIZE, MF_BYCOMMAND);
   } else state = 0;
   SetCapture(Win32Hwnd);
+  dprintf(("TrackMinMaxHelpBox %x hittest %x", getWindowHandle(), wParam));
   hdc = GetWindowDC(Win32Hwnd);
+  //app draws its own caption (Chromium): track the click but don't paint our buttons over it
+  if (rectClient.top < GetSystemMetrics(SM_CYCAPTION)) IntersectClipRect(hdc, 0, 0, 0, 0);
   if (wParam == HTMINBUTTON)
     DrawMinButton(hdc,NULL,TRUE,FALSE);
   else if (wParam == HTMAXBUTTON)
@@ -129,7 +138,7 @@ VOID Win32BaseWindow::TrackMinMaxHelpBox(WORD wParam)
     BOOL oldstate = pressed;
 
     GetMessageA(&msg,Win32Hwnd,0,0);
-    pressed = (HandleNCHitTest(msg.pt) == wParam);
+    pressed = (SendMessageA(getWindowHandle(), WM_NCHITTEST, 0, MAKELONG(msg.pt.x, msg.pt.y)) == (LONG)wParam);
     if (pressed != oldstate)
     {
       if (wParam == HTMINBUTTON)
@@ -177,13 +186,15 @@ VOID Win32BaseWindow::TrackCloseButton(WORD wParam)
     return;
   hdc = GetWindowDC(Win32Hwnd);
   SetCapture(Win32Hwnd);
+  dprintf(("TrackCloseButton %x", getWindowHandle()));
+  if (rectClient.top < GetSystemMetrics(SM_CYCAPTION)) IntersectClipRect(hdc, 0, 0, 0, 0);
   DrawCloseButton(hdc,NULL,TRUE,FALSE);
   do
   {
     BOOL oldstate = pressed;
 
     GetMessageA(&msg,Win32Hwnd,0,0);
-    pressed = (HandleNCHitTest(msg.pt) == wParam);
+    pressed = (SendMessageA(getWindowHandle(), WM_NCHITTEST, 0, MAKELONG(msg.pt.x, msg.pt.y)) == (LONG)wParam);
     if (pressed != oldstate)
       DrawCloseButton(hdc,NULL,pressed,FALSE);
   } while (msg.message != WM_LBUTTONUP);
@@ -380,7 +391,7 @@ VOID Win32BaseWindow::AdjustRectOuter(LPRECT rect,BOOL menu)
     if ((dwStyle & WS_CAPTION) == WS_CAPTION)
     {
         if (dwExStyle & WS_EX_TOOLWINDOW)
-            rect->top -= GetSystemMetrics(SM_CYSMCAPTION);
+            rect->top -= FRAME_CYSMCAPTION;
         else
             rect->top -= GetSystemMetrics(SM_CYCAPTION);
     }
@@ -523,7 +534,7 @@ LONG Win32BaseWindow::HandleNCHitTest(POINT pt)
   if ((dwStyle & WS_CAPTION) == WS_CAPTION)
   {
     if (dwExStyle & WS_EX_TOOLWINDOW)
-      rect.top += GetSystemMetrics(SM_CYSMCAPTION)-1;
+      rect.top += FRAME_CYSMCAPTION-1;
     else
       rect.top += GetSystemMetrics(SM_CYCAPTION)-1;
     if (!PtInRect(&rect,pt))
@@ -763,7 +774,7 @@ VOID Win32BaseWindow::DrawCloseButton(HDC hdc,RECT *rect,BOOL down,BOOL bGrayed)
     RECT toolRect;
     INT iBmpHeight = 11; /* Windows does not use SM_CXSMSIZE and SM_CYSMSIZE   */
     INT iBmpWidth = 11;  /* it uses 11x11 for  the close button in tool window */
-    INT iCaptionHeight = GetSystemMetrics(SM_CYSMCAPTION);
+    INT iCaptionHeight = FRAME_CYSMCAPTION;
 
 
     toolRect.top = r.top + (iCaptionHeight - 1 - iBmpHeight) / 2;
@@ -922,10 +933,18 @@ VOID Win32BaseWindow::DrawCaption(HDC hdc,RECT *rect,BOOL active)
              int size = GetSystemMetrics(SM_CYCAPTION);
 
              r2 = r;
-             r2.right  = r2.left + size;
+             LONG ksmLeft;
+             BOOL fKSM = OSLibQueryKSMCaption(NULL, &ksmLeft, NULL);
+             //patch 736: the title bar control starts after the icon area of KSM
+             r2.right  = r2.left + (fKSM ? ksmLeft : size);
              r2.bottom = r2.top + size;
              FillRect(hdc, &r2, GetSysColorBrush(COLOR_MENU));
 
+             if(fKSM) {
+                 //icon in the middle of its area (DrawSysButton adds 2)
+                 r.left += (ksmLeft - GetSystemMetrics(SM_CXSMICON)) / 2 - 2;
+                 r.top  += (size - GetSystemMetrics(SM_CYSMICON)) / 2 - 2;
+             }
              DrawSysButton(hdc,&r);
          }
       }
@@ -1135,8 +1154,8 @@ VOID Win32BaseWindow::DoNCPaint(HRGN clip,BOOL suppress_menupaint)
         RECT  r = rect;
         if (dwExStyle & WS_EX_TOOLWINDOW)
         {
-            r.bottom = rect.top + GetSystemMetrics(SM_CYSMCAPTION);
-            rect.top += GetSystemMetrics(SM_CYSMCAPTION);
+            r.bottom = rect.top + FRAME_CYSMCAPTION;
+            rect.top += FRAME_CYSMCAPTION;
         }
         else
         {
@@ -1332,6 +1351,7 @@ LONG Win32BaseWindow::HandleSysCommand(WPARAM wParam,POINT *pt32)
         break;
 
     case SC_MINIMIZE:
+        OdinTraceExt("UI-sc-minimize", (DWORD)getWindowHandle(), (DWORD)__builtin_return_address(0));
         if(dwStyle & WS_MINIMIZEBOX)
            ShowWindow(SW_MINIMIZE);
         break;

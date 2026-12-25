@@ -147,8 +147,9 @@ void InitDirectories()
     * The Windows directory of the Win32 programs is a folder of its own, so
     * setups don't copy their DLLs and INI files between Odin's DLLs:
     *   1. ODIN_COMPAT_WINDIR (environment, test override)
-    *   2. ODIN.INI [ODINDIRECTORIES] WINDOWS=
-    *   3. <drive of KERNEL32.DLL>:\ODINWIN
+    *   2. ODIN.INI [DEVDIRECTORIES] WINDOWS= (ODINDIRECTORIES)
+    *   3. %UNIXROOT%\var\lib\odin, as the ArcaOS Odin RPM sets it up
+    *      (without UNIXROOT: <drive of KERNEL32.DLL>:\var\lib\odin)
     * The system directory reported to programs is its SYSTEM subfolder;
     * InternalGetSystemDirectoryA() stays Odin's DLL folder.
     */
@@ -160,8 +161,19 @@ void InitDirectories()
    else {
        len = PROFILE_GetOdinIniString(ODINDIRECTORIES,"WINDOWS","",DIR_Windows,sizeof(DIR_Windows) - 16);
        if (len <= 2) {
-           DIR_Windows[0] = DIR_System[0];
-           strcpy(DIR_Windows + 1, ":\\ODINWIN");
+           tmp = getenv("UNIXROOT");
+           if (tmp && tmp[0] && tmp[1] == ':' && strlen(tmp) < sizeof(DIR_Windows) - 32) {
+               strcpy(DIR_Windows, tmp);
+               len = strlen(DIR_Windows);
+               while (len > 2 && (DIR_Windows[len-1] == '\\' || DIR_Windows[len-1] == '/'))
+                   DIR_Windows[--len] = 0;
+           }
+           else {
+               DIR_Windows[0] = DIR_System[0];
+               DIR_Windows[1] = ':';
+               DIR_Windows[2] = 0;
+           }
+           strcat(DIR_Windows, "\\var\\lib\\odin");
        }
    }
    len = strlen(DIR_Windows);

@@ -83,10 +83,24 @@ inline static void call_finally_block( void *code_block, void *base_ptr )
 inline static DWORD call_filter( void *func, void *arg, void *ebp )
 {
     DWORD ret;
-    __asm__ __volatile__ ("pushl %%ebp; pushl %3; movl %2,%%ebp; call *%%eax; popl %%ebp; popl %%ebp"
-                          : "=a" (ret)
-                          : "0" (func), "g" (ebp), "g" (arg)
-                          : "ecx", "edx", "memory" );
+    int dummy_ecx, dummy_edx;
+    /* the filter is a funclet of the MSVC function that owns ebp and may
+     * change ebx, esi and edi: save them */
+    __asm__ __volatile__ ("pushl %%ebp\n\t"
+                          "pushl %%ebx\n\t"
+                          "pushl %%esi\n\t"
+                          "pushl %%edi\n\t"
+                          "pushl %%ecx\n\t"
+                          "movl %%edx,%%ebp\n\t"
+                          "call *%%eax\n\t"
+                          "popl %%ecx\n\t"
+                          "popl %%edi\n\t"
+                          "popl %%esi\n\t"
+                          "popl %%ebx\n\t"
+                          "popl %%ebp"
+                          : "=a" (ret), "=d" (dummy_edx), "=c" (dummy_ecx)
+                          : "0" (func), "1" (ebp), "2" (arg)
+                          : "memory" );
     return ret;
 }
 #endif
@@ -274,7 +288,9 @@ int _abnormal_termination(void)
 
 #ifdef __i386__
 #define MSVCRT_JMP_MAGIC 0x56433230 /* ID value for new jump structure */
-typedef void (*MSVCRT_unwind_function)(const void*);
+/* Windows calls the unwind function of _setjmp3 as __stdcall (it pops its
+   argument): __CxxLongjmpUnwind, _seh_longjmp_unwind */
+typedef void (__stdcall *MSVCRT_unwind_function)(const void*);
 
 /*
  * The signatures of the setjmp/longjmp functions do not match that

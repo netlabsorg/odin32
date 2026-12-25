@@ -18,6 +18,7 @@
  *
  */
 #include <os2win.h>
+#include <stdlib.h>
 #include "user32.h"
 #include <heapstring.h>
 #include "oslibres.h"
@@ -27,6 +28,52 @@
 #include <winres.h>
 #include <custombuild.h>
 #include "pmwindow.h"
+extern "C" VOID WIN32API OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
+static int resImgTrace = 0;
+extern "C" int OdinUIScale(void);                 // user32.cpp
+
+//******************************************************************************
+// Big icons (dx -bigicons, environment ODIN_SCALEICONS=1): the icons a program
+// loads from its own modules grow with the UI scale, rounded to a whole factor
+// (150 %, 200 % -> 2x, 250 %, 300 % -> 3x) so the pixels stay even. Off by
+// default: some programs lay out their buttons for 16x16 icons.
+//******************************************************************************
+static int IconScaleFactor(void)
+{
+    static int factor = 0;
+    if(!factor)
+    {
+        char *env = getenv("ODIN_SCALEICONS");
+        factor = 1;
+        if(env && *env && *env != '0')
+        {
+            int scale = OdinUIScale();
+            factor = (scale + 50) / 100;
+            if(factor < 1) factor = 1;
+            if(factor > 4) factor = 4;
+        }
+    }
+    return factor;
+}
+//******************************************************************************
+// Natural size of an icon resource (first entry of the icon group)
+//******************************************************************************
+static BOOL IconResourceSize(HINSTANCE hinst, LPCWSTR name, int *pcx, int *pcy)
+{
+    HRSRC   hRsrc;
+    HGLOBAL hRes;
+    CURSORICONDIR *dir;
+
+    hRsrc = FindResourceW(hinst, name, RT_GROUP_ICONW);
+    if(!hRsrc || !(hRes = LoadResource(hinst, hRsrc)))
+        return FALSE;
+    dir = (CURSORICONDIR *)LockResource(hRes);
+    if(!dir || dir->idCount == 0)
+        return FALSE;
+    *pcx = dir->idEntries[0].ResInfo.icon.bWidth  ? dir->idEntries[0].ResInfo.icon.bWidth  : 256;
+    *pcy = dir->idEntries[0].ResInfo.icon.bHeight ? dir->idEntries[0].ResInfo.icon.bHeight : 256;
+    return TRUE;
+}
 
 #define DBG_LOCALLOG    DBG_loadres
 #include "dbglocal.h"
@@ -522,6 +569,24 @@ HANDLE WIN32API LoadImageW(HINSTANCE hinst, LPCWSTR lpszName, UINT uType,
         }
         case IMAGE_ICON:
         {
+            // big icons: only for the program's own icons, not Odin's
+            if(IconScaleFactor() > 1 && hinst && hinst != hInstanceUser32 &&
+               !(fuLoad & LR_LOADFROMFILE))
+            {
+                int cx = cxDesired, cy = cyDesired;
+                if(!cx || !cy)
+                {
+                    int ncx, ncy;
+                    if(IconResourceSize(hinst, lpszName, &ncx, &ncy)) {
+                        if(!cx) cx = ncx;
+                        if(!cy) cy = ncy;
+                    }
+                }
+                if(cx && cy && cx <= 64 && cy <= 64) {
+                    cxDesired = cx * IconScaleFactor();
+                    cyDesired = cy * IconScaleFactor();
+                }
+            }
 #ifdef __WIN32OS2__
             ULONG palEnts = (1 << ScreenBitsPerPel);
 #else
@@ -544,6 +609,15 @@ HANDLE WIN32API LoadImageW(HINSTANCE hinst, LPCWSTR lpszName, UINT uType,
             return 0;
   }
   dprintf(("LoadImageW returned %x\n", (int)hRet));
+  if(resImgTrace < 600) {
+      char szN[40];
+      resImgTrace++;
+      if(HIWORD(lpszName)) WideCharToMultiByte(CP_ACP, 0, lpszName, -1, szN, sizeof(szN), 0, 0);
+      else wsprintfA(szN, "#%d", (int)LOWORD(lpszName));
+      szN[sizeof(szN)-1] = 0;
+      OdinTraceStrExt(hRet ? "USR-loadimg" : "USR-loadimg-FAIL", szN, (DWORD)hinst,
+                      (uType << 24) | ((DWORD)hRet & 0xFFFFFF));
+  }
 
   return(hRet);
 }

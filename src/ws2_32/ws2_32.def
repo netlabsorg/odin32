@@ -59,7 +59,7 @@ EXPORTS
   WSAEnumProtocolsW = "_WSAEnumProtocolsW@12"      @38
   WSAEventSelect    = "_WSAEventSelect@12"         @39
 
-; WSAGetOverlappedResult                           @40
+  WSAGetOverlappedResult = "_WSAGetOverlappedResult@20" @40
 ; WSAGetQOSByName                                  @41
 ; WSAGetServiceClassInfoA                          @42
 ; WSAGetServiceClassInfoW                          @43
@@ -141,3 +141,8 @@ EXPORTS
   WSAStringToAddressA         = "_WSAStringToAddressA@20"             @305
   WSCEnumProtocols            = "_WSCEnumProtocols@16"                @306
   WSCGetProviderPath          = "_WSCGetProviderPath@16"              @307
+  FreeAddrInfoW               = "_FreeAddrInfoW@4"                    @308
+  GetAddrInfoW                = "_GetAddrInfoW@16"                    @309
+  GetNameInfoW                = "_GetNameInfoW@28"                    @310
+  InetPtonW                   = "_InetPtonW@12"                       @311
+  InetNtopW                   = "_InetNtopW@16"                       @312

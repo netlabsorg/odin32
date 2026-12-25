@@ -107,6 +107,7 @@ BOOL OSLibGpiSetCurrentPosition(PVOID pHps,PPOINTLOS2 ptl);
 BOOL ReallySetCharAttrs(PVOID pHps);
 
 BOOL OSLibGpiLoadFonts(LPSTR lpszFontFile);
+LONG OSLibQueryScreenHeight(void);
 BOOL OSLibGpiUnloadFonts(LPSTR lpszFontFile);
 
 BOOL OSLibGpiQueryFontName(LPSTR lpszFileName, LPSTR lpszFamily, LPSTR lpszFace, int cbString);
@@ -203,6 +204,7 @@ BOOL doesYAxisGrowNorth(PVOID pHps);
 LONG OSLibWinDrawTabbedText(PVOID pHps,LONG cchText,LONG lTabs,LPCSTR lpchText,PVOID prcl,LONG clrFore,LONG clrBack,ULONG flCmd);
 
 int OSLibGpiQueryFontMaxHeight(HDC hdc);
+void OSLibGpiTxt196(HDC hps, ULONG *perr, ULONG *plcid, ULONG *pmetric, ULONG *pcp);
 
 BOOL OSLibGpiMove(PVOID pHps,PPOINTLOS2 pptlPoint);
 BOOL OSLibGpiLine(PVOID pHps,PPOINTLOS2 pptlEndPoint);

@@ -124,6 +124,7 @@ WORD WIN32API SetWindowWord(HWND hwnd, int nIndex, WORD arg3)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 LONG WIN32API GetWindowLongA(HWND hwnd, int nIndex)
 {
  Win32BaseWindow *window;
@@ -133,12 +134,22 @@ LONG WIN32API GetWindowLongA(HWND hwnd, int nIndex)
     if(window)
     {
         ret = window->GetWindowLong(nIndex, TYPE_ASCII);
+        {   //ODIN 202: valid window, result 0 or error set (Papyrus GetWindowLong msgbox)
+            static int nWl202 = 0;
+            DWORD err202 = GetLastError();
+            if((ret == 0 || err202 != 0) && nWl202 < 300) {
+                nWl202++;
+                OdinTraceExt("WL202-A", (DWORD)hwnd, (DWORD)nIndex);
+                OdinTraceExt("WL202-ret", (DWORD)ret, err202);
+            }
+        }
         RELEASE_WNDOBJ(window);
         return ret;
     }
     else
     {
         dprintf(("GetWindowLongA; window %x (%d) not found!", hwnd, nIndex));
+        OdinTraceExt("WL198-nownd", (DWORD)hwnd, (DWORD)nIndex);
         SetLastError(ERROR_INVALID_WINDOW_HANDLE); //verified in NT4, SP6
         return 0;
     }
@@ -154,12 +165,22 @@ LONG WIN32API GetWindowLongW(HWND hwnd, int nIndex)
     if(window)
     {
         ret = window->GetWindowLong(nIndex, TYPE_UNICODE);
+        {   //ODIN 202: valid window, result 0 or error set (Papyrus GetWindowLong msgbox)
+            static int nWl202 = 0;
+            DWORD err202 = GetLastError();
+            if((ret == 0 || err202 != 0) && nWl202 < 300) {
+                nWl202++;
+                OdinTraceExt("WL202-W", (DWORD)hwnd, (DWORD)nIndex);
+                OdinTraceExt("WL202-ret", (DWORD)ret, err202);
+            }
+        }
         RELEASE_WNDOBJ(window);
         return ret;
     }
     else
     {
         dprintf(("GetWindowLongW; window %x not found!", hwnd));
+        OdinTraceExt("WL198-nowndW", (DWORD)hwnd, (DWORD)nIndex);
         SetLastError(ERROR_INVALID_WINDOW_HANDLE); //verified in NT4, SP6
         return 0;
     }

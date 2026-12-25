@@ -39,7 +39,6 @@ IMPORTS
   _wcsnicmp = NTDLL.972
   iswctype = NTDLL.996
   is_wctype = NTDLL.996
-  _snwprintf = NTDLL.958
 
 EXPORTS
    ;$I10_OUTPUT() = _MSVCRT_I10_OUTPUT   (disabled: weakld cannot parse the name)
@@ -452,7 +451,7 @@ EXPORTS
 ;# stub _setsystime #(ptr long)	@405
   _sleep = _MSVCRT__sleep	@406
   _snprintf = _snprintf	@407
-;  _snwprintf = ___snwprintf @408
+  _snwprintf = _MSVCRT_snwprintf_o290	@408
   _sopen = _MSVCRT__sopen	@409
   _spawnl = _MSVCRT__spawnl	@410
 ;# stub _spawnle #(str str) varargs	@411
@@ -490,8 +489,8 @@ EXPORTS
 ;# stub _timezone #()	@443
   _tolower = _MSVCRT__tolower	@444
   _toupper = _MSVCRT__toupper	@445
-;# stub _tzname	@446
-  _tzset = _tzset	@447
+  _tzname = _MSVCRT__tzname	@446
+  _tzset = _mrt_tzset	@447
 ;# stub _ui64toa #(long str long)	@448
 ;# stub _ui64tow #(long wstr long)	@449
   _ultoa = _ultoa @450
@@ -644,7 +643,7 @@ EXPORTS
   getwc = _MSVCRT_getwc	@597
   getwchar = _MSVCRT_getwchar	@598
   gmtime = _gmtime	@599
-  is_wctype = _iswctype	@600
+  is_wctype = _MSVCRT_iswctype_o307	@600
   isalnum = _MSVCRT_isalnum	@601
   isalpha = _MSVCRT_isalpha	@602
   iscntrl = _MSVCRT_iscntrl	@603
@@ -657,10 +656,10 @@ EXPORTS
   isspace = _MSVCRT_isspace	@610
   isupper = _MSVCRT_isupper	@611
   iswalnum = _MSVCRT_iswalnum	@612
-  iswalpha = _iswalpha @613
+  iswalpha = _MSVCRT_iswalpha_o306 @613
   iswascii = _MSVCRT_iswascii	@614
   iswcntrl = _MSVCRT_iswcntrl	@615
-  iswctype = _iswctype @616
+  iswctype = _MSVCRT_iswctype_o307 @616
   iswdigit = _MSVCRT_iswdigit	@617
   iswgraph = _MSVCRT_iswgraph	@618
   iswlower = _MSVCRT_iswlower	@619
@@ -673,7 +672,7 @@ EXPORTS
   labs	= _labs @626
   ldexp = _MSVCRT_ldexp	@627
   ldiv = _MSVCRT_ldiv	@628
-;# stub localeconv #()	@629
+  localeconv = _mrt_localeconv	@629
   localtime = _localtime	@630
   log = _log	@631
   log10	= _log10 @632
@@ -746,8 +745,8 @@ EXPORTS
   tmpnam = _MSVCRT_tmpnam	@699
   tolower = _tolower	@700
   toupper = _toupper	@701
-  towlower = _towlower @702
-  towupper = _towupper @703
+  towlower = _MSVCRT_towlower_o306 @702
+  towupper = _MSVCRT_towupper_o306 @703
   ungetc = _MSVCRT_ungetc	@704
   ungetwc = _MSVCRT_ungetwc	@705
   vfprintf = _MSVCRT_vfprintf	@706
@@ -762,7 +761,7 @@ EXPORTS
   wcscoll = _MSVCRT_wcscoll	@715
   wcscpy 	@716
   wcscspn	@717
-;# stub wcsftime #(wstr long wstr ptr)	@718
+  wcsftime = _mrt_wcsftime	@718
   wcslen 	@719
   wcsncat	@720
   wcsncmp	@721
@@ -776,7 +775,7 @@ EXPORTS
   wcstol	@729
   wcstombs	@730
   wcstoul 	@731
-;# stub wcsxfrm #(wstr wstr long)	@732
+  wcsxfrm = _mrt_wcsxfrm	@732
   wctomb = _MSVCRT_wctomb	@733
   wprintf = _MSVCRT_wprintf	@734
   wscanf  = _MSVCRT_wscanf       @735
@@ -885,3 +884,5 @@ EXPORTS
   _vsnprintf_l = _mrt_vsnprintf_l @1132
   _snprintf_l = _mrt_snprintf_l @1133
   _sprintf_l = _mrt_sprintf_l @1134
+  __CxxLongjmpUnwind = '_MSVCRT___CxxLongjmpUnwind@4' @1135
+  __lc_codepage = _MSVCRT___lc_codepage @1136

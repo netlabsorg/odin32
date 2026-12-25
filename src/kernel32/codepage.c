@@ -165,6 +165,9 @@ BOOL WINAPI IsValidCodePage( UINT codepage )
 #ifdef __WIN32OS2__
     dprintf(("IsValidCodePage %d", codepage));
 #endif
+    /* 327: UTF-7/UTF-8 have no table but are valid (Windows returns TRUE;
+       the LibreOffice MSI string pool is UTF-8) */
+    if (codepage == CP_UTF7 || codepage == CP_UTF8) return TRUE;
     return cp_get_table( codepage ) != NULL;
 }
 
@@ -380,6 +383,8 @@ BOOL WINAPI EnumSystemCodePagesW( CODEPAGE_ENUMPROCW lpfnCodePageEnum, DWORD fla
 }
 
 
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 /***********************************************************************
  *              MultiByteToWideChar   (KERNEL32)
  *
@@ -426,6 +431,29 @@ INT WINAPI MultiByteToWideChar( UINT page, DWORD flags, LPCSTR src, INT srclen,
     //Even though the docs claim this only works for -1, testing shows it
     //is done for any negative value (Windows ME, NT4-SP6)
     if (srclen <= -1) srclen = strlen(src) + 1;
+
+    /* 274: diagnostic, multi-strings (double NUL end), e.g. ODBC driver strings */
+    if (srclen >= 3 && srclen < 4096 && src[srclen-1] == 0 && src[srclen-2] == 0)
+    {
+        int first = 0, nstr = 0, i;
+        DWORD w = 0;
+        while (first < srclen && src[first]) first++;
+        for (i = 0; i < srclen - 1; i++) if (!src[i]) nstr++;
+        if (first + 4 < srclen) memcpy(&w, src + first + 1, 4);
+        OdinTraceExt("MB274", srclen, (first << 16) | nstr);
+        OdinTraceExt("MB274-2", w, page);
+        if (srclen < 400 && nstr >= 2)
+        {
+            DWORD d;
+            OdinTraceExt("MB275-ra", (DWORD)__builtin_return_address(0), srclen);
+            for (i = 0; i < srclen; i += 4)
+            {
+                d = 0;
+                memcpy(&d, src + i, (srclen - i) >= 4 ? 4 : (srclen - i));
+                OdinTraceExt("MB275-d", i, d);
+            }
+        }
+    }
 
     if (flags & MB_USEGLYPHCHARS) FIXME("MB_USEGLYPHCHARS not supported\n");
 
@@ -517,6 +545,9 @@ INT WINAPI WideCharToMultiByte( UINT page, DWORD flags, LPCWSTR src, INT srclen,
         return 0;
     case CP_UTF8:
         ret = utf8_wcstombs( src, srclen, dst, dstlen );
+        /* 680: that returns the number of characters read, not of bytes written. With one umlaut in
+         * the text the result was too small and did not match the size asked for before. */
+        if (ret >= 0 && dstlen) ret = utf8_wcstombs( src, srclen, NULL, 0 );
         break;
     default:
         if (!(table = get_codepage_table( page )))

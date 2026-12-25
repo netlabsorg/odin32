@@ -34,6 +34,7 @@ ntdll_SOURCES       = \
     misc.c \
     string.c \
     ffcompat.c \
+    ntcrt.c \
     ntdllrsrc.orc \
     ntdll.def
 

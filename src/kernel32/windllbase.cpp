@@ -34,6 +34,7 @@
 #include <win32api.h>
 #include <pefile.h>
 #include "windllbase.h"
+#include "lo398link.h"
 #include "winimagepe2lx.h"
 #include "windllpe2lx.h"
 #include "winimagelx.h"
@@ -45,11 +46,62 @@
 #include "oslibmisc.h"
 #include "oslibdos.h"
 #include "profile.h"
+#include "odintrace.h"
+extern "C" ULONG OdinMs553(void);                    // patch 553, oslibdos.cpp
+extern "C" void  OdinMark553(const char *tag, const char *name, ULONG start, ULONG minms, ULONG a, ULONG b);
 
 #define DBG_LOCALLOG    DBG_windllbase
 #include "dbglocal.h"
 
+// Only publish the KERNEL32 object pinned by initterm.
+static Win32DllBase *lo398Kernel = 0;
+extern "C" void Odin398SetKernel(Win32DllBase *m)
+{
+    __atomic_store_n(&lo398Kernel,m,__ATOMIC_RELEASE);
+}
+extern "C" Win32DllBase *Odin398GetKernel()
+{
+    return __atomic_load_n(&lo398Kernel,__ATOMIC_ACQUIRE);
+}
 VMutex dlllistmutex;   //protects linked lists of heaps
+
+//Patch 630: DLL_THREAD_ATTACH/DETACH ran with dlllistmutex held. LibreOffice 26 hung in its start:
+//the new thread (holding dlllistmutex) waited in the DllMain of ucrtbase for the locale lock of the
+//C runtime, whose owner (main thread, setlocale) called GetLocaleInfoEx, which looks up kernel32 in
+//the dll list. The entry points now run under a mutex of their own (one thread at a time, as before)
+//and the dll list stays free.
+#define MAX_ATTACH630  900      //array on the stack, has to stay below one page
+static VMutex attachmutex630;                   //always taken before dlllistmutex, never after it
+static Win32DllBase * volatile attachBusy630;   //dll whose entry point is running
+
+void Win32DllBase::threadCalls630(BOOL fAttach)
+{
+ Win32DllBase *list[MAX_ATTACH630];
+ int           i, n = 0;
+
+    attachmutex630.enter();
+    dlllistmutex.enter();
+    for(Win32DllBase *dll = head; dll && n < MAX_ATTACH630; dll = dll->next) {
+        if(!dll->fSkipThreadEntryCalls && dll->dllEntryPoint)
+            list[n++] = dll;
+    }
+    dlllistmutex.leave();
+
+    for(i = 0; i < n; i++) {
+        //still there? (FreeLibrary by another thread in the meantime)
+        dlllistmutex.enter();
+        Win32DllBase *dll = head, *prev = attachBusy630;
+        while(dll && dll != list[i]) dll = dll->next;
+        if(dll) attachBusy630 = dll;
+        dlllistmutex.leave();
+        if(!dll) continue;
+
+        if(fAttach) dll->attachThread();
+        else        dll->detachThread();
+        attachBusy630 = prev;
+    }
+    attachmutex630.leave();
+}
 
 //******************************************************************************
 //******************************************************************************
@@ -70,6 +122,7 @@ Win32DllBase::Win32DllBase(HINSTANCE hinstance, WIN32DLLENTRY DllEntryPoint,
 //******************************************************************************
 Win32DllBase::~Win32DllBase()
 {
+    __sync_bool_compare_and_swap(&lo398Kernel,this,(Win32DllBase *)0);
     dprintf(("Win32DllBase::~Win32DllBase %s", szModule));
 
     if(errorState == NO_ERROR && !fUnloaded)
@@ -94,6 +147,12 @@ Win32DllBase::~Win32DllBase()
         dll->next = next;
     }
     dlllistmutex.leave();
+
+    //patch 630: another thread may just be in the entry point of this dll; it is out of the list
+    //now, so this can only end. Bounded: that thread may be gone (process exit).
+    for(int i = 0; i < 50 && attachBusy630 == this; i++) {
+        OSLibDosSleep(10);
+    }
 }
 //******************************************************************************
 //******************************************************************************
@@ -412,6 +471,9 @@ BOOL Win32DllBase::attachProcess()
         sel = SetWin32TIB(isPEImage() ? TIB_SWITCH_FORCE_WIN32 : TIB_SWITCH_DEFAULT);
     }
 
+    //patch 341: TLS callbacks of the main thread, imports are resolved now
+    tlsProcessAttach();
+
     if(dllEntryPoint == NULL) {
         dprintf(("attachProcess not required for dll %s", szModule));
         if(fSetExceptionHandler) {
@@ -438,7 +500,9 @@ BOOL Win32DllBase::attachProcess()
     time1 = GetTickCount();
 #endif
 
+    ULONG t553 = OdinMs553();
     rc = dllEntryPoint(hinstance, DLL_PROCESS_ATTACH, lpvReserved);
+    OdinMark553("attach", szModule, t553, 3, rc, 0);
 
 #ifdef DEBUG
     time2 = GetTickCount();
@@ -545,26 +609,14 @@ BOOL Win32DllBase::detachThread()
 //******************************************************************************
 void Win32DllBase::attachThreadToAllDlls()
 {
-    dlllistmutex.enter();
-    Win32DllBase *dll = Win32DllBase::head;
-    while(dll) {
-        dll->attachThread();
-        dll = dll->getNext();
-    }
-    dlllistmutex.leave();
+    threadCalls630(TRUE);     //patch 630
 }
 //******************************************************************************
 //Send DLL_THREAD_DETACH message to all dlls for thread that's about to die
 //******************************************************************************
 void Win32DllBase::detachThreadFromAllDlls()
 {
-    dlllistmutex.enter();
-    Win32DllBase *dll = Win32DllBase::head;
-    while(dll) {
-        dll->detachThread();
-        dll = dll->getNext();
-    }
-    dlllistmutex.leave();
+    threadCalls630(FALSE);     //patch 630
 }
 //******************************************************************************
 //Send DLL_PROCESS_DETACH message to all dlls for process that's about to end
@@ -609,6 +661,7 @@ void Win32DllBase::tlsDetachThreadFromAllDlls()
 //******************************************************************************
 void Win32DllBase::deleteAll()
 {
+    Odin398SetKernel(NULL);
  Win32DllBase *dll = Win32DllBase::head;
 
     dprintf(("Win32DllBase::deleteAll"));
@@ -733,6 +786,116 @@ void Win32DllBase::setDefaultRenaming()
         PROFILE_SetOdinIniString(DLLRENAMEWIN_SECTION, "IMM32", "IMM32OS2");
         PROFILE_SetOdinIniString(DLLRENAMEOS2_SECTION, "IMM32OS2", "IMM32");
     }
+}
+//******************************************************************************
+//Patch 338: Windows API sets (api-ms-win-*, ext-ms-win-*). Only used by the PE
+//loader for statically imported names that have no file of their own (the
+//application's own api-ms-win-crt-*.dll forwarders are loaded as before).
+//Run-time LoadLibrary of such a name is not mapped (applications probe for
+//them and take a fallback when they are missing).
+//Returns TRUE and the Odin DLL name in target. ODIN_APISET=0 disables.
+//******************************************************************************
+BOOL Win32DllBase::mapApiSet(const char *dllname, char *target, int cbTarget)
+{
+ char modname[CCHMAXPATH];
+ char renameddll[CCHMAXPATH];
+ char *dot;
+
+    char *env = getenv("ODIN_APISET");
+    if(env && env[0] == '0')
+        return FALSE;
+
+    strncpy(modname, OSLibStripPath((char *)dllname), sizeof(modname)-1);
+    modname[sizeof(modname)-1] = 0;
+    dot = strrchr(modname, '.');
+    if(dot && !stricmp(dot, ".DLL"))
+        *dot = 0;
+    strupr(modname);
+
+    //patch 342/343: system dlls Odin does not have, whose few functions used by
+    //applications live in an Odin dll (static imports only, a real file wins):
+    //  WER     (Windows Error Reporting; sal3.dll: WerAddExcludedApplication) -> KERNEL32
+    //  FONTSUB (font subsetting; skialo.dll: CreateFontPackage)              -> GDI32
+    //  USP10   (Uniscribe; skialo.dll: ScriptItemize/ScriptShape/ScriptFreeCache) -> GDI32
+    //          (Windows 10 itself forwards these to gdi32full)
+    static const struct { const char *name; const char *target; } sysdll[] = {
+            { "WER",     "API-MS-WIN-WER"   },      //-> KERNEL32 below
+            { "FONTSUB", "EXT-MS-WIN-GDI-FONTSUB" },  //-> GDI32 below
+            { "USP10",   "EXT-MS-WIN-GDI-USP10" },    //-> GDI32 below
+            //patch 344: NORMALIZ (libcurl.dll: IdnToAscii/IdnToUnicode); Windows 7+
+            //kernel32 exports the same functions
+            { "NORMALIZ", "API-MS-WIN-NORMALIZ" },    //-> KERNEL32 below
+            //patch 628: Media Foundation for LibreOffice 26 (mergedlo.dll plays sounds and films with
+            //it since 26.2); winmm/mfstub628.cpp says "not available". Programs that load these
+            //dlls at run time (Chromium) still do not find them, as before.
+            { "MFPLAT",      "API-MS-WIN-MM-MEDIAFOUNDATION" },    //-> WINMM below
+            { "MFREADWRITE", "API-MS-WIN-MM-MEDIAFOUNDATION" },
+            { "MFPLAY",      "API-MS-WIN-MM-MEDIAFOUNDATION" },
+            { "PROPSYS",     "API-MS-WIN-MM-MEDIAFOUNDATION" },    //only PropVariantToDouble
+            //patch 629: small web server of Windows, LibreOffice 26 (uui) uses it only while
+            //logging in to Google Drive/OneDrive; winmm/httpstub629.cpp
+            { "HTTPAPI",     "API-MS-WIN-MM-HTTPAPI" },            //-> WINMM below
+        };
+    for(int k = 0; k < (int)(sizeof(sysdll)/sizeof(sysdll[0])); k++) {
+        if(!strcmp(modname, sysdll[k].name)) {
+            OdinTrace("APISET342-sysdll", modname, k, 0);
+            strcpy(modname, sysdll[k].target);
+            break;
+        }
+    }
+
+    if(strncmp(modname, "API-MS-WIN-", 11) && strncmp(modname, "EXT-MS-WIN-", 11))
+        return FALSE;
+
+    static const struct { const char *prefix; const char *target; } apiset[] = {
+            { "API-MS-WIN-CRT-",             "UCRTBASE" },
+            { "API-MS-WIN-CORE-COM-",        "OLE32"    },
+            { "API-MS-WIN-CORE-SHLWAPI-",    "SHLWAPI"  },
+            { "API-MS-WIN-CORE-WINRT",       NULL       },   //not available
+            { "API-MS-WIN-SECURITY-",        "ADVAPI32" },
+            { "API-MS-WIN-EVENTING-",        "ADVAPI32" },
+            { "API-MS-WIN-SERVICE-",         "ADVAPI32" },
+            { "API-MS-WIN-DOWNLEVEL-ADVAPI32-", "ADVAPI32" },
+            { "API-MS-WIN-DOWNLEVEL-OLE32-", "OLE32"    },
+            { "API-MS-WIN-DOWNLEVEL-SHLWAPI-", "SHLWAPI" },
+            { "API-MS-WIN-DOWNLEVEL-USER32-", "USER32"  },
+            { "API-MS-WIN-DOWNLEVEL-SHELL32-", "SHELL32" },
+            { "API-MS-WIN-DOWNLEVEL-VERSION-", "VERSION" },
+            { "API-MS-WIN-DOWNLEVEL-", NULL },   //unknown downlevel set: not mapped
+            { "API-MS-WIN-SHCORE-",          "SHLWAPI"  },
+            { "API-MS-WIN-SHELL-",           "SHELL32"  },
+            { "API-MS-WIN-POWER-",           "POWRPROF" },
+            { "API-MS-WIN-MM-",              "WINMM"    },
+            { "API-MS-WIN-NTUSER-",          "USER32"   },
+            { "API-MS-WIN-RTCORE-NTUSER-",   "USER32"   },
+            { "EXT-MS-WIN-NTUSER-",          "USER32"   },
+            { "EXT-MS-WIN-RTCORE-NTUSER-",   "USER32"   },
+            { "EXT-MS-WIN-GDI-",             "GDI32"    },
+            { "EXT-MS-WIN-RTCORE-GDI-",      "GDI32"    },
+            { "API-MS-WIN-",                 "KERNEL32" },   //core-*, others
+            { "EXT-MS-WIN-",                 NULL       },
+        };
+    int i;
+    for(i = 0; i < (int)(sizeof(apiset)/sizeof(apiset[0])); i++) {
+        if(!strncmp(modname, apiset[i].prefix, strlen(apiset[i].prefix)))
+            break;
+    }
+    if(i >= (int)(sizeof(apiset)/sizeof(apiset[0])) || !apiset[i].target)
+        return FALSE;
+
+    OdinTrace("APISET338", modname, i, 0);
+    strcpy(modname, apiset[i].target);
+    //OLE32 etc. may have an Odin rename (OLE32 -> OLE32OS2)
+    if(PROFILE_GetOdinIniString(DLLRENAMEWIN_SECTION, modname, "", renameddll,
+                                sizeof(renameddll)-1) <= 1)
+        strcpy(renameddll, modname);
+    if((int)strlen(renameddll) + 5 >= cbTarget)
+        return FALSE;
+    strcpy(target, renameddll);
+    if(!strchr(target, '.'))
+        strcat(target, DLL_EXTENSION);
+    strupr(target);
+    return TRUE;
 }
 //******************************************************************************
 //rename dll if necessary:

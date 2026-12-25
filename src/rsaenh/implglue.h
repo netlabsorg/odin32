@@ -52,11 +52,21 @@ typedef struct tagSHA_CTX
     UCHAR Buffer[64];
 } SHA_CTX, *PSHA_CTX;
 
+/* SHA-256/384/512, patch 676 */
+typedef struct tagSHA2_CTX
+{
+    unsigned long long h[8];
+    unsigned long long total;
+    DWORD         block, out, used;
+    unsigned char buf[128];
+} SHA2_CTX;
+
 typedef union tagHASH_CONTEXT {
     md2_state md2;
     MD4_CTX md4;
     MD5_CTX md5;
     SHA_CTX sha;
+    SHA2_CTX sha2;
 } HASH_CONTEXT;
 
 typedef union tagKEY_CONTEXT {

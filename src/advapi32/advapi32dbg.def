@@ -303,6 +303,7 @@ EXPORTS
      ImpersonateLoggedOnUser    = "_ImpersonateLoggedOnUser@4"       @169
      ImpersonateNamedPipeClient  = "_ImpersonateNamedPipeClient@4"   @170
      ImpersonateSelf            = "_ImpersonateSelf@4"               @171
+     ImpersonateAnonymousToken  = "_ImpersonateAnonymousToken@4"     @600
      InitializeAcl              = "_InitializeAcl@12"                @172
      InitializeSecurityDescriptor  = "_InitializeSecurityDescriptor@8" @173
      InitializeSid              = "_InitializeSid@12"                @174

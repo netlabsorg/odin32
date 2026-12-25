@@ -252,6 +252,9 @@ INT WINAPI ImageList_AddIcon (HIMAGELIST himl, HICON hIcon)
 }
 
 
+#ifdef __WIN32OS2__
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+#endif
 /*************************************************************************
  * ImageList_AddMasked [COMCTL32.@]
  *
@@ -277,6 +280,9 @@ ImageList_AddMasked (HIMAGELIST himl, HBITMAP hBitmap, COLORREF clrMask)
     HBITMAP hOldBitmap;
     HBITMAP hMaskBitmap=0;
     COLORREF bkColor;
+#ifdef __WIN32OS2__
+    HBITMAP hbmLowCopy = 0;
+#endif
 
     TRACE("himl=%p hbitmap=%p clrmask=%lx\n", himl, hBitmap, clrMask);
     if (!is_valid(himl))
@@ -296,6 +302,24 @@ ImageList_AddMasked (HIMAGELIST himl, HBITMAP hBitmap, COLORREF clrMask)
 
 
     hOldBitmap = SelectObject(hdcBitmap, hBitmap);
+#ifdef __WIN32OS2__
+    if (bmp.bmBitsPixel <= 8) {
+        /* Under Odin GetPixel and the colour->mono blit don't work reliably
+         * with low colour (e.g. 4 bpp) bitmaps, the mask came out (almost)
+         * opaque: work on a screen compatible copy instead. */
+        HDC hdcScr = GetDC(0);
+        HDC hdcTmp = CreateCompatibleDC(hdcScr);
+        hbmLowCopy = CreateCompatibleBitmap(hdcScr, bmp.bmWidth, bmp.bmHeight);
+        if (hbmLowCopy) {
+            HBITMAP hOldTmp = SelectObject(hdcTmp, hbmLowCopy);
+            BitBlt(hdcTmp, 0, 0, bmp.bmWidth, bmp.bmHeight, hdcBitmap, 0, 0, SRCCOPY);
+            SelectObject(hdcTmp, hOldTmp);
+            SelectObject(hdcBitmap, hbmLowCopy);
+        }
+        DeleteDC(hdcTmp);
+        ReleaseDC(0, hdcScr);
+    }
+#endif
     if(himl->hbmMask)
     {
         hdcMask = himl->hdcMask;
@@ -315,11 +339,47 @@ ImageList_AddMasked (HIMAGELIST himl, HBITMAP hBitmap, COLORREF clrMask)
     /* create monochrome image to the mask bitmap */
     bkColor = (clrMask != CLR_DEFAULT) ? clrMask :
         GetPixel (hdcBitmap, 0, 0);
+#ifdef __WIN32OS2__
+    if (bkColor == CLR_INVALID) {
+        /* GetPixel (and GetDIBits) fail on low colour (e.g. 4 bpp) bitmaps
+         * under Odin: copy the top left pixel into a screen compatible 1x1
+         * bitmap and read it there (Paint Shop Pro 6 loads its disabled
+         * toolbar images with CLR_DEFAULT, the grey background stayed opaque) */
+        HDC     hdcScr = GetDC(0);
+        HDC     hdc1   = CreateCompatibleDC(hdcScr);
+        HBITMAP hbm1   = CreateCompatibleBitmap(hdcScr, 1, 1);
+        HBITMAP hOld1  = SelectObject(hdc1, hbm1);
+        BitBlt(hdc1, 0, 0, 1, 1, hdcBitmap, 0, 0, SRCCOPY);
+        bkColor = GetPixel(hdc1, 0, 0);
+        SelectObject(hdc1, hOld1);
+        DeleteObject(hbm1);
+        DeleteDC(hdc1);
+        ReleaseDC(0, hdcScr);
+        OdinTraceExt("IML-addmasked-fixbk", bkColor, bmp.bmBitsPixel);
+    }
+#endif
     SetBkColor (hdcBitmap, bkColor);
     BitBlt (hdcMask,
         nMaskXOffset, 0, bmp.bmWidth, bmp.bmHeight,
         hdcBitmap, 0, 0,
         SRCCOPY);
+#ifdef __WIN32OS2__
+    {
+        /* diagnostics: does the colour->mono blit honour the background colour? */
+        static int nT = 0;
+        if (nT < 12) {
+            int xx, nTrans = 0, nTot = 0;
+            nT++;
+            for (xx = 0; xx < bmp.bmWidth && xx < 256; xx++) {
+                nTot++;
+                if (GetPixel(hdcMask, nMaskXOffset + xx, 0) != 0) nTrans++;
+            }
+            OdinTraceExt("IML-addmasked", bkColor, GetPixel(hdcBitmap, 0, 0));
+            OdinTraceExt("IML-addmasked-bmp", (bmp.bmWidth << 16) | (bmp.bmHeight & 0xFFFF), bmp.bmBitsPixel);
+            OdinTraceExt("IML-addmasked-row0", nTrans, nTot);
+        }
+    }
+#endif
 
     SetBkColor(hdcBitmap, RGB(255,255,255));
     /*Remove the background from the image
@@ -349,6 +409,9 @@ ImageList_AddMasked (HIMAGELIST himl, HBITMAP hBitmap, COLORREF clrMask)
     */
     SelectObject(hdcBitmap, hOldBitmap);
     DeleteDC(hdcBitmap);
+#ifdef __WIN32OS2__
+    if (hbmLowCopy) DeleteObject(hbmLowCopy);
+#endif
     if(!himl->hbmMask)
     {
         DeleteObject(hMaskBitmap);

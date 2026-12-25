@@ -62,6 +62,7 @@ EXPORTS
   NetAlertRaise                = "_OS2NetAlertRaise@12"                @46    ;stubonly
   NetAlertRaiseEx              = "_OS2NetAlertRaiseEx@16"              @47    ;stubonly
   NetApiBufferAllocate         = "_OS2NetApiBufferAllocate@8"          @48    ;stubonly
+  NetGetJoinInformation        = "_OS2NetGetJoinInformation@12"        @270
   NetApiBufferFree             = "_OS2NetApiBufferFree@4"              @49    ;stubonly
   NetApiBufferReallocate       = "_OS2NetApiBufferReallocate@12"       @50    ;stubonly
   NetApiBufferSize             = "_OS2NetApiBufferSize@8"              @51    ;stubonly
@@ -286,8 +287,8 @@ EXPORTS
 ;    0270    RxNetServerEnum
 ;    0271    RxNetUserPasswordSet
 ;    0272    RxRemoteApi
-  NetGetJoinInformation               = "_NetGetJoinInformation@12"   @280
   NetGetAadJoinInformation            = "_NetGetAadJoinInformation@8" @281
   NetFreeAadJoinInformation           = "_NetFreeAadJoinInformation@4" @282
   DsRoleGetPrimaryDomainInformation   = "_DsRoleGetPrimaryDomainInformation@12" @283
   DsRoleFreeMemory                    = "_DsRoleFreeMemory@4"        @284
+  DavGetHTTPFromUNCPath               = "_DavGetHTTPFromUNCPath@12"  @273

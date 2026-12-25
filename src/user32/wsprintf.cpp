@@ -22,6 +22,7 @@ ODINDEBUGCHANNEL(USER32-WSPRINTF)
 
 #include <stdarg.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include "wine/winbase16.h"
 #include "windef.h"
@@ -215,6 +216,19 @@ static INT WPRINTF_ParseFormatW( LPCWSTR format, WPRINTF_FORMAT *res )
     return (INT)(p - format) + 1;
 }
 
+
+
+/* 276: ODIN_WSPRINTFNUL=1 -> %c with value 0 writes a NUL character (as Windows does) */
+static int WPRINTF_KeepNul(void)
+{
+    static int state = -1;
+    if (state < 0)
+    {
+        const char *e = getenv("ODIN_WSPRINTFNUL");
+        state = (e && *e == '0') ? 0 : 1; /* patch 317: default on */
+    }
+    return state;
+}
 
 /***********************************************************************
  *           WPRINTF_GetLen
@@ -435,6 +449,7 @@ INT WINAPI wvsnprintfA( LPSTR buffer, UINT maxlen, LPCSTR spec, va_list args )
         case WPR_CHAR:
             *p = argData.char_view;
             if (*p != '\0') p++;
+            else if (WPRINTF_KeepNul()) p++;   //276: Windows writes the NUL (MSI builds multi-strings with %c)
             else if (format.width > 1) *p++ = ' ';
             else len = 0;
             break;

@@ -464,8 +464,11 @@ PIPE_GetNewPipeBuf(wine_marshal_id *mid, IRpcChannelBuffer **pipebuf) {
   return S_OK;
 }
 
+void OdinNoServerName731(REFCLSID rclsid, char *name);
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 static HRESULT
-create_server(REFCLSID rclsid) {
+create_server(REFCLSID rclsid, HANDLE *phProcess) {
   HKEY		key;
   char 		buf[200];
   HRESULT	hres = E_UNEXPECTED;
@@ -492,7 +495,55 @@ create_server(REFCLSID rclsid) {
   sinfo.cb = sizeof(sinfo);
   if (!CreateProcessW(NULL,dllName,NULL,NULL,FALSE,0,NULL,NULL,&sinfo,&pinfo))
       return E_FAIL;
+  CloseHandle(pinfo.hThread);
+  *phProcess = pinfo.hProcess;		/* 731 */
   return S_OK;
+}
+
+/* 731: name of the event with which a server says that it cannot offer a class */
+void OdinNoServerName731(REFCLSID rclsid, char *name)
+{
+  char clsid[64], *s = clsid, *d;
+
+  strcpy(name, "OdinNoComServer.");
+  d = name + strlen(name);
+  WINE_StringFromCLSID(rclsid, clsid);
+  for (; *s; s++)
+      if (*s != '{' && *s != '}') *d++ = *s;
+  *d = 0;
+}
+
+/* 732: Microsoft Agent (Office Assistant) cannot work here yet. Office asks for it
+ * again and again and shows a message each time, unless the Assistant is switched
+ * off. Do that for the user: 0x26 is what Office XP itself stores for "off". */
+static void AssistantOff732(REFCLSID rclsid)
+{
+  static const GUID clsidAgent = {0xD45FD2FC,0x5C6E,0x11D1,{0x9E,0xC1,0x00,0xC0,0x4F,0xD7,0x08,0x1F}};
+  HKEY  hkey;
+  DWORD off = 0x26;
+  LONG  rc;
+
+  if (!IsEqualGUID(rclsid, &clsidAgent)) return;
+  rc = RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Office\\Common\\Assistant",
+                     0, KEY_READ|KEY_WRITE, &hkey);
+  if (rc == ERROR_SUCCESS) {
+      rc = RegSetValueExA(hkey, "AsstState", 0, REG_DWORD, (LPBYTE)&off, sizeof(off));
+      RegSetValueExA(hkey, "CurrAsstState", 0, REG_DWORD, (LPBYTE)&off, sizeof(off));
+      RegCloseKey(hkey);
+  }
+  OdinTraceExt("COM732-asstoff", off, rc);
+}
+
+static BOOL NoServer731(REFCLSID rclsid)
+{
+  char   name[80];
+  HANDLE hEvent;
+
+  OdinNoServerName731(rclsid, name);
+  hEvent = OpenEventA(SYNCHRONIZE, FALSE, name);
+  if (!hEvent) return FALSE;
+  CloseHandle(hEvent);
+  return TRUE;
 }
 /* http://msdn.microsoft.com/library/en-us/dnmsj99/html/com0199.asp, Figure 4 */
 HRESULT create_marshalled_proxy(REFCLSID rclsid, REFIID iid, LPVOID *ppv) {
@@ -504,13 +555,28 @@ HRESULT create_marshalled_proxy(REFCLSID rclsid, REFIID iid, LPVOID *ppv) {
   IStream	*pStm;
   LARGE_INTEGER	seekto;
   ULARGE_INTEGER newpos;
+  HANDLE	hServer = 0;
+  DWORD		start731 = GetTickCount();
   int		tries = 0;
-#define MAXTRIES 10000
+/* 731: was 10000 tries, one second each. The server has 60 seconds to appear and
+ * may give up earlier. */
+#define MAXWAIT731 60000
 
   strcpy(pipefn,PIPEPREF);
   WINE_StringFromCLSID(rclsid,pipefn+strlen(PIPEPREF));
 
-  while (tries++<MAXTRIES) {
+  while (1) {
+      tries++;
+      if ((GetTickCount() - start731) > MAXWAIT731 || NoServer731(rclsid)) {
+	  OdinTraceExt("COM731-giveup", tries, GetTickCount() - start731);
+	  if (hServer) {
+	      /* started by us a moment ago and of no use to anybody */
+	      TerminateProcess(hServer, 0);
+	      CloseHandle(hServer);
+	  }
+	  AssistantOff732(rclsid);
+	  return CO_E_SERVER_EXEC_FAILURE;
+      }
       hPipe	= CreateFileA(
 	      pipefn,
 	      GENERIC_READ|GENERIC_WRITE,
@@ -522,26 +588,25 @@ HRESULT create_marshalled_proxy(REFCLSID rclsid, REFIID iid, LPVOID *ppv) {
       );
       if (hPipe == INVALID_HANDLE_VALUE) {
 	  if (tries == 1) {
-	      if ((hres = create_server(rclsid)))
+	      if ((hres = create_server(rclsid, &hServer)))
 		  return hres;
-	      Sleep(1000);
 	  } else {
 	      WARN("Could not open named pipe to broker %s, le is %lx\n",pipefn,GetLastError());
-	      Sleep(1000);
 	  }
+	  Sleep(250);
 	  continue;
       }
       bufferlen = 0;
       if (!ReadFile(hPipe,marshalbuffer,sizeof(marshalbuffer),&bufferlen,NULL)) {
 	  FIXME("Failed to read marshal id from classfactory of %s.\n",debugstr_guid(rclsid));
-	  Sleep(1000);
+	  CloseHandle(hPipe);
+	  Sleep(250);
 	  continue;
       }
       CloseHandle(hPipe);
       break;
   }
-  if (tries>=MAXTRIES)
-      return E_NOINTERFACE;
+  if (hServer) CloseHandle(hServer);
   hres = CreateStreamOnHGlobal(0,TRUE,&pStm);
   if (hres) return hres;
   hres = IStream_Write(pStm,marshalbuffer,bufferlen,&res);

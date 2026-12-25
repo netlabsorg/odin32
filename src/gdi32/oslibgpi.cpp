@@ -455,6 +455,17 @@ int OSLibGpiQueryFontMaxHeight(HDC hdc)
   }
 }
 
+/* ODIN 196 - diagnostics for a failed text output: PM error, character set
+ * (lcid), whether font metrics can be queried, code page. */
+void OSLibGpiTxt196(HDC hps, ULONG *perr, ULONG *plcid, ULONG *pmetric, ULONG *pcp)
+{
+  FONTMETRICS metrics;
+  *perr    = (ULONG)WinGetLastError(0);
+  *plcid   = (ULONG)GpiQueryCharSet(hps);
+  *pmetric = GpiQueryFontMetrics(hps, sizeof(metrics), &metrics) ? 1 : 0;
+  *pcp     = (ULONG)GpiQueryCp(hps);
+}
+
 #ifdef DEBUG
 void dprintfOrigin(HDC hdc)
 {
@@ -478,6 +489,14 @@ BOOL OSLibDevQueryCaps(pDCData pHps, LONG lStart, LONG lCount, LONG *alArray)
 }
 //******************************************************************************
 //******************************************************************************
+LONG OSLibQueryScreenHeight(void)
+{
+   return WinQuerySysValue(HWND_DESKTOP, SV_CYSCREEN);
+}
+//******************************************************************************
+//******************************************************************************
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+
 BOOL OSLibGpiLoadFonts(LPSTR lpszFontFile)
 {
    BOOL ret;
@@ -486,6 +505,7 @@ BOOL OSLibGpiLoadFonts(LPSTR lpszFontFile)
    //queued printer device contexts
    //-> NOTE: this is no longer the case as we spool printer specific data now (not metafiles)
    ret = GpiLoadFonts(0, lpszFontFile);
+   OdinTraceExt("FNT278-gpi", (DWORD)ret, (ret == FALSE) ? (DWORD)WinGetLastError(0) : 0);
    if(ret == FALSE) {
        dprintf(("GpiLoadPublicFonts %s failed with %x", lpszFontFile, WinGetLastError(0)));
    }

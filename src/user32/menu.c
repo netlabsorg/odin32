@@ -173,6 +173,10 @@ static HBITMAP hBmpSysMenu = 0;
 
 static HBRUSH   hShadeBrush = 0;
 static HFONT    hMenuFont = 0;
+#ifdef __WIN32OS2__
+static HWND     hwndMenuMeasure = 0;
+VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
+#endif
 static HFONT    hMenuFontBold = 0;
 
 static HMENU MENU_DefSysPopup = 0;  /* Default system menu popup */
@@ -859,6 +863,16 @@ static void MENU_DrawBitmapItem( HDC hdc, MENUITEM *lpitem, const RECT *rect, BO
             return;
         }
         r = *rect;
+        /* a scaled (higher) menu bar: keep the buttons at caption button size,
+           centered vertically, instead of stretching them */
+        {
+            int cyBtn = GetSystemMetrics( SM_CYSIZE );
+            if (r.bottom - r.top > cyBtn + 2)
+            {
+                r.top += (r.bottom - r.top - cyBtn) / 2;
+                r.bottom = r.top + cyBtn;
+            }
+        }
         InflateRect( &r, -1, -1 );
         if (lpitem->fState & MF_HILITE) flags |= DFCS_PUSHED;
         DrawFrameControl( hdc, &r, DFC_CAPTION, flags );
@@ -999,6 +1013,9 @@ static void MENU_CalcItemSize( HDC hdc, MENUITEM *lpitem, HWND hwndOwner,
         /* Item contains a tab (only meaningful in popup menus) */
         GetTextExtentPoint32W(hdc, lpitem->text, (int)(p - lpitem->text) , &size);
         lpitem->xTab = check_bitmap_width + MENU_TAB_SPACE + size.cx;
+#ifdef __WIN32OS2__
+        { static int nT = 0; if (nT++ < 30) OdinTraceExt("MENU-tabcalc", size.cx, lpitem->xTab); }
+#endif
         lpitem->rect.right += MENU_TAB_SPACE;
     }
     else
@@ -1028,7 +1045,15 @@ static void MENU_PopupMenuCalcSize( LPPOPUPMENU lppop, HWND hwndOwner )
     lppop->Width = lppop->Height = 0;
     if (lppop->nItems == 0) return;
 #ifdef __WIN32OS2__
-    hdc = CreateCompatibleDC( 0 );
+    /* Measure with a window DC like the one the popup paints with: a
+     * memory DC realizes the (scaled) menu font narrower under OS/2, so
+     * the text ran into the shortcut column (Paint Shop Pro 6 at 200%). */
+    {
+        HWND hwndMeasure = (hwndOwner && IsWindow(hwndOwner)) ? hwndOwner : 0;
+        hdc = hwndMeasure ? GetDC( hwndMeasure ) : 0;
+        if (!hdc) { hwndMeasure = 0; hdc = CreateCompatibleDC( 0 ); }
+        hwndMenuMeasure = hwndMeasure;
+    }
 #else
     hdc = GetDC( 0 );
 #endif
@@ -1086,7 +1111,8 @@ static void MENU_PopupMenuCalcSize( LPPOPUPMENU lppop, HWND hwndOwner )
     }
 
 #ifdef __WIN32OS2__
-    DeleteDC(hdc);
+    if (hwndMenuMeasure) ReleaseDC(hwndMenuMeasure, hdc);
+    else DeleteDC(hdc);
 #else
     ReleaseDC( 0, hdc );
 #endif
@@ -1474,6 +1500,11 @@ static void MENU_DrawMenuItem( HWND hwnd, HMENU hmenu, HWND hwndOwner, HDC hdc, 
     {
         if (lpitem->text[i] == '\t')
         {
+#ifdef __WIN32OS2__
+        { static int nT = 0; SIZE sz;
+          if (nT++ < 30 && GetTextExtentPoint32W(hdc, lpitem->text, i, &sz))
+              OdinTraceExt("MENU-tabdraw", sz.cx, ((DWORD)rect.left << 16) | (lpitem->xTab & 0xFFFF)); }
+#endif
         rect.left = lpitem->xTab;
         uFormat = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
         }
@@ -3238,6 +3269,7 @@ BOOL WINAPI TrackPopupMenu( HMENU hMenu, UINT wFlags, INT x, INT y,
                            INT nReserved, HWND hWnd, const RECT *lpRect )
 {
     BOOL ret = FALSE;
+    BOOL fShown = FALSE;
 
     MENU_InitTracking(hWnd, hMenu, TRUE, wFlags);
 
@@ -3245,12 +3277,17 @@ BOOL WINAPI TrackPopupMenu( HMENU hMenu, UINT wFlags, INT x, INT y,
     if (!(wFlags & TPM_NONOTIFY))
         SendMessageA( hWnd, WM_INITMENUPOPUP, hMenu, 0);
 
-    if (MENU_ShowPopup( hWnd, hMenu, 0, x, y, 0, 0 ))
-    ret = MENU_TrackMenu( hMenu, wFlags | TPM_POPUPMENU, 0, 0, hWnd, lpRect );
+    if (MENU_ShowPopup( hWnd, hMenu, 0, x, y, 0, 0 )) {
+        fShown = TRUE;
+        ret = MENU_TrackMenu( hMenu, wFlags | TPM_POPUPMENU, 0, 0, hWnd, lpRect );
+    }
     MENU_ExitTracking(hWnd);
 
-    if( (!(wFlags & TPM_RETURNCMD)) && (ret != FALSE) )
-    ret = 1;
+    /* Windows (and Wine): without TPM_RETURNCMD the result is TRUE whenever
+     * the menu was displayed, also when it was closed without a selection.
+     * Papyrus reports an error for 0 here. */
+    if( !(wFlags & TPM_RETURNCMD) )
+        ret = fShown ? TRUE : FALSE;
 
     return ret;
 }
@@ -3261,9 +3298,16 @@ BOOL WINAPI TrackPopupMenu( HMENU hMenu, UINT wFlags, INT x, INT y,
 BOOL WINAPI TrackPopupMenuEx( HMENU hMenu, UINT wFlags, INT x, INT y,
                                 HWND hWnd, LPTPMPARAMS lpTpm )
 {
+    BOOL ret;
     FIXME("not fully implemented\n" );
-    return TrackPopupMenu( hMenu, wFlags, x, y, 0, hWnd,
+    /* ODIN 198: Papyrus reports "TrackPopupMenuEx unspecific error" on right click */
+    OdinTraceExt("TPM198-in", (DWORD)hMenu, (DWORD)wFlags);
+    OdinTraceExt("TPM198-in2", (DWORD)hWnd, (DWORD)lpTpm);
+    SetLastError(ERROR_SUCCESS);
+    ret = TrackPopupMenu( hMenu, wFlags, x, y, 0, hWnd,
                              lpTpm ? &lpTpm->rcExclude : NULL );
+    OdinTraceExt("TPM198-out", (DWORD)ret, GetLastError());
+    return ret;
 }
 
 /***********************************************************************
@@ -3584,6 +3628,20 @@ UINT WINAPI GetMenuItemID( HMENU hMenu, INT nPos )
 }
 
 
+
+/* menu diagnostics (ODIN_TRACE) */
+VOID WINAPI OdinTraceExt(const char *tag, DWORD a, DWORD b);
+VOID WINAPI OdinTraceStrExt(const char *tag, const char *str, DWORD a, DWORD b);
+static int menuTraceBudget = 1500;
+#define MENU_TRACE(tag,a,b)  do { if (menuTraceBudget > 0) { menuTraceBudget--; OdinTraceExt(tag,(DWORD)(a),(DWORD)(b)); } } while(0)
+static void menuTraceStrA(const char *tag, LPCSTR str, DWORD a, DWORD b)
+{
+    if (menuTraceBudget <= 0) return;
+    menuTraceBudget--;
+    if (str && HIWORD(str)) OdinTraceStrExt(tag, str, a, b);
+    else OdinTraceExt(tag, a, b);
+}
+
 /*******************************************************************
  *         InsertMenuW    (USER32.@)
  */
@@ -3623,6 +3681,9 @@ BOOL WINAPI InsertMenuA( HMENU hMenu, UINT pos, UINT flags,
                              UINT id, LPCSTR str )
 {
     BOOL ret = FALSE;
+
+    if (IS_STRING_ITEM(flags)) menuTraceStrA("MENU-insA", str, (DWORD)hMenu, (pos << 16) | (flags & 0xFFFF));
+    else MENU_TRACE("MENU-insA-nostr", (DWORD)hMenu, (pos << 16) | (flags & 0xFFFF));
 
     if (IS_STRING_ITEM(flags) && str)
     {
@@ -3665,6 +3726,7 @@ BOOL WINAPI AppendMenuW( HMENU hMenu, UINT flags,
  */
 BOOL WINAPI RemoveMenu( HMENU hMenu, UINT nPos, UINT wFlags )
 {
+    MENU_TRACE("MENU-removemenu", (DWORD)hMenu, (nPos << 16) | (wFlags & 0xFFFF));
     LPPOPUPMENU menu;
     MENUITEM *item;
 
@@ -3701,6 +3763,7 @@ BOOL WINAPI RemoveMenu( HMENU hMenu, UINT nPos, UINT wFlags )
  */
 BOOL WINAPI DeleteMenu( HMENU hMenu, UINT nPos, UINT wFlags )
 {
+    MENU_TRACE("MENU-deletemenu", (DWORD)hMenu, (nPos << 16) | (wFlags & 0xFFFF));
     MENUITEM *item = MENU_FindItem( &hMenu, &nPos, wFlags );
     if (!item) return FALSE;
     if (item->fType & MF_POPUP) DestroyMenu( item->hSubMenu );
@@ -4048,6 +4111,7 @@ HMENU WINAPI GetMenu( HWND hWnd )
  */
 BOOL WINAPI SetMenu( HWND hWnd, HMENU hMenu )
 {
+    MENU_TRACE("MENU-setmenu", (DWORD)hWnd, ((DWORD)hMenu << 16) | (GetMenuItemCount(hMenu) & 0xFFFF));
     TRACE("(%04x, %04x);\n", hWnd, hMenu);
 
     if (hMenu && !IsMenu(hMenu))
@@ -4201,9 +4265,12 @@ HMENU16 WINAPI LoadMenu16( HINSTANCE16 instance, LPCSTR name )
  */
 HMENU WINAPI LoadMenuA( HINSTANCE instance, LPCSTR name )
 {
+    HMENU hm;
     HRSRC hrsrc = FindResourceA( instance, name, RT_MENUA );
-    if (!hrsrc) return 0;
-    return LoadMenuIndirectA( (LPCVOID)LoadResource( instance, hrsrc ));
+    if (!hrsrc) { menuTraceStrA("MENU-load-notfound", name, (DWORD)instance, (DWORD)name); return 0; }
+    hm = LoadMenuIndirectA( (LPCVOID)LoadResource( instance, hrsrc ));
+    MENU_TRACE("MENU-load", (DWORD)instance, ((DWORD)hm << 16) | (GetMenuItemCount(hm) & 0xFFFF));
+    return hm;
 }
 
 
@@ -4212,9 +4279,12 @@ HMENU WINAPI LoadMenuA( HINSTANCE instance, LPCSTR name )
  */
 HMENU WINAPI LoadMenuW( HINSTANCE instance, LPCWSTR name )
 {
+    HMENU hm;
     HRSRC hrsrc = FindResourceW( instance, name, RT_MENUW );
-    if (!hrsrc) return 0;
-    return LoadMenuIndirectW( (LPCVOID)LoadResource( instance, hrsrc ));
+    if (!hrsrc) { MENU_TRACE("MENU-loadW-notfound", (DWORD)instance, (DWORD)name); return 0; }
+    hm = LoadMenuIndirectW( (LPCVOID)LoadResource( instance, hrsrc ));
+    MENU_TRACE("MENU-loadW", (DWORD)instance, ((DWORD)hm << 16) | (GetMenuItemCount(hm) & 0xFFFF));
+    return hm;
 }
 
 
@@ -4473,14 +4543,18 @@ static BOOL SetMenuItemInfo_common(MENUITEM * menu,
     }
     menu->fType &= ~MENU_ITEM_TYPE(menu->fType);
     menu->fType |= MENU_ITEM_TYPE(lpmii->fType);
-        if ( IS_STRING_ITEM(menu->fType) && !menu->text )
+        if ( IS_STRING_ITEM(menu->fType) && !menu->text && !(lpmii->fMask & MIIM_STRING) )
             menu->fType |= MF_SEPARATOR;
     }
 
     if (lpmii->fMask & MIIM_STRING ) {
-    /* free the string when used */
-    if ( IS_STRING_ITEM(menu->fType) && menu->text) {
-        HeapFree(GetProcessHeap(), 0, menu->text);
+    /* replace the text of a string item (the text used to be set only when
+       the item had one before: new items inserted with MIIM_STRING stayed
+       without text; Acrobat 5 menus) */
+    if ( IS_STRING_ITEM(menu->fType) ) {
+        if (menu->text) HeapFree(GetProcessHeap(), 0, menu->text);
+        menu->text = NULL;
+        if (lpmii->dwTypeData)
             set_menu_item_text( menu, lpmii->dwTypeData, unicode );
     }
     }
@@ -4531,6 +4605,8 @@ static BOOL SetMenuItemInfo_common(MENUITEM * menu,
 BOOL WINAPI SetMenuItemInfoA(HMENU hmenu, UINT item, BOOL bypos,
                                  const MENUITEMINFOA *lpmii)
 {
+    MENU_TRACE("MENU-setitemA", (DWORD)hmenu, (item << 16) | (lpmii->fMask & 0xFFFF));
+
     if ((lpmii->fType & (MF_HILITE|MF_POPUP)) || (lpmii->fState)) {
     /* QuickTime does pass invalid data into SetMenuItemInfo.
      * do some of the checks Windows does.
@@ -4545,7 +4621,7 @@ BOOL WINAPI SetMenuItemInfoA(HMENU hmenu, UINT item, BOOL bypos,
     // code seems to be not aware of that. Fix it on our own here.
     // NOTE: This should go away once the new Wine is merged in.
     MENUITEMINFOA mii;
-    if (lpmii->fMask & (MIIM_FTYPE | MIIM_STRING) == MIIM_FTYPE | MIIM_STRING)
+    if ((lpmii->fMask & (MIIM_FTYPE | MIIM_STRING)) == (MIIM_FTYPE | MIIM_STRING))
     {
         mii = *lpmii;
         lpmii = &mii;
@@ -4567,7 +4643,7 @@ BOOL WINAPI SetMenuItemInfoW(HMENU hmenu, UINT item, BOOL bypos,
     // code seems to be not aware of that. Fix it on our own here.
     // NOTE: This should go away once the new Wine is merged in.
     MENUITEMINFOW mii;
-    if (lpmii->fMask & (MIIM_FTYPE | MIIM_STRING) == MIIM_FTYPE | MIIM_STRING)
+    if ((lpmii->fMask & (MIIM_FTYPE | MIIM_STRING)) == (MIIM_FTYPE | MIIM_STRING))
     {
         mii = *lpmii;
         lpmii = &mii;
@@ -4675,12 +4751,17 @@ UINT WINAPI GetMenuDefaultItem(HMENU hmenu, UINT bypos, UINT flags)
 BOOL WINAPI InsertMenuItemA(HMENU hMenu, UINT uItem, BOOL bypos,
                                 const MENUITEMINFOA *lpmii)
 {
+    if ((lpmii->fMask & (MIIM_TYPE|MIIM_STRING)) && IS_STRING_ITEM(lpmii->fType))
+        menuTraceStrA("MENU-insitemA", lpmii->dwTypeData, (DWORD)hMenu, (uItem << 16) | (lpmii->fMask & 0xFFFF));
+    else
+        MENU_TRACE("MENU-insitemA", (DWORD)hMenu, (uItem << 16) | (lpmii->fMask & 0xFFFF));
+    MENU_TRACE("MENU-insitemA-2", lpmii->cbSize | (bypos << 16), (lpmii->fType << 16) | (lpmii->wID & 0xFFFF));
     // In the latest Win versions (2000+?) MIIM_TYPE is superceded by separate
     // MIIM_BITMAP, MIIM_FTYPE, and MIIM_STRING flags. However, the old Wine
     // code seems to be not aware of that. Fix it on our own here.
     // NOTE: This should go away once the new Wine is merged in.
     MENUITEMINFOA mii;
-    if (lpmii->fMask & (MIIM_FTYPE | MIIM_STRING) == MIIM_FTYPE | MIIM_STRING)
+    if ((lpmii->fMask & (MIIM_FTYPE | MIIM_STRING)) == (MIIM_FTYPE | MIIM_STRING))
     {
         mii = *lpmii;
         lpmii = &mii;
@@ -4703,7 +4784,7 @@ BOOL WINAPI InsertMenuItemW(HMENU hMenu, UINT uItem, BOOL bypos,
     // code seems to be not aware of that. Fix it on our own here.
     // NOTE: This should go away once the new Wine is merged in.
     MENUITEMINFOW mii;
-    if (lpmii->fMask & (MIIM_FTYPE | MIIM_STRING) == MIIM_FTYPE | MIIM_STRING)
+    if ((lpmii->fMask & (MIIM_FTYPE | MIIM_STRING)) == (MIIM_FTYPE | MIIM_STRING))
     {
         mii = *lpmii;
         lpmii = &mii;

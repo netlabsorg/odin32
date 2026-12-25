@@ -119,6 +119,11 @@ Win32WndClass::Win32WndClass(WNDCLASSEXA *wndclass, WNDCLASS_TYPE fClassType)
 
   nrExtraClassBytes     = wndclass->cbClsExtra;
   nrExtraWindowBytes    = wndclass->cbWndExtra;
+  // Some programs pass garbage as extra byte counts (Corel WordPerfect 9:
+  // a code address as cbClsExtra). Allocating that would end the process
+  // below (exit); Windows 9x registers the class. Impossible values -> 0.
+  if((DWORD)nrExtraClassBytes  > 0x10000) nrExtraClassBytes  = 0;
+  if((DWORD)nrExtraWindowBytes > 0x10000) nrExtraWindowBytes = 0;
   backgroundBrush       = wndclass->hbrBackground;
   hCursor               = wndclass->hCursor;
   hIcon                 = wndclass->hIcon;
@@ -269,6 +274,27 @@ Win32WndClass *Win32WndClass::FindClass(HINSTANCE hInstance, LPSTR id)
   unlock(&critsect);
   dprintf(("Class %X (inst %X) not found!", id, hInstance));
   return(NULL);
+}
+//******************************************************************************
+//Locates an application-global class (CS_GLOBALCLASS) of any module
+//Class object must be unreferenced after usage
+//******************************************************************************
+Win32WndClass *Win32WndClass::FindGlobalClass(LPSTR id)
+{
+    lock(&critsect);
+    Win32WndClass *p = (Win32WndClass *)wndclasses;
+    while (p) {
+        if ((p->windowStyle & CS_GLOBALCLASS) &&
+            (HIWORD(id) ? (p->classNameA && lstrcmpiA(p->classNameA, id) == 0) :
+                          (p->classAtom == (DWORD)id))) {
+            p->addRef();
+            unlock(&critsect);
+            return p;
+        }
+        p = (Win32WndClass *)p->GetNext();
+    }
+    unlock(&critsect);
+    return NULL;
 }
 //******************************************************************************
 //Locates class in linked list and increases reference count (if found)

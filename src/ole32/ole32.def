@@ -224,3 +224,6 @@ EXPORTS
     OLEDD_DragOver             = "_OLEDD_DragOver@8"         @1012
     OLEDD_DragEnter            = "_OLEDD_DragEnter@12"       @1013
     OLEDD_DragLeave            = "_OLEDD_DragLeave@4"        @1014
+    CoWaitForMultipleHandles   = "_CoWaitForMultipleHandles@20" @1102
+    CoSuspendClassObjects      = "_CoSuspendClassObjects@0"  @1103
+    CoRegisterPSClsid          = "_CoRegisterPSClsid@8"      @1104

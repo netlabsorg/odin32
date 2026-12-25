@@ -1,0 +1,16 @@
+/*
+ * Odin: the GUIDs msi uses from Wine's uuid library.
+ * (Odin's guidlib does not contain all of them; the msiserver ones are in msiserver_i.c)
+ * IID_IUnknown, IID_IClassFactory and IID_IPersistFile come from objbase.h with INITGUID.
+ */
+#include <string.h>
+#define INITGUID
+#include "windef.h"
+#include "winbase.h"
+#include "objbase.h"
+
+DEFINE_GUID(IID_IPicture,              0x7BF80980, 0xBF32, 0x101A, 0x8B,0xBB,0x00,0xAA,0x00,0x30,0x0C,0xAB);
+DEFINE_GUID(CLSID_ShellLink,           0x00021401, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+DEFINE_GUID(IID_IShellLinkW,           0x000214F9, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+/* declared without asm name in Odin's obj_propertystorage.h, so a plain definition */
+const GUID FMTID_SummaryInformation = { 0xF29F85E0, 0x4FF9, 0x1068, { 0xAB,0x91,0x08,0x00,0x2B,0x27,0xB3,0xD9 } };

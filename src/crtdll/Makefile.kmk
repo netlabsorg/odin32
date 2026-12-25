@@ -1,0 +1,19 @@
+## @file
+# CRTDLL library (output CRTDLL32.DLL; Odin maps CRTDLL.DLL imports to it)
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+DLLS               += crtdll32
+crtdll32_TEMPLATE   = OdinSimpleDLL
+
+crtdll32_SOURCES    = \
+    crtdll.c \
+    crtdllrsrc.orc \
+    crtdll.def
+
+crtdll32_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

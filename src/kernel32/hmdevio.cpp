@@ -20,6 +20,8 @@
 #include <os2wrap.h>	//Odin32 OS/2 api wrappers
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <os2sel.h>
 
 #include <win32type.h>
 #include <win32api.h>
@@ -468,23 +470,114 @@ extern "C" {
 
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+//QueryPerformanceCounter from the CPU's time stamp counter.
+//DosTmrQueryTime reads the 8254 timer chip through I/O ports: in a virtual
+//machine every read traps into the host. Chromium asks for the time on every
+//task and trace event; in a profile of Supermium the threads spent more time
+//in the kernel than in their own code, much of it here. RDTSC costs a few
+//cycles. Its rate is measured once per process against DosTmrQueryTime
+//(about 30 ms). Without TSC (cpuid) or with ODIN_QPC_PIT=1 the old way is used.
+//******************************************************************************
+static volatile int qpcMode = -1;          /* -1 not decided, 0 DosTmrQueryTime, 1 TSC */
+static volatile int qpcInitLock = 0;
+static QWORD  qpcFreq;               /* TSC ticks per second */
+
+static unsigned long long qpcTsc(void)
+{
+    unsigned long long v;
+    __asm__ __volatile__("rdtsc" : "=A"(v));
+    return v;
+}
+
+static unsigned long long qpcPit(void)
+{
+    QWORD t;
+    if(DosTmrQueryTime(&t)) return 0;
+    return ((unsigned long long)t.ulHi << 32) | t.ulLo;
+}
+
+static void qpcInit(void)
+{
+    ULONG pitFreq = 0, edx = 0;
+    unsigned long long p0, p1, t0, t1, need;
+    int fPit;
+
+    {   unsigned short sel = RestoreOS2FS();          /* called from Win32 threads */
+        const char *env = getenv("ODIN_QPC_PIT");
+        fPit = (env && *env == '1');
+        SetFS(sel);
+    }
+    if(fPit) { qpcMode = 0; return; }
+    __asm__ __volatile__("pushl %%ebx\n\tmovl $1, %%eax\n\tcpuid\n\tpopl %%ebx"
+                         : "=d"(edx) : : "eax", "ecx");
+    if(!(edx & 0x10) || DosTmrQueryFreq(&pitFreq) || !pitFreq) { qpcMode = 0; return; }
+    need = pitFreq / 32;                                /* ~30 ms */
+    p0 = qpcPit(); t0 = qpcTsc();
+    do { p1 = qpcPit(); } while(p1 - p0 < need);
+    t1 = qpcTsc();
+    if(t1 <= t0 || p1 <= p0) { qpcMode = 0; return; }
+    {
+        unsigned long long f = (t1 - t0) * (unsigned long long)pitFreq / (p1 - p0);
+        qpcFreq.ulLo = (ULONG)f;
+        qpcFreq.ulHi = (ULONG)(f >> 32);
+    }
+    __sync_synchronize();
+    qpcMode = 1;
+}
+
+/* 435: on x86 a naturally aligned 32-bit load is atomic and later
+ * loads are ordered after it. The compiler barrier preserves that order
+ * for qpcFreq. qpcInit publishes the mode only after writing qpcFreq.
+ * The lock is used only while the clock is uninitialized. */
+static __attribute__((noinline)) int qpc435InitSlow(void)
+{
+    while(__sync_lock_test_and_set(&qpcInitLock,1)) DosSleep(1);
+    if(qpcMode<0) qpcInit();
+    __sync_lock_release(&qpcInitLock);
+    return qpcMode;
+}
+static inline int qpc435Mode(void)
+{
+    int mode=qpcMode;
+    if(mode<0) mode=qpc435InitSlow();
+    __asm__ __volatile__("" ::: "memory");
+    return mode;
+}
+/* 453: observe an initialized QPC clock. Never trigger calibration here. */
+extern "C" void OdinClock453(unsigned long *out)
+{
+    int mode=qpcMode;
+    __asm__ __volatile__("" ::: "memory");
+    out[0]=(unsigned long)mode;
+    if(mode==1) {
+        unsigned long long v=qpcTsc();
+        out[1]=(unsigned long)(v>>32); out[2]=(unsigned long)v;
+        out[3]=qpcFreq.ulHi; out[4]=qpcFreq.ulLo;
+    } else if(mode==0) {
+        ULONG hz=0;
+        if(!DosTmrQueryFreq(&hz) && hz) {
+            unsigned long long v=qpcPit();
+            out[1]=(unsigned long)(v>>32); out[2]=(unsigned long)v;
+            out[3]=0; out[4]=hz;
+        }
+    }
+}
+extern "C" const char *OdinQpc435Marker(void)
+{
+    return " QPC435 fast-read";
+}
+
 BOOL WIN32API QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount)
 {
-    QWORD  time;
-    APIRET rc;
-#if 0
-    return FALSE;
-#else
-    rc = DosTmrQueryTime(&time);
-    if(rc) {
-    	dprintf(("DosTmrQueryTime returned %d\n", rc));
-    	return(FALSE);
-    }
-    lpPerformanceCount->u.LowPart  = time.ulLo;
-    lpPerformanceCount->u.HighPart = time.ulHi;
-    dprintf2(("QueryPerformanceCounter returned 0x%X%X\n", lpPerformanceCount->u.HighPart, lpPerformanceCount->u.LowPart));
+    unsigned long long v;
+
+    int mode=qpc435Mode();
+    v = (mode == 1) ? qpcTsc() : qpcPit();
+    if(mode == 0 && v == 0) return FALSE;
+    lpPerformanceCount->u.LowPart  = (DWORD)v;
+    lpPerformanceCount->u.HighPart = (DWORD)(v >> 32);
     return(TRUE);
-#endif
 }
 //******************************************************************************
 //******************************************************************************
@@ -493,9 +586,12 @@ BOOL WIN32API QueryPerformanceFrequency(LARGE_INTEGER *lpFrequency)
     APIRET  rc;
     ULONG   freq;
 
-#if 0
-    return FALSE;
-#else
+    int mode=qpc435Mode();
+    if(mode == 1) {
+        lpFrequency->u.LowPart  = qpcFreq.ulLo;
+        lpFrequency->u.HighPart = qpcFreq.ulHi;
+        return TRUE;
+    }
     rc = DosTmrQueryFreq(&freq);
     if(rc) {
     	dprintf(("DosTmrQueryFreq returned %d\n", rc));
@@ -503,9 +599,7 @@ BOOL WIN32API QueryPerformanceFrequency(LARGE_INTEGER *lpFrequency)
     }
     lpFrequency->u.LowPart  = freq;
     lpFrequency->u.HighPart = 0;
-    dprintf2(("QueryPerformanceFrequency returned 0x%X%X\n", lpFrequency->u.HighPart, lpFrequency->u.LowPart));
     return(TRUE);
-#endif
 }
 //******************************************************************************
 //******************************************************************************

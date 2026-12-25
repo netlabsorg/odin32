@@ -80,6 +80,7 @@ public:
  //Locates class in linked list and increases reference count (if found)
  //Class object must be unreferenced after usage
  static Win32WndClass *FindClass(HINSTANCE hinst, LPSTR id);
+ static Win32WndClass *FindGlobalClass(LPSTR id);
  static Win32WndClass *FindClass(HINSTANCE hinst, LPWSTR id);
 
  static  void   DestroyAll();

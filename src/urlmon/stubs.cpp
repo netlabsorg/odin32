@@ -73,30 +73,7 @@ HRESULT WIN32API HlinkSimpleNavigateToString(
 
 
 
-/**
- * Registers a callback interface with an existing bind context.
- *
- * @returns S_OK on Success. E_INVALIDARG if one or more parameters are invalid.
- *          E_OUTOFMEMORY if there was insufficient memory to register the callback with the bind context. (IN)
- * @param   pbc             Address of the IBindCtx interface from which to receive callbacks. (IN)
- * @param   pbsc            Address of the IBindStatusCallback interface implementation to be registered. (IN)
- * @param   ppbscPrevious   Address of a pointer to a previously registered instance of IBindStatusCallback. (OUT)
- * @param   dwReserved      Reserved - Must be set to zero. (yeah, sure!)
- * @status  stub
- * @author  knut st. osmundsen (knut.stange.osmundsen@mynd.no)
- * @remark  http://msdn.microsoft.com/library/default.asp?url=/workshop/networking/moniker/reference/functions/RegisterBindStatusCallback.asp
- */
-HRESULT WIN32API RegisterBindStatusCallback(
-    IBindCtx *              pbc,
-    IBindStatusCallback *   pbsc,
-    IBindStatusCallback **  ppbscPrevious,
-    DWORD                   dwReserved
-    )
-{
-    dprintf(("URLMON: RegisterBindStatusCallback(%x, %x, %x, %x) - STUB\n",
-             pbc, pbsc, ppbscPrevious, dwReserved));
-    return E_INVALIDARG;
-}
+/* Patch 670: RegisterBindStatusCallback now in umon.cpp */
 
 HRESULT WIN32API HlinkNavigateString(IUnknown *pUnk, LPCWSTR szTarget)
 {

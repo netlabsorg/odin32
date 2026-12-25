@@ -166,6 +166,8 @@ static WCHAR WinPrintW[] = {'W','i','n','P','r','i','n','t',0};
 
 ODINDEBUGCHANNEL(WINSPOOL)
 
+extern "C" VOID WIN32API OdinTraceExt(const char *, DWORD, DWORD);   /* 379: kernel32 trace (ODIN_TRACE) */
+
 /*******************************************************************************
 *   Internal Functions                                                         *
 *******************************************************************************/
@@ -2310,6 +2312,7 @@ INT WIN32API DeviceCapabilitiesW(LPCWSTR pDevice, LPCWSTR pPort,
                                  WORD fwCapability, LPWSTR pOutput,
                                  CONST DEVMODEW * pDevMode)
 {
+    OdinTraceExt("PRN379-devcapW", fwCapability, (DWORD)pDevMode);
     LPDEVMODEA dmA = DEVMODEdupWtoA(GetProcessHeap(), pDevMode);
     LPSTR pDeviceA = HEAP_strdupWtoA(GetProcessHeap(),0,pDevice);
     LPSTR pPortA = HEAP_strdupWtoA(GetProcessHeap(),0,pPort);
@@ -2414,6 +2417,7 @@ BOOL  WINAPI EnumPrintersW(
 		LPDWORD lpdwReturned /* [out] number of entries returned */
 		)
 {
+    OdinTraceExt("PRN379-enumW", dwType, dwLevel);
     return WINSPOOL_EnumPrinters(dwType, lpszName, dwLevel, lpbPrinters, cbBuf,
 				 lpdwNeeded, lpdwReturned, TRUE);
 }
@@ -2476,6 +2480,7 @@ BOOL WIN32API GetPrinterW(
               DWORD cbBuf,
               LPDWORD pcbNeeded)
 {
+    OdinTraceExt("PRN379-getprnW", (DWORD)hPrinter, Level);
 	return WINSPOOL_GetPrinter(hPrinter, Level, pPrinter, cbBuf, pcbNeeded,
 				   TRUE);
 }
@@ -2705,6 +2710,7 @@ static HANDLE WINSPOOL_GetOpenedPrinterEntry( LPCWSTR name )
  */
 BOOL WIN32API OpenPrinterW(LPWSTR lpPrinterName, HANDLE *phPrinter, PRINTER_DEFAULTSW *pDefault)
 {
+    OdinTraceExt("PRN379-openW", (lpPrinterName ? *(DWORD *)lpPrinterName : 0), (DWORD)pDefault);
     HKEY hkeyPrinters, hkeyPrinter;
 
     /*
@@ -2787,6 +2793,7 @@ LONG WIN32API DocumentPropertiesW(
           PDEVMODEW pDevModeInput,
           DWORD     fMode)
 {
+    OdinTraceExt("PRN379-docpropW", (DWORD)hPrinter, fMode);
     LPSTR pDeviceNameA = HEAP_strdupWtoA(GetProcessHeap(),0,pDeviceName);
     LPDEVMODEA pDevModeInputA = DEVMODEdupWtoA(GetProcessHeap(),pDevModeInput);
     LPDEVMODEA pDevModeOutputA = NULL;
@@ -3415,6 +3422,70 @@ BOOL ExportPrintersToRegistry(void)
     free(paQueues);
     dprintf(("ExportPrintersToRegistry returns %s", fRc ? "success" : "failure"));
     return fRc;
+}
+
+/* 378: GetDefaultPrinterA/W were missing. LibreOffice (vclplug_winlo) calls GetDefaultPrinterW when a
+ * document window opens; the unresolved-import stub then stopped the program.
+ * The default printer is taken from WIN.INI [windows] device= (name,driver,port), which
+ * ExportPrintersToRegistry fills from the OS/2 application default queue. */
+static BOOL defPrinter378(LPSTR pszName, int cch)
+{
+    char szDev[260];
+    char *p;
+    szDev[0] = 0;
+    OdinTraceExt("PRN379-prof-in", 0, 0);
+    GetProfileStringA("windows", "device", "", szDev, sizeof(szDev));
+    OdinTraceExt("PRN379-prof-out", *(DWORD *)szDev, strlen(szDev));
+    p = strchr(szDev, ',');
+    if(p) *p = 0;
+    if(!szDev[0]) return FALSE;
+    lstrcpynA(pszName, szDev, cch);
+    return TRUE;
+}
+BOOL WIN32API GetDefaultPrinterA(LPSTR pszBuffer, LPDWORD pcchBuffer)
+{
+    char szName[260];
+    DWORD need;
+    if(!pcchBuffer) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if(!defPrinter378(szName, sizeof(szName))) {
+        *pcchBuffer = 0;
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    need = strlen(szName) + 1;
+    if(!pszBuffer || *pcchBuffer < need) {
+        *pcchBuffer = need;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    strcpy(pszBuffer, szName);
+    *pcchBuffer = need;
+    return TRUE;
+}
+BOOL WIN32API GetDefaultPrinterW(LPWSTR pszBuffer, LPDWORD pcchBuffer)
+{
+    OdinTraceExt("PRN379-defW", (DWORD)pszBuffer, pcchBuffer ? *pcchBuffer : 0xFFFFFFFF);
+    char  szName[260];
+    WCHAR wszName[260];
+    DWORD need;
+    if(!pcchBuffer) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if(!defPrinter378(szName, sizeof(szName))) {
+        OdinTraceExt("PRN379-defW-none", 0, 0);
+        *pcchBuffer = 0;
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    OdinTraceExt("PRN379-defW-name", *(DWORD *)szName, strlen(szName));
+    need = MultiByteToWideChar(CP_ACP, 0, szName, -1, wszName, 260);
+    if(!need) { *pcchBuffer = 0; SetLastError(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if(!pszBuffer || *pcchBuffer < need) {
+        *pcchBuffer = need;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(pszBuffer, wszName, need * sizeof(WCHAR));
+    *pcchBuffer = need;
+    return TRUE;
 }
 
 #endif /* __WIN32OS2__ */

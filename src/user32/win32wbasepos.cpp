@@ -17,6 +17,7 @@
  *
  */
 #include <os2win.h>
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 #include <win.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,13 @@ void Win32BaseWindow::GetMinMaxInfo(POINT *maxSize, POINT *maxPos,
     if(!(getStyle() & (WS_POPUP | WS_CHILD))) {
         RECT rect;
         OSLibWinGetMaxPosition(getOS2FrameWindowHandle(), &rect);
+        {   //diagnostics (ODIN_TRACE): what does PM report as maximize area?
+            static int cntMM = 0;
+            if(cntMM++ < 30) {
+                OdinTraceExt("UI-minmax-pm", ((DWORD)(WORD)rect.left << 16) | (WORD)rect.top,
+                             ((DWORD)(WORD)rect.right << 16) | (WORD)rect.bottom);
+            }
+        }
         MinMax.ptMaxPosition.x = rect.left;
         MinMax.ptMaxPosition.y = rect.top;
 
@@ -102,6 +110,13 @@ void Win32BaseWindow::GetMinMaxInfo(POINT *maxSize, POINT *maxPos,
     }
     MinMax.ptMaxSize.x += 2 * xinc;
     MinMax.ptMaxSize.y += 2 * yinc;
+    //Windows' default maximum tracking size is the screen plus the sizing border on
+    //every side (SM_CXMAXTRACK/SM_CYMAXTRACK), just like the maximized size.
+    //Without it HandleWindowPosChanging clamped Chromium's maximized height
+    //(screen + 2 * border = 1088) to the plain screen height (1080): the window
+    //ended 4 pixels above the bottom edge of the screen.
+    MinMax.ptMaxTrackSize.x += 2 * xinc;
+    MinMax.ptMaxTrackSize.y += 2 * yinc;
 
 #if 0
     lpPos = (LPINTERNALPOS)GetPropA( hwndSelf, atomInternalPos );
@@ -114,7 +129,21 @@ void Win32BaseWindow::GetMinMaxInfo(POINT *maxSize, POINT *maxPos,
         MinMax.ptMaxPosition.y -= yinc;
 //    }
 
+    {   //diagnostics: before the application's WM_GETMINMAXINFO handler
+        static int cntMM2 = 0;
+        if(cntMM2++ < 30) {
+            OdinTraceExt("UI-minmax-before", ((DWORD)(WORD)MinMax.ptMaxSize.x << 16) | (WORD)MinMax.ptMaxSize.y,
+                         ((DWORD)(WORD)MinMax.ptMaxPosition.x << 16) | (WORD)MinMax.ptMaxPosition.y);
+        }
+    }
     SendMessageA(getWindowHandle(), WM_GETMINMAXINFO, 0, (LPARAM)&MinMax );
+    {   //diagnostics: after
+        static int cntMM3 = 0;
+        if(cntMM3++ < 30) {
+            OdinTraceExt("UI-minmax-after", ((DWORD)(WORD)MinMax.ptMaxSize.x << 16) | (WORD)MinMax.ptMaxSize.y,
+                         ((DWORD)(WORD)MinMax.ptMaxPosition.x << 16) | (WORD)MinMax.ptMaxPosition.y);
+        }
+    }
 
       /* Some sanity checks */
 

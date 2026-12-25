@@ -286,6 +286,7 @@ TOOLTIPS_Show (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     RECT rect, wndrect;
     SIZE size;
     NMHDR  hdr;
+    BOOL bOwnerPos = FALSE;
 
     if (infoPtr->nTool == -1) {
 	TRACE("invalid tool (-1)!\n");
@@ -309,8 +310,10 @@ TOOLTIPS_Show (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     hdr.hwndFrom = hwnd;
     hdr.idFrom = toolPtr->uId;
     hdr.code = TTN_SHOW;
-    SendMessageA (toolPtr->hwnd, WM_NOTIFY,
-		    (WPARAM)toolPtr->uId, (LPARAM)&hdr);
+    /* 524: TRUE means the owner has positioned the tip itself (Chrome) */
+    if (SendMessageA (toolPtr->hwnd, WM_NOTIFY,
+		    (WPARAM)toolPtr->uId, (LPARAM)&hdr))
+	bOwnerPos = TRUE;
 
     TRACE("%s\n", debugstr_w(infoPtr->szTipText));
 
@@ -362,7 +365,12 @@ TOOLTIPS_Show (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     AdjustWindowRectEx (&rect, GetWindowLongA (hwnd, GWL_STYLE),
 			FALSE, GetWindowLongA (hwnd, GWL_EXSTYLE));
 
-    SetWindowPos (hwnd, HWND_TOP, rect.left, rect.top,
+    if (bOwnerPos) /* 525: the owner only moves the tip, size it here */
+	SetWindowPos (hwnd, HWND_TOP, 0, 0,
+		    rect.right - rect.left, rect.bottom - rect.top,
+		    SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    else
+	SetWindowPos (hwnd, HWND_TOP, rect.left, rect.top,
 		    rect.right - rect.left, rect.bottom - rect.top,
 		    SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
@@ -411,6 +419,7 @@ TOOLTIPS_TrackShow (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     RECT rect;
     SIZE size;
     NMHDR hdr;
+    BOOL bOwnerPos = FALSE;
 
     if (infoPtr->nTrackTool == -1) {
 	TRACE("invalid tracking tool (-1)!\n");
@@ -432,8 +441,10 @@ TOOLTIPS_TrackShow (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     hdr.hwndFrom = hwnd;
     hdr.idFrom = toolPtr->uId;
     hdr.code = TTN_SHOW;
-    SendMessageA (toolPtr->hwnd, WM_NOTIFY,
-		    (WPARAM)toolPtr->uId, (LPARAM)&hdr);
+    /* 524: TRUE means the owner has positioned the tip itself (Chrome) */
+    if (SendMessageA (toolPtr->hwnd, WM_NOTIFY,
+		    (WPARAM)toolPtr->uId, (LPARAM)&hdr))
+	bOwnerPos = TRUE;
 
     TRACE("%s\n", debugstr_w(infoPtr->szTipText));
 
@@ -481,7 +492,12 @@ TOOLTIPS_TrackShow (HWND hwnd, TOOLTIPS_INFO *infoPtr)
     AdjustWindowRectEx (&rect, GetWindowLongA (hwnd, GWL_STYLE),
 			FALSE, GetWindowLongA (hwnd, GWL_EXSTYLE));
 
-    SetWindowPos (hwnd, HWND_TOP, rect.left, rect.top,
+    if (bOwnerPos) /* 525: the owner only moves the tip, size it here */
+	SetWindowPos (hwnd, HWND_TOP, 0, 0,
+		    rect.right - rect.left, rect.bottom - rect.top,
+		    SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    else
+	SetWindowPos (hwnd, HWND_TOP, rect.left, rect.top,
 		    rect.right - rect.left, rect.bottom - rect.top,
 		    SWP_SHOWWINDOW | SWP_NOACTIVATE );
 

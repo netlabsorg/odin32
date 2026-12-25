@@ -168,14 +168,236 @@ SOCKET WINAPI WSAAccept( SOCKET s, struct sockaddr *addr, LPINT addrlen,
 /***********************************************************************
  *		WSASendTo		(WS2_32.74)
  */
+/***********************************************************************
+ * Overlapped socket I/O emulation.
+ * OS/2 sockets have no overlapped mode.  An overlapped WSASend/WSARecv(From)
+ * is done at once when the socket is ready (select with timeout 0); otherwise
+ * it returns WSA_IO_PENDING and a helper thread waits with select, does the
+ * transfer and signals hEvent.  The result is kept in OVERLAPPED.Internal
+ * (0 or the WSA error code) and InternalHigh (bytes) for WSAGetOverlappedResult.
+ * Chromium sends with overlapped WSASend and receives UDP with WSARecvFrom.
+ ***********************************************************************/
+#define ODIN_STATUS_PENDING 0x103
+#define ODIN_WSAEWOULDBLOCK 10035
+#define ODIN_WSAEFAULT      10014
+#define ODIN_WSAEOPNOTSUPP  10045
+
+typedef struct {
+    SOCKET           s;
+    BOOL             fSend;
+    char            *buf;
+    int              len;
+    int              flags;
+    const struct sockaddr *to;
+    int              tolen;
+    struct sockaddr *from;
+    LPINT            fromlen;
+    LPOVERLAPPED     ov;
+} ODINWSAPEND;
+
+/* 334: diagnostics only, no changes to socket or overlapped semantics. */
+extern "C" VOID WIN32API OdinTraceExt(const char *, DWORD, DWORD);
+static BOOL net334On(void)
+{
+    static volatile LONG enabled = -1;
+    if(enabled < 0) {
+        char v[8]; DWORD e = GetLastError(); int we = WSAGetLastError();
+        DWORD n = GetEnvironmentVariableA("ODIN_UISTAT", v, sizeof(v));
+        enabled = ((n == 0 && GetLastError() == 203 /* ERROR_ENVVAR_NOT_FOUND */) || (n == 1 && v[0] == '1')) ? 1 : 0;
+        WSASetLastError(we); SetLastError(e);
+    }
+    return enabled == 1;
+}
+static void net334End(const char *tag, DWORD start, DWORD requested)
+{
+    DWORD e = GetLastError(); int we = WSAGetLastError();
+    OdinTraceExt(tag, GetTickCount() - start, requested);
+    WSASetLastError(we); SetLastError(e);
+}
+static int odinSockReady(SOCKET s, BOOL fSend, long msTimeout)
+{
+    //Win32 fd_set layout with a single socket
+    //(no exception set: OS/2 reports UDP sockets there at once, which made the
+    // helper threads spin at full CPU)
+    struct { u_int cnt; SOCKET arr[1]; } fds;
+    struct timeval tv;
+
+    fds.cnt  = 1; fds.arr[0]  = s;
+    tv.tv_sec  = msTimeout / 1000;
+    tv.tv_usec = (msTimeout % 1000) * 1000;
+    BOOL measure = net334On();
+    DWORD start = measure ? GetTickCount() : 0;
+    int rc = select(0, fSend ? NULL : (fd_set *)&fds, fSend ? (fd_set *)&fds : NULL,
+                  NULL, &tv);
+    if(measure) net334End(rc > 0 ? "NET3340" : (rc == 0 ? "NET3341" : "NET3342"), start, (DWORD)msTimeout);
+    return rc;
+}
+
+static int odinSockIo(ODINWSAPEND *p)
+{
+    BOOL measure = net334On();
+    DWORD start = measure ? GetTickCount() : 0;
+    int rc;
+    if(p->fSend)
+        rc = p->to ? sendto(p->s, p->buf, p->len, p->flags, p->to, p->tolen)
+                   : send(p->s, p->buf, p->len, p->flags);
+    else rc = p->from ? recvfrom(p->s, p->buf, p->len, p->flags, p->from, p->fromlen)
+                      : recv(p->s, p->buf, p->len, p->flags);
+    if(measure) net334End(p->fSend ? "NET3343" : "NET3344", start, 0);
+    return rc;
+}
+
+static void odinWsaComplete(LPOVERLAPPED ov, int rc, int err)
+{
+    ov->InternalHigh = (rc == SOCKET_ERROR) ? 0 : rc;
+    InterlockedExchange((LPLONG)&ov->Internal, (rc == SOCKET_ERROR) ? (err ? err : ODIN_WSAEFAULT) : 0);
+    if(ov->hEvent) SetEvent(ov->hEvent);
+}
+
+static DWORD WINAPI odinWsaPendThread(LPVOID arg)
+{
+    ODINWSAPEND p = *(ODINWSAPEND *)arg;
+    int rc, err = 0;
+
+    HeapFree(GetProcessHeap(), 0, arg);
+    for(;;) {
+        rc = odinSockReady(p.s, p.fSend, 1000);
+        if(rc == SOCKET_ERROR) { err = WSAGetLastError(); break; }
+        if(rc == 0) continue;
+        rc = odinSockIo(&p);
+        if(rc != SOCKET_ERROR) break;
+        err = WSAGetLastError();
+        if(err != ODIN_WSAEWOULDBLOCK) break;
+        //select said ready, but the transfer would block: never spin
+        Sleep(10);
+    }
+    odinWsaComplete(p.ov, rc, err);
+    return 0;
+}
+
+static int odinWsaOverlapped(SOCKET s, BOOL fSend, LPWSABUF lpBuffers, DWORD dwBufferCount,
+                             LPDWORD lpBytes, DWORD dwFlags,
+                             const struct sockaddr *to, int tolen,
+                             struct sockaddr *from, LPINT fromlen,
+                             LPWSAOVERLAPPED lpOverlapped,
+                             LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine)
+{
+    LPOVERLAPPED ov = (LPOVERLAPPED)lpOverlapped;
+    ODINWSAPEND  p, *pp;
+    DWORD        dwBytes;
+    int          rc, err;
+    HANDLE       h;
+
+    if(lpCompletionRoutine) {
+        WSASetLastError(ODIN_WSAEOPNOTSUPP);
+        return SOCKET_ERROR;
+    }
+    if(lpBuffers == NULL || dwBufferCount == 0) {
+        WSASetLastError(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    if(lpBytes == NULL) lpBytes = &dwBytes;
+    *lpBytes = 0;
+
+    p.s = s; p.fSend = fSend; p.buf = lpBuffers[0].buf; p.len = lpBuffers[0].len;
+    p.flags = dwFlags; p.to = to; p.tolen = tolen; p.from = from; p.fromlen = fromlen;
+    p.ov = ov;
+
+    if(ov == NULL) {
+        //synchronous call with address (WSASendTo/WSARecvFrom)
+        rc = odinSockIo(&p);
+        if(rc == SOCKET_ERROR) return SOCKET_ERROR;
+        *lpBytes = rc;
+        return 0;
+    }
+
+    rc  = SOCKET_ERROR;
+    err = ODIN_WSAEWOULDBLOCK;
+    if(odinSockReady(s, fSend, 0) > 0) {
+        if(dwBufferCount > 1 && fSend && !to) {
+            DWORD i, total = 0;
+            for(i = 0; i < dwBufferCount; i++) {
+                rc = send(s, lpBuffers[i].buf, lpBuffers[i].len, dwFlags);
+                if(rc == SOCKET_ERROR) break;
+                total += rc;
+                if(rc < (int)lpBuffers[i].len) break;
+            }
+            if(total) rc = total;
+        }
+        else rc = odinSockIo(&p);
+        if(rc == SOCKET_ERROR) err = WSAGetLastError();
+    }
+    if(rc != SOCKET_ERROR) {
+        *lpBytes = rc;
+        odinWsaComplete(ov, rc, 0);
+        WSASetLastError(NO_ERROR);
+        return 0;
+    }
+    if(err != ODIN_WSAEWOULDBLOCK) {
+        ov->Internal = err;
+        ov->InternalHigh = 0;
+        WSASetLastError(err);
+        return SOCKET_ERROR;
+    }
+    //not ready: complete in a helper thread
+    pp = (ODINWSAPEND *)HeapAlloc(GetProcessHeap(), 0, sizeof(ODINWSAPEND));
+    if(pp == NULL) {
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    *pp = p;
+    ov->Internal     = ODIN_STATUS_PENDING;
+    ov->InternalHigh = 0;
+    if(ov->hEvent) ResetEvent(ov->hEvent);
+    h = CreateThread(NULL, 0x10000, odinWsaPendThread, pp, 0, NULL);
+    if(h == NULL) {
+        HeapFree(GetProcessHeap(), 0, pp);
+        ov->Internal = WSAENOBUFS;
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    CloseHandle(h);
+    WSASetLastError(WSA_IO_PENDING);
+    return SOCKET_ERROR;
+}
+
+/***********************************************************************
+ *		WSAGetOverlappedResult	(WS2_32.40)
+ */
+extern "C" BOOL WINAPI WSAGetOverlappedResult(SOCKET s, LPWSAOVERLAPPED lpOverlapped,
+                                              LPDWORD lpcbTransfer, BOOL fWait, LPDWORD lpdwFlags)
+{
+    LPOVERLAPPED ov = (LPOVERLAPPED)lpOverlapped;
+
+    if(ov == NULL || lpcbTransfer == NULL) {
+        WSASetLastError(ODIN_WSAEFAULT);
+        return FALSE;
+    }
+    while(ov->Internal == ODIN_STATUS_PENDING) {
+        if(!fWait) {
+            WSASetLastError(WSA_IO_INCOMPLETE);
+            return FALSE;
+        }
+        if(ov->hEvent) WaitForSingleObject(ov->hEvent, 100);
+        else           Sleep(10);
+    }
+    *lpcbTransfer = ov->InternalHigh;
+    if(lpdwFlags) *lpdwFlags = 0;
+    if(ov->Internal) {
+        WSASetLastError(ov->Internal);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 INT WINAPI WSASendTo( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                       LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
                       const struct sockaddr *to, int tolen,
                       LPWSAOVERLAPPED lpOverlapped,
                       LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine )
 {
-    WSASetLastError(WSAENOTSOCK);
-    return SOCKET_ERROR;
+    return odinWsaOverlapped(s, TRUE, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags,
+                             to, tolen, NULL, NULL, lpOverlapped, lpCompletionRoutine);
 }
 /***********************************************************************
  *		WSASend			(WS2_32.72)
@@ -229,8 +451,9 @@ INT WINAPI WSARecvFrom( SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
                         LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine )
 
 {
-    WSASetLastError(WSAENOTSOCK);
-    return SOCKET_ERROR;
+    return odinWsaOverlapped(s, FALSE, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd,
+                             lpFlags ? *lpFlags : 0, NULL, 0, lpFrom, lpFromlen,
+                             lpOverlapped, lpCompletionRoutine);
 }
 /***********************************************************************
  *		WSARecv			(WS2_32.67)

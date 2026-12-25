@@ -1439,5 +1439,8 @@ EXPORTS
     OdinFSArmExt                       = "_OdinFSArmExt@4" @3592
     OdinFSInstrExt                     = "_OdinFSInstrExt@12" @3593
     OdinInstallerCompat                = "_OdinInstallerCompat@0" @3594
+    OdinExitWatchdog                   = "_OdinExitWatchdog@4" @3595
+    OdinAlive                          = "_OdinAlive@4" @3596
+    OdinTraceStrExt                    = "_OdinTraceStrExt@16" @3597
     MoveFileWithProgressW              = "_MoveFileWithProgressW@20" @3581
     CreateHardLinkW                    = "_CreateHardLinkW@12" @3582

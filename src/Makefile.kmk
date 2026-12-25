@@ -23,6 +23,7 @@ include $(PATH_SUB_CURRENT)/imm32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/comctl32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/winmm/Makefile.kmk
 include $(PATH_SUB_CURRENT)/lz32/Makefile.kmk
+include $(PATH_SUB_CURRENT)/cabinet/Makefile.kmk
 include $(PATH_SUB_CURRENT)/version/Makefile.kmk
 include $(PATH_SUB_CURRENT)/msvfw32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/advapi32/Makefile.kmk
@@ -35,6 +36,7 @@ include $(PATH_SUB_CURRENT)/wsock32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/iphlpapi/Makefile.kmk
 include $(PATH_SUB_CURRENT)/winspool/Makefile.kmk
 include $(PATH_SUB_CURRENT)/comdlg32/Makefile.kmk
+include $(PATH_SUB_CURRENT)/crtdll/Makefile.kmk
 include $(PATH_SUB_CURRENT)/ddraw/Makefile.kmk
 include $(PATH_SUB_CURRENT)/dinput/Makefile.kmk
 include $(PATH_SUB_CURRENT)/dplay/Makefile.kmk
@@ -44,12 +46,20 @@ include $(PATH_SUB_CURRENT)/crypt32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/ctl3d32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/dciman32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/bcrypt/Makefile.kmk
+include $(PATH_SUB_CURRENT)/ncrypt/Makefile.kmk
+include $(PATH_SUB_CURRENT)/d2d1/Makefile.kmk
+include $(PATH_SUB_CURRENT)/d3d9/Makefile.kmk
+include $(PATH_SUB_CURRENT)/gdiplus/Makefile.kmk
+include $(PATH_SUB_CURRENT)/dwrite/Makefile.kmk
 include $(PATH_SUB_CURRENT)/dwmapi/Makefile.kmk
+include $(PATH_SUB_CURRENT)/hlink/Makefile.kmk
 include $(PATH_SUB_CURRENT)/powrprof/Makefile.kmk
 include $(PATH_SUB_CURRENT)/userenv/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wincodec/Makefile.kmk
 include $(PATH_SUB_CURRENT)/cfgmgr32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wtsapi32/Makefile.kmk
+include $(PATH_SUB_CURRENT)/pdh/Makefile.kmk
+include $(PATH_SUB_CURRENT)/tbs/Makefile.kmk
 include $(PATH_SUB_CURRENT)/winhttp/Makefile.kmk
 include $(PATH_SUB_CURRENT)/mswsock/Makefile.kmk
 include $(PATH_SUB_CURRENT)/sensapi/Makefile.kmk
@@ -76,10 +86,12 @@ include $(PATH_SUB_CURRENT)/psapi/Makefile.kmk
 include $(PATH_SUB_CURRENT)/quartz/Makefile.kmk
 include $(PATH_SUB_CURRENT)/rasapi32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/riched32/Makefile.kmk
+include $(PATH_SUB_CURRENT)/riched20/Makefile.kmk
 include $(PATH_SUB_CURRENT)/rsaenh/Makefile.kmk
 include $(PATH_SUB_CURRENT)/secur32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/schannel/Makefile.kmk
 include $(PATH_SUB_CURRENT)/setupapi/Makefile.kmk
+include $(PATH_SUB_CURRENT)/advpack/Makefile.kmk
 include $(PATH_SUB_CURRENT)/shdocvw/Makefile.kmk
 include $(PATH_SUB_CURRENT)/shfolder/Makefile.kmk
 include $(PATH_SUB_CURRENT)/tapi32/Makefile.kmk
@@ -90,6 +102,7 @@ include $(PATH_SUB_CURRENT)/uxtheme/Makefile.kmk
 include $(PATH_SUB_CURRENT)/vdmdbg/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wing32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wininet/Makefile.kmk
+include $(PATH_SUB_CURRENT)/msi/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wintrust/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wnaspi32/Makefile.kmk
 include $(PATH_SUB_CURRENT)/wnetap32/Makefile.kmk

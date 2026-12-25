@@ -1,0 +1,38 @@
+LIBRARY HLINK INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - hlink'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ HlinkCreateFromMoniker             = "_HlinkCreateFromMoniker@32"   @3
+ HlinkCreateFromString              = "_HlinkCreateFromString@32"   @4
+ HlinkCreateFromData                = "_HlinkCreateFromData@24"   @5
+ HlinkCreateBrowseContext           = "_HlinkCreateBrowseContext@12"   @6
+ HlinkClone                         = "_HlinkClone@20"   @7
+ HlinkNavigateToStringReference     = "_HlinkNavigateToStringReference@36"   @8
+ HlinkOnNavigate                    = "_HlinkOnNavigate@28"   @9
+ HlinkNavigate                      = "_HlinkNavigate@24"   @10
+ HlinkUpdateStackItem               = "_HlinkUpdateStackItem@24"   @11
+ HlinkOnRenameDocument              = "_HlinkOnRenameDocument@16"   @12
+ HlinkResolveMonikerForData         = "_HlinkResolveMonikerForData@28"   @14
+ HlinkResolveStringForData          = "_HlinkResolveStringForData@28"   @15
+ OleSaveToStreamEx                  = "_OleSaveToStreamEx@12"   @16
+ HlinkParseDisplayName              = "_HlinkParseDisplayName@20"   @18
+ HlinkQueryCreateFromData           = "_HlinkQueryCreateFromData@4"   @20
+ HlinkSetSpecialReference           = "_HlinkSetSpecialReference@8"   @21
+ HlinkGetSpecialReference           = "_HlinkGetSpecialReference@8"   @22
+ HlinkCreateShortcut                = "_HlinkCreateShortcut@24"   @23
+ HlinkResolveShortcut               = "_HlinkResolveShortcut@24"   @24
+ HlinkIsShortcut                    = "_HlinkIsShortcut@4"   @25
+ HlinkResolveShortcutToString       = "_HlinkResolveShortcutToString@12"   @26
+ HlinkCreateShortcutFromString      = "_HlinkCreateShortcutFromString@28"   @27
+ HlinkGetValueFromParams            = "_HlinkGetValueFromParams@12"   @28
+ HlinkCreateShortcutFromMoniker     = "_HlinkCreateShortcutFromMoniker@28"   @29
+ HlinkResolveShortcutToMoniker      = "_HlinkResolveShortcutToMoniker@12"   @30
+ HlinkTranslateURL                  = "_HlinkTranslateURL@12"   @31
+ HlinkCreateExtensionServices       = "_HlinkCreateExtensionServices@32"   @32
+ HlinkPreprocessMoniker             = "_HlinkPreprocessMoniker@12"   @33
+ DllCanUnloadNow                    = "_DllCanUnloadNow@0"   @34
+ DllGetClassObject                  = "_DllGetClassObject@12"   @35
+ DllRegisterServer                  = "_DllRegisterServer@0"   @36
+ DllUnregisterServer                = "_DllUnregisterServer@0"   @37

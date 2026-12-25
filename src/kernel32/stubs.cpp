@@ -449,7 +449,19 @@ BOOL WIN32API CancelWaitableTimer(HANDLE hTimer)
  * Author    : Markus Montkowski [Tha, 1998/05/21 17:46]
  *****************************************************************************/
 
+#if 0 /* implemented in fiber.cpp */
+LPVOID WIN32API CreateFiber( DWORD dwStackSize,
+                                LPFIBER_START_ROUTINE lpStartAddress,
+                                LPVOID lpParameter)
+{
 
+  dprintf(("KERNEL32:CreateFiber(%08x,%08x,%08x) not implemented\n",
+           dwStackSize, lpStartAddress,lpParameter
+          ));
+
+  return (NULL);
+}
+#endif
 
 
 /*****************************************************************************
@@ -663,6 +675,108 @@ HANDLE WIN32API CreateWaitableTimerW( LPSECURITY_ATTRIBUTES lpTimerAttributes,
   return FF_CreateWaitableTimer(bManualReset);
 }
 
+/*****************************************************************************
+ * Patch 372: functions imported by LibreOffice's python311.dll that Odin did
+ * not have. A missing import was bound to a stub that returned without removing
+ * the stdcall arguments; Python's time module (CreateWaitableTimerExW with 4
+ * arguments) then returned to the address 2 (soff26-soff31, eip 00000002).
+ *****************************************************************************/
+#define CREATE_WAITABLE_TIMER_MANUAL_RESET_372 0x00000001
+HANDLE WIN32API CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES lpTimerAttributes, LPCWSTR lpTimerName,
+                                       DWORD dwFlags, DWORD dwDesiredAccess)
+{
+    //CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (2) is accepted; the timer is the ordinary one
+    return FF_CreateWaitableTimer((dwFlags & CREATE_WAITABLE_TIMER_MANUAL_RESET_372) ? TRUE : FALSE);
+}
+
+HANDLE WIN32API CreateWaitableTimerExA(LPSECURITY_ATTRIBUTES lpTimerAttributes, LPCSTR lpTimerName,
+                                       DWORD dwFlags, DWORD dwDesiredAccess)
+{
+    return FF_CreateWaitableTimer((dwFlags & CREATE_WAITABLE_TIMER_MANUAL_RESET_372) ? TRUE : FALSE);
+}
+
+BOOL WIN32API SetWaitableTimerEx(HANDLE hTimer, const LARGE_INTEGER *lpDueTime, LONG lPeriod,
+                                 PTIMERAPCROUTINE pfnCompletionRoutine, LPVOID lpArgToCompletionRoutine,
+                                 LPVOID WakeContext, ULONG TolerableDelay)
+{
+    return FF_SetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletionRoutine, lpArgToCompletionRoutine, FALSE);
+}
+
+//Attribute lists for CreateProcess (STARTUPINFOEX). Odin's CreateProcess does not
+//read them; the list only has to be valid. Layout: count, used, then entries.
+typedef struct { DWORD_PTR attr; PVOID value; SIZE_T size; } PROCATTR372;
+typedef struct { DWORD count; DWORD used; PROCATTR372 e[1]; } PROCATTRLIST372;
+
+BOOL WIN32API InitializeProcThreadAttributeList(LPVOID lpAttributeList, DWORD dwAttributeCount,
+                                                DWORD dwFlags, SIZE_T *lpSize)
+{
+    SIZE_T need = sizeof(PROCATTRLIST372) + (dwAttributeCount ? dwAttributeCount - 1 : 0) * sizeof(PROCATTR372);
+    if(!lpSize || dwFlags) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if(!lpAttributeList || *lpSize < need) {
+        *lpSize = need;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(lpAttributeList, 0, need);
+    ((PROCATTRLIST372 *)lpAttributeList)->count = dwAttributeCount;
+    *lpSize = need;
+    return TRUE;
+}
+
+BOOL WIN32API UpdateProcThreadAttribute(LPVOID lpAttributeList, DWORD dwFlags, DWORD_PTR Attribute,
+                                        PVOID lpValue, SIZE_T cbSize, PVOID lpPreviousValue, SIZE_T *lpReturnSize)
+{
+    PROCATTRLIST372 *l = (PROCATTRLIST372 *)lpAttributeList;
+    if(!l || dwFlags) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if(l->used >= l->count) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
+    l->e[l->used].attr  = Attribute;
+    l->e[l->used].value = lpValue;
+    l->e[l->used].size  = cbSize;
+    l->used++;
+    return TRUE;
+}
+
+VOID WIN32API DeleteProcThreadAttributeList(LPVOID lpAttributeList)
+{
+}
+
+/*
+ * Patch 373: packaged-app queries. LibreOffice's cuilo.dll imports
+ * GetCurrentPackageFullName; Odin bound it to a stub that does not pop the
+ * stdcall arguments, the stack went out of balance and the options page
+ * "View" crashed in CUILO+0x1ECD4D (soff32). An Odin process is never a
+ * packaged app, so all of these report APPMODEL_ERROR_NO_PACKAGE.
+ */
+#define APPMODEL_ERROR_NO_PACKAGE_373 15700L
+
+static LONG noPackage373(UINT32 *len)
+{
+    if(len == NULL)
+        return ERROR_INVALID_PARAMETER;
+    *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE_373;
+}
+
+LONG WIN32API GetCurrentPackageFullName(UINT32 *packageFullNameLength, LPWSTR packageFullName)
+{
+    return noPackage373(packageFullNameLength);
+}
+
+LONG WIN32API GetCurrentPackageFamilyName(UINT32 *packageFamilyNameLength, LPWSTR packageFamilyName)
+{
+    return noPackage373(packageFamilyNameLength);
+}
+
+LONG WIN32API GetCurrentPackageId(UINT32 *bufferLength, BYTE *buffer)
+{
+    return noPackage373(bufferLength);
+}
+
+LONG WIN32API GetCurrentPackagePath(UINT32 *pathLength, LPWSTR path)
+{
+    return noPackage373(pathLength);
+}
+
 /***********************************************************************
  *           SetWaitableTimer    (KERNEL32.@)
  */
@@ -718,7 +832,15 @@ BOOL WIN32API DebugActiveProcess(DWORD dwProcessId)
  * Author    : Markus Montkowski [Tha, 1998/05/21 17:46]
  *****************************************************************************/
 
+#if 0 /* implemented in fiber.cpp */
+VOID WIN32API DeleteFiber(LPVOID lpFiber)
+{
 
+  dprintf(("KERNEL32: DeleteFiber(%08x) not implemented\n",
+           lpFiber
+          ));
+}
+#endif
 /*****************************************************************************
  * Name      : BOOL WIN3API EndUpdateResourceA
  * Purpose   : The EndUpdateResourceA function ends a resource update
@@ -1576,12 +1698,20 @@ DWORD WIN32API GetVDMCurrentDirectories(DWORD x1)
  * Name      : ConvertThreadToFiber KERNEL32.@
  * Purpose   : Converts the current thread into a fiber. 
  */
-
+#if 0 /* implemented in fiber.cpp */
+LPVOID WINAPI ConvertThreadToFiber( LPVOID lpParameter )
+{
+  dprintf(("KERNEL32: ConvertThreadToFiber(%08xh) not implemented\n",
+           lpParameter));
+  return (0);
+}
+#endif
 
 /*****************************************************************************
  * Name      : RegisterWaitForSingleObject KERNEL32.@
  * Purpose   : Directs a thread in the thread pool to wait on the object. 
  */
+#if 0 /* implemented in ffcompat.cpp */
 BOOL WINAPI RegisterWaitForSingleObject( PHANDLE phNewWaitObject,
                                          HANDLE hObject,
                                          LPVOID Callback,
@@ -1606,6 +1736,7 @@ BOOL WINAPI UnregisterWaitEx( HANDLE WaitHandle,
   SetLastError(ERROR_NOT_SUPPORTED);
   return (FALSE);
 }
+#endif
 
 } // extern "C"
 

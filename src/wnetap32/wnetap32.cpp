@@ -1603,4 +1603,9 @@ ODINFUNCTION5(NET_API_STATUS,OS2NetStatisticsGet,LPWSTR,  lpServerName,
 #endif
 }
 
-
+/* patch 346: WebDAV redirector (imported by LibreOffice mergedlo.dll);
+ * there is no WebDAV client, so no UNC path can be converted. */
+extern "C" DWORD WINAPI DavGetHTTPFromUNCPath(LPCWSTR UncPath, LPWSTR Url, LPDWORD lpSize)
+{
+    return ERROR_NOT_SUPPORTED;
+}

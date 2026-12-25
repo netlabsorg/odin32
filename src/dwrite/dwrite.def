@@ -1,0 +1,7 @@
+LIBRARY DWRITE INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - dwrite'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+
+ DWriteCreateFactory                = "_DWriteCreateFactory@12"   @1

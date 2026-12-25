@@ -14,11 +14,40 @@
 #include "odintrace.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <dbglog.h>
 #include <debugtools.h>
 #include <odinwrap.h>
 #include <wprocess.h>
 extern void OdinRawTrace(const char *tag, const char *str, unsigned long a, unsigned long b);
+extern "C" unsigned long OdinCS455Enabled(void);
+extern "C" void OdinCS455Record(unsigned long hit);
+
+/* 455: bounded optimistic spin only without queued waiters (LockCount
+ * == 0) and with a different owner. No waiter count change or semaphore
+ * consumption. Stop when another contender registers. Legacy fallback. */
+static BOOL cs455Spin(CRITICAL_SECTION *crit)
+{
+    volatile LONG *count455=&crit->LockCount;
+    if(*count455!=0 || !OdinCS455Enabled()) return FALSE;
+    DWORD tid=ODIN_GetCurrentThreadId();
+    if(!crit->OwningThread || crit->OwningThread==tid) return FALSE;
+    ULONG limit=(ULONG)crit->Reserved;
+    if(!limit) limit=128;
+    if(limit>256) limit=256;
+    for(ULONG i=0;i<limit;++i) {
+        LONG count=*count455;
+        if(count==-1) {
+            if(InterlockedCompareExchange(&crit->LockCount,0,-1)==-1) {
+                crit->OwningThread=tid;crit->RecursionCount=1;
+                OdinCS455Record(1);return TRUE;
+            }
+        } else if(count!=0) break;
+        __asm__ __volatile__("pause" ::: "memory");
+    }
+    OdinCS455Record(0);return FALSE;
+}
+
 
 #define DBG_LOCALLOG	DBG_critsection
 #include "dbglocal.h"
@@ -300,6 +329,122 @@ void WINAPI DeleteCriticalSection( CRITICAL_SECTION *crit )
 /***********************************************************************
  *           EnterCriticalSection   (KERNEL32.195) (NTDLL.344)
  */
+#include "stall516.h"
+
+/* 518: Windows-like (unfair) critical sections, only with ODIN_CSUNFAIR=1.
+ * The default code hands the section to a sleeping waiter: until that thread
+ * has woken up nobody can use it, and a busy section turns into a convoy.
+ * Here leaving frees the section at once; one waiter is woken and competes.
+ * LockCount (as in Windows Vista and later):
+ *   bit 0     1 = free
+ *   bit 1     1 = no woken waiter is on its way
+ *   bits 2..  complement of the number of sleeping waiters
+ * -1 is still "free, nobody waiting". The mode is fixed for the whole process. */
+/* CS518-BEGIN */
+static int csUnfairState = -1;
+static inline BOOL csUnfair(void)
+{
+    if(csUnfairState < 0) {
+        const char *p = getenv("ODIN_CSUNFAIR");
+        csUnfairState = (p && *p == '1');
+    }
+    return csUnfairState;
+}
+
+static inline BOOL cs518TryLock(CRITICAL_SECTION *crit)
+{
+    volatile LONG *cnt = &crit->LockCount;
+    for(;;) {
+        LONG old = *cnt;
+        if(!(old & 1)) return FALSE;
+        if(InterlockedCompareExchange(&crit->LockCount, old & ~1, old) == old) return TRUE;
+    }
+}
+
+/* one wake-up token; Windows waits for ever, so only log long waits */
+static void cs518Sleep(CRITICAL_SECTION *crit)
+{
+    for(;;) {
+        HANDLE sem = get_semaphore(crit);
+        DWORD res = WaitForSingleObject(sem, 60000L);
+        if(res == STATUS_WAIT_0) return;
+        if(res == WAIT_TIMEOUT) {
+            OdinRawTrace("CS-LONGWAIT", "", (unsigned long)crit, (unsigned long)crit->OwningThread);
+            continue;
+        }
+        RaiseException(EXCEPTION_CRITICAL_SECTION_WAIT, 0, 1, (DWORD *)&crit);
+    }
+}
+
+static void cs518LockSlow(CRITICAL_SECTION *crit)
+{
+    volatile LONG *cnt = &crit->LockCount;
+    for(;;) {
+        LONG old = *cnt;
+        if(old & 1) {
+            if(InterlockedCompareExchange(&crit->LockCount, old & ~1, old) == old) return;
+            continue;
+        }
+        if(InterlockedCompareExchange(&crit->LockCount, old - 4, old) != old) continue;
+
+        for(;;) {                       /* registered as a sleeping waiter */
+            cs518Sleep(crit);
+            LONG cur, next;
+            do {                        /* awake: take it or register again */
+                cur = *cnt;
+                next = cur | 2;
+                if(cur & 1) next &= ~1;
+                else        next -= 4;
+            } while(InterlockedCompareExchange(&crit->LockCount, next, cur) != cur);
+            if(cur & 1) return;
+        }
+    }
+}
+
+static void cs518Unlock(CRITICAL_SECTION *crit)
+{
+    volatile LONG *cnt = &crit->LockCount;
+    LONG old, next;
+    BOOL wake;
+    do {
+        old = *cnt;
+        next = old | 1;
+        wake = (old | 3) != -1 && (old & 2);
+        if(wake) next = (next & ~2) + 4;
+    } while(InterlockedCompareExchange(&crit->LockCount, next, old) != old);
+    if(wake) ReleaseSemaphore(get_semaphore(crit), 1, NULL);
+}
+
+static void cs518Enter(CRITICAL_SECTION *crit, ULONG caller)
+{
+    DWORD tid = ODIN_GetCurrentThreadId();
+    if(crit->OwningThread == tid) {
+        crit->RecursionCount++;
+        return;
+    }
+    BOOL got = cs518TryLock(crit);
+    if(!got && OdinCS455Enabled()) {
+        ULONG limit = (ULONG)crit->Reserved;
+        if(!limit) limit = 128;
+        if(limit > 256) limit = 256;
+        for(ULONG i = 0; i < limit && !got; ++i) {
+            __asm__ __volatile__("pause" ::: "memory");
+            got = cs518TryLock(crit);
+        }
+        OdinCS455Record(got ? 1 : 0);
+    }
+    if(!got) {
+        unsigned long stall = OdinStallBegin();
+        unsigned long stallOwner = stall ? OdinHoldOwner(crit) : 0;
+        cs518LockSlow(crit);
+        if(stall) OdinStallEnd(1, stall, (unsigned long)crit, caller, stallOwner);
+    }
+    crit->OwningThread   = tid;
+    crit->RecursionCount = 1;
+    OdinHoldAcquired(1, crit, caller);
+}
+/* CS518-END */
+
 void WINAPI EnterCriticalSection( CRITICAL_SECTION *crit )
 {
     dprintf2(("EnterCriticalSection %x", crit));
@@ -320,6 +465,15 @@ void WINAPI EnterCriticalSection( CRITICAL_SECTION *crit )
 
     DebugEnterCritSect (crit);
 
+    if(csUnfair()) {                    /* 518 */
+        cs518Enter(crit, (ULONG)__builtin_return_address(0));
+        return;
+    }
+
+    if(cs455Spin(crit)) {
+        OdinHoldAcquired(1, crit, (ULONG)__builtin_return_address(0));
+        return;
+    }
     if (InterlockedIncrement (&crit->LockCount))
     {
         if (crit->OwningThread == ODIN_GetCurrentThreadId())
@@ -329,6 +483,8 @@ void WINAPI EnterCriticalSection( CRITICAL_SECTION *crit )
         }
 
         /* Now wait for it */
+        unsigned long stall = OdinStallBegin();
+        unsigned long stallOwner = stall ? OdinHoldOwner(crit) : 0;
         for (;;)
         {
             HANDLE sem = get_semaphore (crit);
@@ -369,10 +525,13 @@ void WINAPI EnterCriticalSection( CRITICAL_SECTION *crit )
             dprintf(("ERROR: EnterCritSection: WaitForSingleObject returned %d -> RaiseException", res));
             RaiseException(EXCEPTION_CRITICAL_SECTION_WAIT, 0, 1, (DWORD *)&crit);
         }
+        if(stall) OdinStallEnd(1, stall, (unsigned long)crit,
+                               (unsigned long)__builtin_return_address(0), stallOwner);
     }
 
     crit->OwningThread   = ODIN_GetCurrentThreadId();
     crit->RecursionCount = 1;
+    OdinHoldAcquired(1, crit, (ULONG)__builtin_return_address(0));
 }
 
 
@@ -385,11 +544,27 @@ BOOL WINAPI TryEnterCriticalSection( CRITICAL_SECTION *crit )
 
     dprintf2(("TryEnterCriticalSection %x", crit));
 
-    if (InterlockedCompareExchange (&crit->LockCount, 0, -1) == -1)
+    if (csUnfair())                     /* 518 */
+    {
+        if (crit->OwningThread == ODIN_GetCurrentThreadId())
+        {
+            crit->RecursionCount++;
+            ret = TRUE;
+        }
+        else if (cs518TryLock(crit))
+        {
+            crit->OwningThread   = ODIN_GetCurrentThreadId();
+            crit->RecursionCount = 1;
+            OdinHoldAcquired(1, crit, (ULONG)__builtin_return_address(0));
+            ret = TRUE;
+        }
+    }
+    else if (InterlockedCompareExchange (&crit->LockCount, 0, -1) == -1)
     {
         // LockCount was successfully changed from -1 to 0 and we own the section now
         crit->OwningThread   = ODIN_GetCurrentThreadId();
         crit->RecursionCount = 1;
+        OdinHoldAcquired(1, crit, (ULONG)__builtin_return_address(0));
         ret = TRUE;
     }
     else
@@ -431,12 +606,22 @@ void WINAPI LeaveCriticalSection( CRITICAL_SECTION *crit )
     }
 #endif
 
+    if (csUnfair())                     /* 518: recursion does not touch LockCount */
+    {
+        if (--crit->RecursionCount) return;
+        OdinHoldRelease(crit);
+        crit->OwningThread = 0;
+        cs518Unlock(crit);
+        return;
+    }
+
     if (--crit->RecursionCount)
     {
         InterlockedDecrement(&crit->LockCount);
         return;
     }
 
+    OdinHoldRelease(crit);
     crit->OwningThread = 0;
 
     if (InterlockedDecrement( &crit->LockCount ) >= 0)

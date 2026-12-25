@@ -13,6 +13,9 @@
 #define  INCL_WIN
 #define  INCL_PM
 #define  INCL_WINSWITCHLIST
+#define  INCL_DOSFILEMGR
+#define  INCL_DOSPROCESS
+#define  INCL_DOSMEMMGR
 #include <os2wrap.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -37,6 +40,157 @@
 
 //Undocumented PM WS_TOPMOST style; similar to WS_EX_TOPMOST in Windows
 #define WS_TOPMOST                 0x00200000L
+
+//******************************************************************************
+//Patch 736: KSM (Klickstartmenue) can draw higher title bars. It hooks the PM
+//frames, but Odin places the controls of its frames itself. So KSM offers its
+//sizes in named shared memory; Odin only reads them. All fields have 32 bits.
+//******************************************************************************
+#define KSMCAP_NAME    "\\SHAREMEM\\KSMCAP.DAT"
+#define KSMCAP_MAGIC   0x4B434150
+#define KSMCAP_VERSION 1
+
+typedef struct _KSMCAPTION {
+    ULONG magic;        /* KSMCAP_MAGIC                          */
+    ULONG size;         /* sizeof(KSMCAPTION)                    */
+    ULONG version;      /* KSMCAP_VERSION                        */
+    ULONG active;       /* 1 = title bars of KSM are switched on */
+    LONG  height;       /* height of the title bar in pixels     */
+    LONG  leftWidth;    /* space for the program icon            */
+    LONG  buttonWidth;  /* width of ONE button                   */
+} KSMCAPTION;
+
+//Read at the first use and again when a frame gets WM_UPDATEFRAME (patch 742);
+//in between the remembered values stay, because frame and client area of the
+//open windows must fit together.
+//The memory is not freed: the hook dll of KSM may use the same object in this
+//process and DosFreeMem could take it away from there.
+//ODIN_KSMCAPTION=0 switches this off.
+static volatile int ksmState = 0;       /* 0 = not read, 1 = no KSM, 2 = valid */
+static KSMCAPTION   ksmCap;
+static LONG         pmSizes[3];         /* the OS/2 values at the last look */
+
+static BOOL CopyKSMCaption(PVOID pMem, KSMCAPTION *pCap)
+{
+    ULONG cb = sizeof(KSMCAPTION), fl = 0;
+
+    if(DosQueryMem(pMem, &cb, &fl) != 0 || cb < sizeof(KSMCAPTION) ||
+       !(fl & PAG_COMMIT) || !(fl & PAG_READ)) return FALSE;
+
+    memcpy(pCap, pMem, sizeof(KSMCAPTION));
+    return pCap->magic == KSMCAP_MAGIC && pCap->size == sizeof(KSMCAPTION);
+}
+
+//returns 1 = no KSM, 2 = valid
+static int ReadKSMCaption(KSMCAPTION *pCap)
+{
+    static PVOID pMem = NULL;
+    char *env = getenv("ODIN_KSMCAPTION");
+
+    if(env && *env == '0') return 1;
+
+    //Keep the address, so that the memory is not opened again for each look.
+    //It is checked every time: it may be gone or belong to somebody else now.
+    if(!pMem || !CopyKSMCaption(pMem, pCap)) {
+        PVOID pNew = NULL;
+
+        pMem = NULL;
+        if(DosGetNamedSharedMem(&pNew, (PCSZ)KSMCAP_NAME, PAG_READ) != 0 || !pNew) return 1;
+        if(!CopyKSMCaption(pNew, pCap)) return 1;
+        pMem = pNew;
+    }
+    if(pCap->version == KSMCAP_VERSION && pCap->active == 1 &&
+       pCap->height >= 19 && pCap->height <= 120 &&
+       pCap->leftWidth >= 8 && pCap->leftWidth <= 200 &&
+       pCap->buttonWidth >= 8 && pCap->buttonWidth <= 200) return 2;
+    return 1;
+}
+
+static void ReadPMSizes(LONG *pSizes)
+{
+    pSizes[0] = WinQuerySysValue(HWND_DESKTOP, SV_CYTITLEBAR);
+    pSizes[1] = WinQuerySysValue(HWND_DESKTOP, SV_CYMINMAXBUTTON);
+    pSizes[2] = WinQuerySysValue(HWND_DESKTOP, SV_CXMINMAXBUTTON);
+}
+
+static void InitCaptionSizes()
+{
+    KSMCAPTION tmp;
+    int        found = ReadKSMCaption(&tmp);
+
+    if(ksmState == 0) {
+        ReadPMSizes(pmSizes);
+        if(found == 2) ksmCap = tmp;
+        ksmState = found;
+    }
+}
+
+BOOL OSLibQueryKSMCaption(LONG *pHeight, LONG *pLeftWidth, LONG *pButtonWidth)
+{
+    if(ksmState == 0) InitCaptionSizes();
+    if(ksmState != 2) return FALSE;
+    if(pHeight)      *pHeight      = ksmCap.height;
+    if(pLeftWidth)   *pLeftWidth   = ksmCap.leftWidth;
+    if(pButtonWidth) *pButtonWidth = ksmCap.buttonWidth;
+    return TRUE;
+}
+//******************************************************************************
+//Patch 742: a frame got WM_UPDATEFRAME, which KSM sends after a change of its
+//style or height and when it ends. PM and Odin send it as well, so the caller
+//may only lay out the windows again if this returns TRUE.
+//******************************************************************************
+BOOL OSLibRefreshCaptionSizes(void)
+{
+    KSMCAPTION tmp;
+    LONG       sizes[3];
+    int        found;
+    BOOL       fChanged;
+
+    if(ksmState == 0) {             //no window has used the values yet
+        InitCaptionSizes();
+        return FALSE;
+    }
+    found = ReadKSMCaption(&tmp);
+    ReadPMSizes(sizes);
+
+    if(found != ksmState) fChanged = TRUE;
+    else
+    if(found == 2) {
+        fChanged = tmp.height != ksmCap.height || tmp.leftWidth != ksmCap.leftWidth ||
+                   tmp.buttonWidth != ksmCap.buttonWidth;
+    }
+    else fChanged = memcmp(sizes, pmSizes, sizeof(sizes)) != 0;
+
+    memcpy(pmSizes, sizes, sizeof(sizes));
+    if(fChanged) {
+        if(found == 2) ksmCap = tmp;
+        ksmState = found;
+    }
+    return fChanged;
+}
+//******************************************************************************
+//Sizes for the frame controls: height, width of one button, width of the area
+//left of the title bar, one more pixel for the height of the min/max control
+//******************************************************************************
+static void QueryControlSizes(int *pHeight, int *pButton, int *pLeft, int *pExtra)
+{
+    int  minmaxwidth, minmaxheight;     //patch 742: ask each time, they can change
+    LONG height, left, button;
+
+    if(OSLibQueryKSMCaption(&height, &left, &button)) {
+        *pHeight = height;
+        *pButton = button;
+        *pLeft   = left;
+        *pExtra  = 0;
+        return;
+    }
+    minmaxheight = WinQuerySysValue(HWND_DESKTOP, SV_CYMINMAXBUTTON);
+    minmaxwidth  = WinQuerySysValue(HWND_DESKTOP, SV_CXMINMAXBUTTON);
+    *pHeight = minmaxheight;
+    *pButton = minmaxwidth/2;
+    *pLeft   = minmaxwidth/2;
+    *pExtra  = 1;           //one pixel more to let PM center the controls properly
+}
 
 //pmwindow.cpp
 MRESULT EXPENTRY Win32FrameWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2);
@@ -180,6 +334,85 @@ BOOL OSLibWinConvertStyle(ULONG dwStyle, ULONG dwExStyle, ULONG *OSWinStyle,
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+//Show/hide the PM frame controls (titlebar, system menu, min/max buttons).
+//Used for windows that draw their own caption (client area covers the
+//caption, e.g. Chromium/Supermium): the PM controls must stay hidden or they
+//flash up / cover the application's own caption buttons and eat their clicks.
+//******************************************************************************
+BOOL OSLibWinShowFrameControls(HWND hwndFrame, BOOL fShow)
+{
+  static const ULONG ids[] = { FID_TITLEBAR, FID_SYSMENU, FID_MINMAX };
+  ULONG fl = fShow ? SWP_SHOW : SWP_HIDE;
+
+  for(int i = 0; i < 3; i++) {
+      HWND hwndControl = WinWindowFromID(hwndFrame, ids[i]);
+      if(hwndControl && WinIsWindowVisible(hwndControl) != (fShow != 0)) {
+          WinSetWindowPos(hwndControl, 0, 0, 0, 0, 0, fl);
+      }
+  }
+  return TRUE;
+}
+//******************************************************************************
+//******************************************************************************
+//******************************************************************************
+//Query the on-screen (desktop) rectangle of a visible, non-minimized top level
+//frame. Returns FALSE if there is nothing on screen to clean up afterwards.
+//******************************************************************************
+BOOL OSLibWinQueryFrameScreenRect(HWND hwndFrame, RECTLOS2 *pRect)
+{
+  SWP  swp;
+  HWND hwndParent;
+
+  if(!hwndFrame || !WinQueryWindowPos(hwndFrame, &swp)) return FALSE;
+  if(swp.fl & (SWP_MINIMIZE | SWP_HIDE)) return FALSE;
+
+  pRect->xLeft   = swp.x;
+  pRect->yBottom = swp.y;
+  pRect->xRight  = swp.x + swp.cx;
+  pRect->yTop    = swp.y + swp.cy;
+
+  hwndParent = WinQueryWindow(hwndFrame, QW_PARENT);
+  if(hwndParent && hwndParent != HWND_DESKTOP) {
+      WinMapWindowPoints(hwndParent, HWND_DESKTOP, (PPOINTL)pRect, 2);
+  }
+  return TRUE;
+}
+//diagnostics: is the window really showing (visible and not completely clipped)?
+HWND OSLibWinQueryPrevWindow(HWND hwnd)
+{
+  return WinQueryWindow(hwnd, QW_PREV);   //window above us in the PM z-order
+}
+//******************************************************************************
+BOOL OSLibWinIsWindowShowing(HWND hwnd)
+{
+  return WinIsWindowShowing(hwnd);
+}
+//diagnostics: raw PM position of the frame: pl[0]=x pl[1]=y pl[2]=cx pl[3]=cy pl[4]=fl
+BOOL OSLibWinQueryFramePos(HWND hwndFrame, LONG *pl)
+{
+  SWP swp;
+  if(!hwndFrame || !WinQueryWindowPos(hwndFrame, &swp)) return FALSE;
+  pl[0] = swp.x; pl[1] = swp.y; pl[2] = swp.cx; pl[3] = swp.cy; pl[4] = swp.fl;
+  return TRUE;
+}
+//******************************************************************************
+//Invalidate a screen rectangle on the PM desktop including all windows that
+//lie in it, so that whatever was covered by a window that was minimized,
+//hidden or restored to a smaller size is painted again.
+//******************************************************************************
+VOID OSLibWinInvalidateScreenRect(RECTLOS2 *pRect)
+{
+  RECTL rcl;
+
+  rcl.xLeft   = pRect->xLeft;
+  rcl.yBottom = pRect->yBottom;
+  rcl.xRight  = pRect->xRight;
+  rcl.yTop    = pRect->yTop;
+  WinInvalidateRect(HWND_DESKTOP, &rcl, TRUE);
+}
+//******************************************************************************
+//******************************************************************************
 BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyle,
                                    DWORD dwExStyle, HICON hSysMenuIcon,
                                    BOOL drawCloseButton, BOOL fClassIcon)
@@ -187,8 +420,7 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
   SWP  swp[3];
   HWND hwndControl;
   int  i = 0;
-  static int minmaxwidth  = 0;
-  static int minmaxheight = 0;
+  int  ctlheight, btnwidth, leftwidth, minmaxextra;
 
   dprintf(("OSLibWinPositionFrameControls %x (%x,%x) %x %d", hwndFrame, dwStyle, dwExStyle, hSysMenuIcon, drawCloseButton));
 
@@ -198,10 +430,7 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
       return FALSE;
   }
 
-  if(minmaxwidth == 0) {
-      minmaxwidth  = WinQuerySysValue(HWND_DESKTOP, SV_CXMINMAXBUTTON);
-      minmaxheight = WinQuerySysValue(HWND_DESKTOP, SV_CYMINMAXBUTTON);
-  }
+  QueryControlSizes(&ctlheight, &btnwidth, &leftwidth, &minmaxextra);
 
   if(fOS2Look == OS2_APPEARANCE_SYSMENU) {
       //Note: If no class icon *and* WS_EX_DLGMODALFRAME -> no system menu!!
@@ -212,14 +441,14 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
           swp[i].hwndInsertBehind = HWND_TOP;
           swp[i].x  = pRect->xLeft;
           swp[i].y  = pRect->yBottom;
-          if(pRect->yTop - pRect->yBottom > minmaxheight) {
-              swp[i].y += pRect->yTop - pRect->yBottom - minmaxheight;
+          if(pRect->yTop - pRect->yBottom > ctlheight) {
+              swp[i].y += pRect->yTop - pRect->yBottom - ctlheight;
           }
-          swp[i].cx = minmaxwidth/2;
-          swp[i].cy = minmaxheight;;
+          swp[i].cx = leftwidth;
+          swp[i].cy = ctlheight;;
           swp[i].fl = SWP_SIZE | SWP_MOVE | SWP_SHOW;
           dprintf(("FID_SYSMENU (%d,%d)(%d,%d)", swp[i].x, swp[i].y, swp[i].cx, swp[i].cy));
-          pRect->xLeft += minmaxwidth/2;
+          pRect->xLeft += leftwidth;
           i++;
       }
   }
@@ -228,7 +457,7 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
   if((dwStyle & WS_SYSMENU_W) && !(dwExStyle & WS_EX_TOOLWINDOW_W) &&
      !(!fClassIcon && (dwExStyle & WS_EX_DLGMODALFRAME_W)) && hSysMenuIcon)
   {
-      pRect->xLeft += minmaxwidth/2;
+      pRect->xLeft += leftwidth;
   }
 
   if((dwStyle & WS_CAPTION_W) == WS_CAPTION_W) {
@@ -238,22 +467,22 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
           swp[i].hwndInsertBehind = HWND_TOP;
           swp[i].x  = pRect->xLeft;
           swp[i].y  = pRect->yBottom;
-          if(pRect->yTop - pRect->yBottom > minmaxheight) {
-              swp[i].y += pRect->yTop - pRect->yBottom - minmaxheight;
+          if(pRect->yTop - pRect->yBottom > ctlheight) {
+              swp[i].y += pRect->yTop - pRect->yBottom - ctlheight;
           }
           swp[i].cx = pRect->xRight - pRect->xLeft;
           if((dwStyle & WS_MINIMIZEBOX_W)) {
-              swp[i].cx -= minmaxwidth/2;
+              swp[i].cx -= btnwidth;
           }
           if((dwStyle & WS_MAXIMIZEBOX_W)) {
-              swp[i].cx -= minmaxwidth/2;
+              swp[i].cx -= btnwidth;
           }
           //there is no close button in warp 3 and sometimes we do not
           //have close button as well
           if((dwStyle & WS_SYSMENU_W) && !fVersionWarp3 && drawCloseButton) {
-              swp[i].cx -= minmaxwidth/2;
+              swp[i].cx -= btnwidth;
           }
-          swp[i].cy = minmaxheight;
+          swp[i].cy = ctlheight;
           swp[i].fl = SWP_SIZE | SWP_MOVE | SWP_SHOW;
           dprintf(("FID_TITLEBAR (%d,%d)(%d,%d)", swp[i].x, swp[i].y, swp[i].cx, swp[i].cy));
           pRect->xLeft += swp[i].cx;
@@ -268,23 +497,23 @@ BOOL OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyl
           swp[i].hwndInsertBehind = HWND_TOP;
           swp[i].x  = pRect->xLeft;
           swp[i].y  = pRect->yBottom;
-          if(pRect->yTop - pRect->yBottom > minmaxheight) {
-              swp[i].y += pRect->yTop - pRect->yBottom - minmaxheight;
+          if(pRect->yTop - pRect->yBottom > ctlheight) {
+              swp[i].y += pRect->yTop - pRect->yBottom - ctlheight;
           }
           swp[i].cx = 0;
           if((dwStyle & WS_MINIMIZEBOX_W)) {
-              swp[i].cx += minmaxwidth/2;
+              swp[i].cx += btnwidth;
           }
           if((dwStyle & WS_MAXIMIZEBOX_W)) {
-              swp[i].cx += minmaxwidth/2;
+              swp[i].cx += btnwidth;
           }
           //there is no close button in warp 3 and sometimes we do not have
           //close button as well
           if((dwStyle & WS_SYSMENU_W) && !fVersionWarp3 && drawCloseButton) {
-              swp[i].cx += minmaxwidth/2;
+              swp[i].cx += btnwidth;
           }
           //one pixel more to let PM center the controls properly
-          swp[i].cy = minmaxheight+1;
+          swp[i].cy = ctlheight + minmaxextra;
           swp[i].fl = SWP_SIZE | SWP_MOVE | SWP_SHOW;
           dprintf(("FID_MINMAX (%d,%d)(%d,%d)", swp[i].x, swp[i].y, swp[i].cx, swp[i].cy));
           pRect->xLeft += swp[i].cx;
@@ -410,6 +639,24 @@ BOOL OSLibWinShowWindow(HWND hwnd, ULONG fl)
  BOOL rc = 1;
 
   if(fl & SWP_SHOW) {
+         static int n553 = 0;                    //patch 553: ODIN_TIME543=1, first windows shown
+         const char *e553 = getenv("ODIN_TIME543");
+         if(n553 < 12 && e553 && *e553 == '1') {
+             char  line[120];
+             SWP   swp553;
+             HFILE hf;
+             ULONG act, wr;
+             n553++;
+             memset(&swp553, 0, sizeof(swp553));
+             WinQueryWindowPos(hwnd, &swp553);
+             sprintf(line, "T553 %08lX SHOW win %lx size %ldx%ld\r\n", (unsigned long)WinGetCurrentTime(0), (unsigned long)hwnd,
+                     (long)swp553.cx, (long)swp553.cy);
+             if(DosOpen((PSZ)"C:\\VAR\\TEMP\\ODINTIME.LOG", &hf, &act, 0, 0, 0x11, 0x41, NULL) == 0) {
+                 DosSetFilePtr(hf, 0, FILE_END, &wr);
+                 DosWrite(hf, line, strlen(line), &wr);
+                 DosClose(hf);
+             }
+         }
          rc = WinShowWindow(hwnd, TRUE);
   }
   if(rc == 0)
@@ -546,6 +793,156 @@ BOOL OSLibWinIsWindowEnabled(HWND hwnd)
 BOOL OSLibWinIsWindowVisible(HWND hwnd)
 {
   return WinIsWindowVisible(hwnd);
+}
+//******************************************************************************
+//******************************************************************************
+//Patch 549: ODIN_TOPDIAG=1 only. XCenter (automatic hiding) does not go away again
+//while a Win32 window is in use. It refuses to hide if the focus window has class #4
+//(menu), if the mouse is above it or if the drag button is down. Notes exactly that
+//at a click with a window of another process in front of ours, and what became of that
+//window about 1, 3 and 6 seconds later (at the next mouse move). Changes nothing.
+static HWND  hwndTop549  = NULLHANDLE;
+static ULONG timeTop549  = 0;
+static int   stepTop549  = 0;
+static int   linesTop549 = 0;
+
+static void TopDiagLine549(const char *what, HWND hwnd, ULONG ms)
+{
+ char   line[400], cls[64], clsFocus[64], clsMouse[64];
+ HWND   hwndFocus, hwndMouse;
+ POINTL ptl;
+ SWP    swp;
+ HFILE  hf;
+ ULONG  act, wr;
+
+  cls[0] = clsFocus[0] = clsMouse[0] = 0;
+  memset(&swp, 0, sizeof(swp));
+  WinQueryWindowPos(hwnd, &swp);
+  WinQueryClassName(hwnd, sizeof(cls), (PCH)cls);
+  hwndFocus = WinQueryFocus(HWND_DESKTOP);
+  if(hwndFocus) WinQueryClassName(hwndFocus, sizeof(clsFocus), (PCH)clsFocus);
+  WinQueryPointerPos(HWND_DESKTOP, &ptl);
+  hwndMouse = WinWindowFromPoint(HWND_DESKTOP, &ptl, FALSE);
+  if(hwndMouse) WinQueryClassName(hwndMouse, sizeof(clsMouse), (PCH)clsMouse);
+  sprintf(line, "%s +%lu win %lx [%s] style %lx pos %ld,%ld size %ldx%ld | focus %lx [%s] active %lx | mouse %ld,%ld over %lx [%s] | drag %lx b1 %lx b2 %lx | capture %lx\r\n",
+          what, (unsigned long)ms, (unsigned long)hwnd, cls, (unsigned long)WinQueryWindowULong(hwnd, QWL_STYLE),
+          (long)swp.x, (long)swp.y, (long)swp.cx, (long)swp.cy,
+          (unsigned long)hwndFocus, clsFocus, (unsigned long)WinQueryActiveWindow(HWND_DESKTOP),
+          (long)ptl.x, (long)ptl.y, (unsigned long)hwndMouse, clsMouse,
+          (unsigned long)WinQuerySysValue(HWND_DESKTOP, SV_BEGINDRAG),
+          (unsigned long)(WinGetKeyState(HWND_DESKTOP, VK_BUTTON1) & 0xFFFF),
+          (unsigned long)(WinGetKeyState(HWND_DESKTOP, VK_BUTTON2) & 0xFFFF),
+          (unsigned long)WinQueryCapture(HWND_DESKTOP));
+  linesTop549++;
+  if(DosOpen((PSZ)"C:\\VAR\\TEMP\\ODINTOP.LOG", &hf, &act, 0, 0, OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+             OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, NULL) == 0) {
+      DosSetFilePtr(hf, 0, FILE_END, &wr);
+      DosWrite(hf, line, strlen(line), &wr);
+      DosClose(hf);
+  }
+}
+
+void OSLibWinTopDiag549(BOOL fClick)
+{
+ static int fOn = -1;
+ static const ULONG wait[3] = {1000, 3000, 6000};
+ HWND  hwnd;
+ PID   pidThis, pid;
+ TID   tid;
+ SWP   swp;
+ ULONG now;
+ int   i;
+
+  if(fOn < 0) {
+      const char *e = getenv("ODIN_TOPDIAG");
+      fOn = (e && *e == '1');
+  }
+  if(!fOn || linesTop549 > 200) return;
+  now = WinGetCurrentTime(0);
+
+  if(!fClick) {
+      if(hwndTop549 && stepTop549 < 3 && now - timeTop549 >= wait[stepTop549]) {
+          stepTop549++;
+          if(WinIsWindow(0, hwndTop549)) TopDiagLine549("LATER", hwndTop549, now - timeTop549);
+      }
+      return;
+  }
+
+  hwnd = WinQueryActiveWindow(HWND_DESKTOP);
+  if(!hwnd) return;
+  pidThis = 0;
+  WinQueryWindowProcess(hwnd, &pidThis, &tid);
+  hwnd = WinQueryWindow(hwnd, QW_PREV);
+  for(i=0;hwnd && i<500;i++, hwnd = WinQueryWindow(hwnd, QW_PREV)) {
+      if(!WinIsWindowVisible(hwnd)) continue;
+      pid = 0;
+      WinQueryWindowProcess(hwnd, &pid, &tid);
+      if(pid == pidThis) continue;
+      memset(&swp, 0, sizeof(swp));
+      WinQueryWindowPos(hwnd, &swp);
+      if(swp.cx < 9 || swp.cy < 9) continue;             //hidden XCenter: a thin line
+      hwndTop549 = hwnd;
+      timeTop549 = now;
+      stepTop549 = 0;
+      TopDiagLine549("CLICK", hwnd, 0);
+      break;
+  }
+}
+//******************************************************************************
+//******************************************************************************
+//Patch 551: PM brings a window to the top when a click activates it. Nothing happened
+//if the Win32 window was the active one already, although a window of another process
+//had come to the front without becoming active (XCenter: not topmost, 32 pixels high,
+//still there 6 seconds after the click). Bring the clicked window to the top then.
+//Thin windows (the line that stays of a hidden XCenter) don't count, and nothing is
+//done if a window of our own (menu, dialog) lies above the clicked one.
+void OSLibWinRaiseOnClick(HWND hwndFrame)
+{
+ PID   pidThis = 0, pid;
+ TID   tid;
+ SWP   swp, swpFrame;
+ HWND  hwnd, hwndForeign = NULLHANDLE;
+ LONG  cx, cy;
+ int   i;
+
+  if(!hwndFrame || WinQueryWindow(hwndFrame, QW_PARENT) != WinQueryDesktopWindow(0, NULLHANDLE)) return;
+  WinQueryWindowProcess(hwndFrame, &pidThis, &tid);
+  memset(&swpFrame, 0, sizeof(swpFrame));
+  if(!WinQueryWindowPos(hwndFrame, &swpFrame)) return;
+  hwnd = WinQueryWindow(hwndFrame, QW_PREV);
+  for(i=0;hwnd && i<500;i++, hwnd = WinQueryWindow(hwnd, QW_PREV)) {
+      if(!WinIsWindowVisible(hwnd)) continue;
+      memset(&swp, 0, sizeof(swp));
+      if(!WinQueryWindowPos(hwnd, &swp)) continue;
+      cx = min(swp.x + swp.cx, swpFrame.x + swpFrame.cx) - max(swp.x, swpFrame.x);
+      cy = min(swp.y + swp.cy, swpFrame.y + swpFrame.cy) - max(swp.y, swpFrame.y);
+      if(cx <= 0 || cy <= 0) continue;                   //does not cover our window
+      pid = 0;
+      WinQueryWindowProcess(hwnd, &pid, &tid);
+      if(pid == pidThis) return;
+      if(swp.cx >= 9 && swp.cy >= 9) hwndForeign = hwnd;
+  }
+  if(hwndForeign) {
+      WinSetWindowPos(hwndFrame, HWND_TOP, 0, 0, 0, 0, SWP_ZORDER);
+      const char *e = getenv("ODIN_TOPDIAG");
+      if(e && *e == '1' && linesTop549 <= 200)
+          TopDiagLine549("RAISED", hwndForeign, 0);
+  }
+}
+//******************************************************************************
+//******************************************************************************
+//Patch 563: end the process as the watchdogs in kernel32 do it: DosExit from a thread
+//that has nothing to do with Win32 (no Win32 exception chain, no dll clean-up).
+static void APIENTRY endProcess563(ULONG)
+{
+  DosExit(EXIT_PROCESS, 0);
+}
+void OSLibEndProcess563(void)
+{
+ TID tid = 0;
+
+  if(DosCreateThread(&tid, (PFNTHREAD)endProcess563, 0, 0, 32768))
+      DosExit(EXIT_PROCESS, 0);
 }
 //******************************************************************************
 //******************************************************************************
@@ -1067,8 +1464,7 @@ void OSLibSetWindowStyle(HWND hwndFrame, HWND hwndClient, ULONG dwStyle,
     int checksum, checksum2;
     DWORD dest_tid, dest_pid;
 
-    static int minmaxwidth  = 0;
-    static int minmaxheight = 0;
+    int ctlheight, btnwidth, leftwidth, minmaxextra;
 
 
     //PF We can tweak OS/2 controls ONLY from thread that created them
@@ -1082,10 +1478,7 @@ void OSLibSetWindowStyle(HWND hwndFrame, HWND hwndClient, ULONG dwStyle,
         WinSendMsg(hwndFrame, WIN32APP_CHNGEFRAMECTRLS, (MPARAM)dwStyle, (MPARAM)dwOldWindowsStyle);
         return;
     }
-    if(minmaxwidth == 0) {
-        minmaxwidth  = WinQuerySysValue(HWND_DESKTOP, SV_CXMINMAXBUTTON);
-        minmaxheight = WinQuerySysValue(HWND_DESKTOP, SV_CYMINMAXBUTTON);
-    }
+    QueryControlSizes(&ctlheight, &btnwidth, &leftwidth, &minmaxextra);
 
     if (hwndClient)
     {
@@ -1164,14 +1557,14 @@ void OSLibSetWindowStyle(HWND hwndFrame, HWND hwndClient, ULONG dwStyle,
               if(dwStyle & WS_MINIMIZEBOX_W)
               {
                   OSFrameStyle |= FCF_MINBUTTON;
-                  totalwidth += minmaxwidth/2;
+                  totalwidth += btnwidth;
                   dprintf(("min button"));
               }
 
               if(dwStyle & WS_MAXIMIZEBOX_W)
               {
                   OSFrameStyle |= FCF_MAXBUTTON;
-                  totalwidth += minmaxwidth/2;
+                  totalwidth += btnwidth;
                   dprintf(("max button"));
               }
 
@@ -1179,7 +1572,7 @@ void OSLibSetWindowStyle(HWND hwndFrame, HWND hwndClient, ULONG dwStyle,
               {
                   OSFrameStyle |= FCF_CLOSEBUTTON;
                   OSFrameStyle |= FCF_SYSMENU;
-                  totalwidth += minmaxwidth/2;
+                  totalwidth += btnwidth;
                   dprintf(("close button"));
               }
             }
@@ -1295,6 +1688,15 @@ HANDLE OSLibWinAddToTaskList(HWND hwndFrame, char *title, BOOL fVisible)
     HANDLE hTaskList = WinAddSwitchEntry(&swctrl);
     dprintf(("OSLibWinAddToTaskList %s %x", swctrl.szSwtitle, hTaskList));
     return hTaskList;
+}
+//******************************************************************************
+//is the switch list entry visible (and has a title)?
+//******************************************************************************
+BOOL OSLibWinTaskListVisible(HANDLE hTaskList)
+{
+    SWCNTRL swctrl;
+    if(WinQuerySwitchEntry(hTaskList, &swctrl) != 0) return TRUE;
+    return swctrl.uchVisibility == SWL_VISIBLE && swctrl.szSwtitle[0] != 0;
 }
 //******************************************************************************
 //******************************************************************************

@@ -62,7 +62,7 @@ void Win32ImageBase::tlsDelete()  //Free TLS index for this module
 }
 //******************************************************************************
 //******************************************************************************
-void Win32ImageBase::tlsAttachThread()  //setup TLS structures for new thread
+void Win32ImageBase::tlsAttachThread(BOOL fCallbacks)  //setup TLS structures for new thread
 {
  EXCEPTION_FRAME      exceptFrame;
  PIMAGE_TLS_CALLBACK *pCallback;
@@ -96,6 +96,20 @@ void Win32ImageBase::tlsAttachThread()  //setup TLS structures for new thread
    TlsSetValue(tlsIndex, tibmem);
    *tlsIndexAddr = tlsIndex;
 
+   //Patch 341: the PE loader sets up the TLS block of the main thread before
+   //the imports of the module are resolved. Windows runs the TLS callbacks of
+   //a module only after that, right before its entry point, with
+   //DLL_PROCESS_ATTACH (tlsProcessAttach). Calling them here made the callback
+   //of LibreOffice's MERGEDLO.DLL jump through an import address table that
+   //still held RVAs. New threads of a module whose process attach has not run
+   //yet get no DLL_THREAD_ATTACH callback either (as on Windows).
+   if(!fCallbacks) {
+        fTlsProcessAttachPending = TRUE;
+        return;
+   }
+   if(fTlsProcessAttachPending)
+        return;
+
    if(tlsCallBackAddr && (ULONG)*tlsCallBackAddr != 0)
    {
         pCallback = tlsCallBackAddr;
@@ -109,6 +123,28 @@ void Win32ImageBase::tlsAttachThread()  //setup TLS structures for new thread
         }
    }
    return;
+}
+//******************************************************************************
+//Patch 341: TLS callbacks of the main thread, called before the entry point of
+//the module (the imports are resolved then)
+//******************************************************************************
+void Win32ImageBase::tlsProcessAttach()
+{
+ PIMAGE_TLS_CALLBACK *pCallback;
+
+   if(!fTlsProcessAttachPending)
+        return;
+   fTlsProcessAttachPending = FALSE;
+
+   if(tlsCallBackAddr && (ULONG)*tlsCallBackAddr != 0)
+   {
+        pCallback = tlsCallBackAddr;
+        while(*pCallback) {
+            OdinTrace("TLS341-attach", NULL, (DWORD)*pCallback, (DWORD)hinstance);
+            (*pCallback)((LPVOID)hinstance, DLL_PROCESS_ATTACH, 0);
+            pCallback++;
+        }
+   }
 }
 //******************************************************************************
 //******************************************************************************
@@ -149,6 +185,19 @@ void Win32ImageBase::tlsDetachThread()  //destroy TLS structures
    TlsSetValue(tlsIndex, NULL);
 }
 //******************************************************************************
+// Windows 95/98 keep the TLS slots inline in the TEB at offset 0x88 (64 slots up
+// to 0x187); NT at 0xE10. Odin reports Windows 98, so some DLLs read their slot
+// straight from fs:[0x88 + 4*index] (SGI OpenGL 1.1, installed by Corel
+// WordPerfect Office 2000). The values are kept at both places; Odin's TEB has
+// only unused padding there.
+//******************************************************************************
+#define TLS95_OFFSET 0x88
+static inline void Tls95Set(TEB *teb, DWORD index, LPVOID val)
+{
+    if(index < 64)
+        ((LPVOID *)((char *)teb + TLS95_OFFSET))[index] = val;
+}
+//******************************************************************************
 //******************************************************************************
 DWORD WIN32API TlsAlloc()
 {
@@ -181,6 +230,7 @@ DWORD WIN32API TlsAlloc()
   }
   LeaveCriticalSection(&pdb->crit_section);
   teb->tls_array[index] = 0;
+  Tls95Set(teb, index, 0);
 
   dprintf(("KERNEL32: TlsAlloc returned %d", index));
   return index;
@@ -214,6 +264,7 @@ BOOL WIN32API TlsFree(DWORD index)
         LeaveCriticalSection(&pdb->crit_section);
         pdb->tls_bits[tlsidx] &= ~mask;
         teb->tls_array[index] = 0;
+        Tls95Set(teb, index, 0);
         SetLastError(ERROR_SUCCESS);
         return TRUE;
   }
@@ -257,6 +308,7 @@ BOOL WIN32API TlsSetValue(DWORD index, LPVOID val)
 
   teb = GetThreadTEB();
   teb->tls_array[index] = val;
+  Tls95Set(teb, index, val);
   return TRUE;
 }
 //******************************************************************************

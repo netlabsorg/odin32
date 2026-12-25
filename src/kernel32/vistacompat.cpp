@@ -16,7 +16,7 @@
  * Known limitations (also listed in odin-changed-files/README.md):
  *  - SRW locks are exclusive-only; the *Shared variants take the lock
  *    exclusively (no deadlock unless a thread re-acquires a shared lock).
- *  - Condition variables poll (Sleep(1)) instead of blocking in the kernel.
+ *  - SRW locks and condition variables block in odinwait.cpp (no more polling).
  *  - FLS destructor callbacks are never called (FLS is mapped onto TLS).
  *  - Thread pool work items run on a fresh thread each (no real pool).
  *  - CompareStringOrdinal(ignore case) folds ASCII, Latin-1, Greek, Cyrillic.
@@ -29,6 +29,13 @@
 #include <string.h>
 
 #define VC_E_NOTIMPL        ((LONG)0x80004001)
+
+/* odinwait.cpp: blocking waits keyed by an address */
+extern "C" void *OdinWaitRegister(volatile void *key, volatile long *check, long val);
+extern "C" int   OdinWaitBlock(void *node, unsigned long ms);
+extern "C" void  OdinWaitWake(volatile void *key, int count);
+extern "C" void *OdinWaitRegisterFront(volatile void *key, volatile long *check, long val);
+#include "stall516.h"
 #define VC_LOCALE_USER      0x0400
 
 extern "C" {
@@ -89,53 +96,84 @@ VOID WINAPI InitializeSRWLock(volatile LONG *lock)
     *lock = 0;
 }
 
-static inline VOID srw_acquire(volatile LONG *lock)
+/* 0 = free, 1 = held, 2 = held and maybe waiters (blocked in odinwait.cpp) */
+static inline VOID srw_acquire0(volatile LONG *lock, ULONG caller)
 {
-    unsigned spins = 0;
-    while(__sync_val_compare_and_swap(lock, 0, 1) != 0) {
-        if(++spins < 200) {
-            Sleep(0);
-        }
-        else {
-            Sleep(1);
-        }
+    LONG c = __sync_val_compare_and_swap(lock, 0, 1);
+    int  i;
+
+    if(c == 0) return;
+    for(i = 0; i < 100; i++) {                  /* short spin: the holder may be about to release */
+        __asm__ __volatile__("pause");
+        if(*lock == 0 && __sync_bool_compare_and_swap(lock, 0, 1)) return;
+    }
+    unsigned long stall = OdinStallBegin();
+    unsigned long owner = stall ? OdinHoldOwner(lock) : 0;
+    if(c != 2) c = __sync_lock_test_and_set(lock, 2);
+    int again = 0;
+    while(c != 0) {
+        void *n = again ? OdinWaitRegisterFront(lock, lock, 2)
+                        : OdinWaitRegister(lock, lock, 2);
+        if(n) again = 1;
+        if(n) OdinWaitBlock(n, 0xFFFFFFFF);
+        c = __sync_lock_test_and_set(lock, 2);
+    }
+    if(stall) OdinStallEnd(0, stall, (unsigned long)lock, caller, owner);
+}
+
+static inline VOID srw_acquire(volatile LONG *lock, ULONG caller)
+{
+    srw_acquire0(lock, caller);
+    OdinHoldAcquired(0, lock, caller);
+}
+
+static inline VOID srw_release(volatile LONG *lock)
+{
+    OdinHoldRelease(lock);
+    if(__sync_fetch_and_sub(lock, 1) != 1) {    /* there were waiters */
+        *lock = 0;
+        OdinWaitWake(lock, 1);
     }
 }
 
 VOID WINAPI AcquireSRWLockExclusive(volatile LONG *lock)
 {
-    srw_acquire(lock);
+    srw_acquire(lock, (ULONG)__builtin_return_address(0));
 }
 
 VOID WINAPI ReleaseSRWLockExclusive(volatile LONG *lock)
 {
-    __sync_lock_release(lock);
+    srw_release(lock);
 }
 
 BYTE WINAPI TryAcquireSRWLockExclusive(volatile LONG *lock)
 {
-    return __sync_val_compare_and_swap(lock, 0, 1) == 0;
+    if(__sync_val_compare_and_swap(lock, 0, 1) != 0) return 0;
+    OdinHoldAcquired(0, lock, (ULONG)__builtin_return_address(0));
+    return 1;
 }
 
 VOID WINAPI AcquireSRWLockShared(volatile LONG *lock)
 {
-    srw_acquire(lock);
+    srw_acquire(lock, (ULONG)__builtin_return_address(0));
 }
 
 VOID WINAPI ReleaseSRWLockShared(volatile LONG *lock)
 {
-    __sync_lock_release(lock);
+    srw_release(lock);
 }
 
 BYTE WINAPI TryAcquireSRWLockShared(volatile LONG *lock)
 {
-    return __sync_val_compare_and_swap(lock, 0, 1) == 0;
+    if(__sync_val_compare_and_swap(lock, 0, 1) != 0) return 0;
+    OdinHoldAcquired(0, lock, (ULONG)__builtin_return_address(0));
+    return 1;
 }
 
 /*****************************************************************************
- * Condition variables.  CONDITION_VARIABLE is one word used as a generation
- * counter: a wake increments it, a sleeper waits until it changes.  Spurious
- * wake-ups are permitted by the API contract, so Wake == WakeAll.
+ * Condition variables. The sleeping thread registers itself in odinwait.cpp
+ * before it lets go of the lock, so a wake that follows a change made under
+ * that lock cannot be lost; it then blocks in the kernel until woken.
  *****************************************************************************/
 VOID WINAPI InitializeConditionVariable(volatile LONG *cv)
 {
@@ -144,58 +182,46 @@ VOID WINAPI InitializeConditionVariable(volatile LONG *cv)
 
 VOID WINAPI WakeAllConditionVariable(volatile LONG *cv)
 {
-    __sync_add_and_fetch(cv, 1);
+    OdinWaitWake(cv, -1);
 }
 
 VOID WINAPI WakeConditionVariable(volatile LONG *cv)
 {
-    __sync_add_and_fetch(cv, 1);
+    OdinWaitWake(cv, 1);
 }
 
 BOOL WINAPI SleepConditionVariableSRW(volatile LONG *cv, volatile LONG *srw,
                                       DWORD dwMilliseconds, ULONG Flags)
 {
-    LONG  generation = *cv;
-    DWORD start      = GetTickCount();
-    BOOL  fOk        = TRUE;
+    void *n = OdinWaitRegister(cv, NULL, 0);
+    int   timedOut = 0;
 
-    __sync_lock_release(srw);
-    while(*cv == generation) {
-        if(dwMilliseconds != INFINITE &&
-           (DWORD)(GetTickCount() - start) >= dwMilliseconds) {
-            fOk = FALSE;
-            break;
-        }
-        Sleep(1);
-    }
-    srw_acquire(srw);
-    if(!fOk) {
+    srw_release(srw);
+    if(n) timedOut = OdinWaitBlock(n, dwMilliseconds == INFINITE ? 0xFFFFFFFF : dwMilliseconds);
+    else  Sleep(1);
+    srw_acquire(srw, (ULONG)__builtin_return_address(0));
+    if(timedOut) {
         SetLastError(ERROR_TIMEOUT);
+        return FALSE;
     }
-    return fOk;
+    return TRUE;
 }
 
 BOOL WINAPI SleepConditionVariableCS(volatile LONG *cv, CRITICAL_SECTION * cs,
                                      DWORD dwMilliseconds)
 {
-    LONG  generation = *cv;
-    DWORD start      = GetTickCount();
-    BOOL  fOk        = TRUE;
+    void *n = OdinWaitRegister(cv, NULL, 0);
+    int   timedOut = 0;
 
     LeaveCriticalSection(cs);
-    while(*cv == generation) {
-        if(dwMilliseconds != INFINITE &&
-           (DWORD)(GetTickCount() - start) >= dwMilliseconds) {
-            fOk = FALSE;
-            break;
-        }
-        Sleep(1);
-    }
+    if(n) timedOut = OdinWaitBlock(n, dwMilliseconds == INFINITE ? 0xFFFFFFFF : dwMilliseconds);
+    else  Sleep(1);
     EnterCriticalSection(cs);
-    if(!fOk) {
+    if(timedOut) {
         SetLastError(ERROR_TIMEOUT);
+        return FALSE;
     }
-    return fOk;
+    return TRUE;
 }
 
 /*****************************************************************************
@@ -236,7 +262,7 @@ BOOL WINAPI InitOnceBeginInitialize(volatile LONG *once, DWORD dwFlags,
                 *fPending = TRUE;
                 return TRUE;
             }
-            Sleep(1);               //another thread is initialising; wait for it
+            Sleep(0);               //another thread is initialising; yield (Sleep(1) = a timer tick)
             continue;
         }
         *fPending = FALSE;
@@ -325,8 +351,10 @@ struct TPWORK {
     volatile LONG      refs;
 };
 
+extern "C" void OdinNameThread(const char *name);      /* hangdump.cpp */
 static DWORD WINAPI tpwork_thread(LPVOID lpParameter)
 {
+    OdinNameThread("OdinTpWork");
     TPWORK *w = (TPWORK *)lpParameter;
 
     w->cb(NULL, w->ctx, w);

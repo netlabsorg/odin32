@@ -2941,8 +2941,16 @@ BOOL WINAPI PathRenameExtensionW(LPWSTR lpszPath, LPCWSTR lpszExt)
  */
 BOOL WINAPI PathSearchAndQualifyA(LPCSTR lpszPath, LPSTR lpszBuf, UINT cchBuf)
 {
-  FIXME("(%s,%p,0x%08x)-stub\n", debugstr_a(lpszPath), lpszBuf, cchBuf);
-  return FALSE;
+  /* Patch 669: was a stub */
+  DWORD len = 0;
+
+  if (!lpszPath || !*lpszPath || !lpszBuf || !cchBuf)
+    return FALSE;
+  if (!strchr(lpszPath, '\\') && !strchr(lpszPath, '/') && !strchr(lpszPath, ':'))
+    len = SearchPathA(NULL, lpszPath, NULL, cchBuf, lpszBuf, NULL);
+  if (!len || len >= cchBuf)
+    len = GetFullPathNameA(lpszPath, cchBuf, lpszBuf, NULL);
+  return len && len < cchBuf;
 }
 
 /*************************************************************************
@@ -2952,8 +2960,16 @@ BOOL WINAPI PathSearchAndQualifyA(LPCSTR lpszPath, LPSTR lpszBuf, UINT cchBuf)
  */
 BOOL WINAPI PathSearchAndQualifyW(LPCWSTR lpszPath, LPWSTR lpszBuf, UINT cchBuf)
 {
-  FIXME("(%s,%p,0x%08x)-stub\n", debugstr_w(lpszPath), lpszBuf, cchBuf);
-  return FALSE;
+  /* Patch 669: was a stub (MSXML 6 uses it for every file it loads) */
+  DWORD len = 0;
+
+  if (!lpszPath || !*lpszPath || !lpszBuf || !cchBuf)
+    return FALSE;
+  if (!strchrW(lpszPath, '\\') && !strchrW(lpszPath, '/') && !strchrW(lpszPath, ':'))
+    len = SearchPathW(NULL, lpszPath, NULL, cchBuf, lpszBuf, NULL);
+  if (!len || len >= cchBuf)
+    len = GetFullPathNameW(lpszPath, cchBuf, lpszBuf, NULL);
+  return len && len < cchBuf;
 }
 
 /*************************************************************************
@@ -3022,6 +3038,8 @@ LPWSTR WINAPI PathSkipRootW(LPCWSTR lpszPath)
   return NULL;
 }
 
+HRESULT WINAPI PathCreateFromUrlW(LPCWSTR lpszUrl, LPWSTR lpszPath, LPDWORD pcchPath, DWORD dwFlags);
+
 /*************************************************************************
  * PathCreateFromUrlA   [SHLWAPI.@]
  *
@@ -3040,19 +3058,31 @@ LPWSTR WINAPI PathSkipRootW(LPCWSTR lpszPath)
 HRESULT WINAPI PathCreateFromUrlA(LPCSTR lpszUrl, LPSTR lpszPath,
                                   LPDWORD pcchPath, DWORD dwFlags)
 {
-  FIXME("(%s,%p,%p,0x%08lx)-stub\n", debugstr_a(lpszUrl), lpszPath, pcchPath, dwFlags);
+  /* Patch 669: was a stub */
+  LPWSTR url, path;
+  DWORD len, need;
+  HRESULT hr;
 
   if (!lpszUrl || !lpszPath || !pcchPath || !*pcchPath)
     return E_INVALIDARG;
-
-    /* extracts thing prior to : in pszURL and checks against:
-     *   https
-     *   shell
-     *   local
-     *   about  - if match returns E_INVALIDARG
-     */
-
-  return S_OK;
+  len = MultiByteToWideChar(CP_ACP, 0, lpszUrl, -1, NULL, 0) + 4;
+  url = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, 2 * len * sizeof(WCHAR));
+  if (!url) return E_OUTOFMEMORY;
+  path = url + len;
+  MultiByteToWideChar(CP_ACP, 0, lpszUrl, -1, url, len);
+  hr = PathCreateFromUrlW(url, path, &len, dwFlags);
+  if (hr == S_OK) {
+    need = WideCharToMultiByte(CP_ACP, 0, path, -1, NULL, 0, NULL, NULL);
+    if (need > *pcchPath) {
+      *pcchPath = need;
+      hr = E_POINTER;
+    } else {
+      WideCharToMultiByte(CP_ACP, 0, path, -1, lpszPath, *pcchPath, NULL, NULL);
+      *pcchPath = need - 1;
+    }
+  }
+  HeapFree(GetProcessHeap(), 0, url);
+  return hr;
 }
 
 /*************************************************************************
@@ -3063,11 +3093,61 @@ HRESULT WINAPI PathCreateFromUrlA(LPCSTR lpszUrl, LPSTR lpszPath,
 HRESULT WINAPI PathCreateFromUrlW(LPCWSTR lpszUrl, LPWSTR lpszPath,
                                   LPDWORD pcchPath, DWORD dwFlags)
 {
-  FIXME("(%s,%p,%p,0x%08lx)-stub\n", debugstr_w(lpszUrl), lpszPath, pcchPath, dwFlags);
+  /* Patch 669: was a stub that returned S_OK without a path.
+   * file:///C:/a%20b, file://C:/a, file://localhost/C:/a, file:C:\a -> C:\a b
+   * file://server/share/a -> \\server\share\a */
+  static const char scheme[] = "file:", local[] = "localhost";
+  LPCWSTR p;
+  LPWSTR tmp, d;
+  DWORD i, slashes, len;
 
   if (!lpszUrl || !lpszPath || !pcchPath || !*pcchPath)
     return E_INVALIDARG;
-
+  for (i = 0; i < 5; i++)
+    if ((lpszUrl[i] | (i < 4 ? 0x20 : 0)) != scheme[i])
+      return E_INVALIDARG;
+  p = lpszUrl + 5;
+  for (slashes = 0; *p == '/' || *p == '\\'; p++) slashes++;
+  if (slashes == 2) {
+    for (i = 0; i < 9 && (p[i] | 0x20) == local[i]; i++) ;
+    if (i == 9 && (p[9] == '/' || p[9] == '\\')) {
+      p += 10;
+      slashes = 3;
+    }
+  }
+  tmp = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (lstrlenW(p) + 3) * sizeof(WCHAR));
+  if (!tmp) return E_OUTOFMEMORY;
+  d = tmp;
+  if (!(p[0] && (p[1] == ':' || p[1] == '|'))) {   /* no drive */
+    if (slashes == 2 || slashes >= 4) { *d++ = '\\'; *d++ = '\\'; }
+    else if (slashes) *d++ = '\\';
+  }
+  for (i = 0; p[i] && p[i] != '#' && p[i] != '?'; ) {
+    WCHAR c = p[i++];
+    if (c == '/') c = '\\';
+    else if (c == '|' && i == 2) c = ':';
+    else if (c == '%') {
+      int k, v = 0;
+      for (k = 0; k < 2; k++) {
+        WCHAR h = p[i + k];
+        if (h >= '0' && h <= '9') v = v * 16 + h - '0';
+        else if ((h | 0x20) >= 'a' && (h | 0x20) <= 'f') v = v * 16 + (h | 0x20) - 'a' + 10;
+        else break;
+      }
+      if (k == 2 && v) { c = (WCHAR)v; i += 2; }
+    }
+    *d++ = c;
+  }
+  *d = 0;
+  len = d - tmp;
+  if (len >= *pcchPath) {
+    *pcchPath = len + 1;
+    HeapFree(GetProcessHeap(), 0, tmp);
+    return E_POINTER;
+  }
+  memcpy(lpszPath, tmp, (len + 1) * sizeof(WCHAR));
+  *pcchPath = len;
+  HeapFree(GetProcessHeap(), 0, tmp);
   return S_OK;
 }
 

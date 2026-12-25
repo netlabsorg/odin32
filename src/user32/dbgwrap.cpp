@@ -67,8 +67,7 @@ BOOL    WIN32API SetShellWindow(DWORD x1);
 HRESULT WIN32API SetShellWindowEx (HWND hwndProgman,
                                    HWND hwndListView);
 
-BOOL WIN32API IsHungAppWindow(HWND  hwnd,
-                              ULONG ulDummy);
+BOOL WIN32API IsHungAppWindow(HWND  hwnd);
 
 BOOL WIN32API GetUserObjectInformationA(HANDLE  hObj,
                                         int     nIndex,
@@ -201,7 +200,7 @@ DEBUGWRAP20(GetUserObjectSecurity)
 
 
 DEBUGWRAP4(IsHungThread)
-DEBUGWRAP8(IsHungAppWindow)
+DEBUGWRAP4(IsHungAppWindow)
 DEBUGWRAP4(MessageBeep)
 
 

@@ -40,11 +40,34 @@ DEFAULT_DEBUG_CHANNEL(commdlg);
 
 #ifdef __WIN32OS2__
 /* Word 95 common-dialog trace V25: diagnostic only. */
+/* Word 95 test logs: only in WINWORD.EXE (other programs, e.g. MFC games with a
+   ToolbarWindow32, wrote WORD95_TEST.LOG and paid a class name lookup per message) */
+static int w95IsWord(void)
+{
+    static int v = -1;
+    if(v < 0) {
+        char p[260];
+        const char *n;
+        v = 0;
+        if(GetModuleFileNameA(NULL, p, sizeof(p))) {
+            n = strrchr(p, '\\');
+            if(!n) n = strrchr(p, '/');
+            v = lstrcmpiA(n ? n + 1 : p, "WINWORD.EXE") == 0 &&
+                GetModuleHandleA("MSO95.DLL") != 0; /* 324: Word 95 only, not Word 2000 */
+        }
+    }
+    return v;
+}
+static FILE *w95open(const char *name)
+{
+    return w95IsWord() ? fopen(name, "a") : NULL;
+}
+
 static void w95c_trace(const char *tag, const OPENFILENAMEA *ofn, long ret)
 {
     FILE *fp;
-    fp = fopen("Z:\\WORD95_COMDLG_V26.LOG", "a");
-    if (!fp) fp = fopen("C:\\ODIN95\\WORD95_COMDLG_V26.LOG", "a");
+    fp = w95open("Z:\\WORD95_COMDLG_V26.LOG");
+    if (!fp) fp = w95open("C:\\ODIN95\\WORD95_COMDLG_V26.LOG");
     if (!fp) return;
     fprintf(fp, "V26 %s ofn=%p result=%ld extended=%lu\n", tag, (const void *)ofn, ret,
             (unsigned long)CommDlgExtendedError());

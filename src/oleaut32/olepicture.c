@@ -66,6 +66,8 @@
 
 #include "wine/wingdi16.h"
 #include "cursoricon.h"
+extern void __stdcall OdinTraceStrExt(const char *tag, const char *str, unsigned long a, unsigned long b);
+#define OLE227(tag,a,b) OdinTraceStrExt("OLE227-" tag, "", (unsigned long)(a), (unsigned long)(b))
 
 #ifdef HAVE_LIBJPEG
 /* This is a hack, so jpeglib.h does not redefine INT32 and the like*/
@@ -875,7 +877,12 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
       FIXME("Failure while reading picture header (hr is %lx, nread is %ld).\n",hr,xread);
       return hr;
   }
-  if (header[1] > statstg.cbSize.QuadPart) {/* Incorrect header, assume none. */
+  OLE227("hdr",header[0],header[1]);
+  /* odin: a stream only has the 8 byte picture header if it starts with "lt\0\0"
+   * (as in Wine and Windows). Raw image data (BMP of an MSI Binary table) was
+   * taken for a header whenever bytes 4-7 were small, so the data was cut to
+   * that length and the magic number was read from uninitialized memory. */
+  if (header[0] != 0x0000746c || header[1] > statstg.cbSize.QuadPart) {/* Incorrect header, assume none. */
     xread = 8;
 #ifdef __WIN32OS2__
     // PF Can't understand problem here.. Using QuadPart causes all sorts of corruptions.
@@ -913,7 +920,12 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
     if (xread != header[1])
       FIXME("Could only read %ld of %ld bytes?\n",xread,header[1]);
   }
+  if (xread < 2) {
+    FIXME("Could not read the picture data (%ld bytes).\n",xread);
+    return E_FAIL;
+  }
   magic = xbuf[0] + (xbuf[1]<<8);
+  OLE227("magic",magic,xread);
   switch (magic) {
   case 0x4947: { /* GIF */
 #ifdef HAVE_LIBGIF
@@ -976,16 +988,16 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
     bmi->bmiHeader.biClrUsed		= 1 << gif->SColorResolution;
     bmi->bmiHeader.biClrImportant	= 0;
 
-    hdcref = GetDC(0);
+    OLE227("pre-getdc",0,0); hdcref = GetDC(0); OLE227("getdc",hdcref,0);
     This->desc.DUMMYUNIONNAME_DOT bmp.hbitmap=CreateDIBitmap(
 	    hdcref,
 	    &bmi->bmiHeader,
 	    CBM_INIT,
 	    bytes,
 	    bmi,
-	    DIB_PAL_COLORS
+	    DIB_RGB_COLORS /* odin: bmiColors is an RGBQUAD table, not palette indices */
     );
-    DeleteDC(hdcref);
+    OLE227("pre-deletedc",hdcref,0); DeleteDC(hdcref); OLE227("deletedc",0,0);
     This->desc.picType = PICTYPE_BITMAP;
     OLEPictureImpl_SetBitmap(This);
     DGifCloseFile(gif);
@@ -1076,7 +1088,7 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
     HeapFree(GetProcessHeap(),0,samprow);
     jpeg_finish_decompress(&jd);
     jpeg_destroy_decompress(&jd);
-    hdcref = GetDC(0);
+    OLE227("pre-getdc",0,0); hdcref = GetDC(0); OLE227("getdc",hdcref,0);
     This->desc.DUMMYUNIONNAME_DOT bmp.hbitmap=CreateDIBitmap(
 	    hdcref,
 	    &bmi,
@@ -1085,7 +1097,7 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
 	    (BITMAPINFO*)&bmi,
 	    DIB_RGB_COLORS
     );
-    DeleteDC(hdcref);
+    OLE227("pre-deletedc",hdcref,0); DeleteDC(hdcref); OLE227("deletedc",0,0);
     This->desc.picType = PICTYPE_BITMAP;
     OLEPictureImpl_SetBitmap(This);
     hr = S_OK;
@@ -1104,16 +1116,52 @@ static HRESULT WINAPI OLEPictureImpl_Load(IPersistStream* iface,IStream*pStm) {
     /* Does not matter whether this is a coreheader or not, we only use
      * components which are in both
      */
-    hdcref = GetDC(0);
-    This->desc.DUMMYUNIONNAME_DOT bmp.hbitmap = CreateDIBitmap(
+    /* patch 254 (diagnostic): header of the bitmap that crashes CreateDIBitmap */
+    OLE227("bmp-hdr1",bi->bmiHeader.biSize,bfh->bfOffBits);
+    OLE227("bmp-hdr2",bi->bmiHeader.biWidth,bi->bmiHeader.biHeight);
+    OLE227("bmp-hdr3",bi->bmiHeader.biBitCount,bi->bmiHeader.biCompression);
+    OLE227("bmp-hdr4",bi->bmiHeader.biSizeImage,bi->bmiHeader.biClrUsed);
+    OLE227("bmp-buf",xbuf,xread);
+    /* odin (patch 255): Odin's CreateDIBitmap crashes with a BITMAPV4/V5HEADER
+     * (WiX dialog bitmaps use biSize 124). Hand it a plain 40 byte
+     * BITMAPINFOHEADER followed by the color table / bit masks instead. */
+    {
+      BITMAPINFO *bi40 = NULL;
+      if (bi->bmiHeader.biSize > sizeof(BITMAPINFOHEADER))
+      {
+        DWORD nclr = bi->bmiHeader.biClrUsed;
+        DWORD extra;
+        BYTE *src = (BYTE*)bi + bi->bmiHeader.biSize;
+
+        if (!nclr && bi->bmiHeader.biBitCount <= 8)
+          nclr = 1 << bi->bmiHeader.biBitCount;
+        extra = nclr * sizeof(RGBQUAD);
+        if (bi->bmiHeader.biCompression == BI_BITFIELDS)
+          extra = 3 * sizeof(DWORD);   /* masks sit inside the V4/V5 header at offset 40 */
+        bi40 = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(BITMAPINFOHEADER) + extra);
+        if (bi40)
+        {
+          memcpy(&bi40->bmiHeader, &bi->bmiHeader, sizeof(BITMAPINFOHEADER));
+          bi40->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+          if (bi->bmiHeader.biCompression == BI_BITFIELDS)
+            memcpy((BYTE*)bi40 + sizeof(BITMAPINFOHEADER), (BYTE*)bi + sizeof(BITMAPINFOHEADER), extra);
+          else if (extra)
+            memcpy((BYTE*)bi40 + sizeof(BITMAPINFOHEADER), src, extra);
+          bi = bi40;
+        }
+      }
+      OLE227("pre-getdc",0,0); hdcref = GetDC(0); OLE227("getdc",hdcref,0);
+      This->desc.DUMMYUNIONNAME_DOT bmp.hbitmap = CreateDIBitmap(
 	hdcref,
 	&(bi->bmiHeader),
 	CBM_INIT,
 	xbuf+bfh->bfOffBits,
 	bi,
-	(bi->bmiHeader.biBitCount<=8)?DIB_PAL_COLORS:DIB_RGB_COLORS
-    );
-    DeleteDC(hdcref);
+	DIB_RGB_COLORS /* odin: a BMP file holds an RGBQUAD color table, not palette indices */
+      );
+      if (bi40) HeapFree(GetProcessHeap(), 0, bi40);
+    }
+    OLE227("pre-deletedc",hdcref,0); DeleteDC(hdcref); OLE227("deletedc",0,0);
     This->desc.picType = PICTYPE_BITMAP;
     OLEPictureImpl_SetBitmap(This);
     hr = S_OK;

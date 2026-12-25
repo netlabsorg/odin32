@@ -381,7 +381,7 @@ HANDLE OSLibWinCreatePointer(CURSORICONINFO *pInfo, char *pAndBits, BITMAP_W *pA
  HANDLE       hPointer;
  HBITMAP      hbmColor = 0, hbmMask = 0;
  BITMAPINFO2 *pBmpColor = 0, *pBmpMask = 0;
- int          masksize, colorsize, rgbsize, i;
+ int          masksize, colorsize, rgbsize, i, maskline, lineand, linexor;
  HPS          hps;
  char        *dest, *src, *pOS2XorBits = 0;
 
@@ -460,7 +460,11 @@ HANDLE OSLibWinCreatePointer(CURSORICONINFO *pInfo, char *pAndBits, BITMAP_W *pA
     //bird: Acroabat 5.1 + Printer dialog -> caused 1 byte reading too much from this buffer.
     //      At loss for the reason so I'm adding a safety catch of 256 extra bytes, I'm tired of this.
     //      (Prolem occured for bitmap: cPlanes=1 bmWidth=76 bmHeight=24 bmWidthBytes=10)
-    masksize = sizeof(BITMAPINFO2) + (pAndBmp->bmHeight * 2 * pAndBmp->bmWidthBytes) + (16 + 2) * sizeof(RGB2) + 256;
+    //Patch 658: scanlines of a PM bitmap are DWORD aligned, those of a Windows bitmap (pAndBits) WORD aligned. Makes a
+    //difference for widths like 16 or 48: the mask was skewed (black area around the 48x48 cursors of Chromium)
+    maskline = ((pAndBmp->bmWidth + 31) / 32) * 4;
+    lineand  = min(maskline, (int)pAndBmp->bmWidthBytes);
+    masksize = sizeof(BITMAPINFO2) + (pAndBmp->bmHeight * 2 * maskline) + (16 + 2) * sizeof(RGB2) + 256;
     pBmpMask = (BITMAPINFO2 *)calloc(masksize, 1);
     if(pBmpMask == NULL) {
         DebugInt3();
@@ -495,7 +499,10 @@ HANDLE OSLibWinCreatePointer(CURSORICONINFO *pInfo, char *pAndBits, BITMAP_W *pA
         //else converted bitmap (created by colorToMonoBitmap)
 
         dest = ((char *)&pBmpMask->argbColor[2]);
-        memcpy(dest, pOS2XorBits, pAndBmp->bmWidthBytes*pAndBmp->bmHeight);
+        linexor = (pXorBmp->bmBitsPixel == 1) ? (int)pXorBmp->bmWidthBytes : maskline;
+        for(i=0;i<min(pAndBmp->bmHeight, pXorBmp->bmHeight);i++) {
+            memcpy(dest + i*maskline, pOS2XorBits + i*linexor, min(maskline, linexor));
+        }
         free(pOS2XorBits);
         pOS2XorBits = NULL;
     }
@@ -503,10 +510,10 @@ HANDLE OSLibWinCreatePointer(CURSORICONINFO *pInfo, char *pAndBits, BITMAP_W *pA
 
     //copy And bits (must reverse scanlines because origin is top left instead of bottom left)
     src  = pAndBits;
-    dest = ((char *)&pBmpMask->argbColor[2]) + (pAndBmp->bmHeight * 2 - 1) * (pAndBmp->bmWidthBytes);
+    dest = ((char *)&pBmpMask->argbColor[2]) + (pAndBmp->bmHeight * 2 - 1) * maskline;
     for(i=0;i<pAndBmp->bmHeight;i++) {
-        memcpy(dest, src, pAndBmp->bmWidthBytes);
-        dest -= pAndBmp->bmWidthBytes;
+        memcpy(dest, src, lineand);
+        dest -= maskline;
         src  += pAndBmp->bmWidthBytes;
     }
     hbmMask = GpiCreateBitmap(hps, (BITMAPINFOHEADER2 *)pBmpMask, CBM_INIT,

@@ -408,6 +408,8 @@ static BOOL __attribute__((noinline)) IS3Bootstrap(char *exeName, char **pCmdlin
     // static: pe.exe is built without stack probes (__chkstk_ms), keep the frame small
     static char full[CCHMAXPATH], srcDir[CCHMAXPATH], arc[CCHMAXPATH], ins[CCHMAXPATH];
     static char tmpDir[CCHMAXPATH], dst[CCHMAXPATH], name[CCHMAXPATH], tmpName[CCHMAXPATH];
+    static char tmpBase[CCHMAXPATH];
+    BOOL   fIS5 = FALSE;
     FILESTATUS3    fs;
     unsigned char *data = NULL, *p, *end;
     PSZ    env = NULL;
@@ -472,8 +474,23 @@ static BOOL __attribute__((noinline)) IS3Bootstrap(char *exeName, char **pCmdlin
         strcpy(tmpDir, "C:\\");
     if (tmpDir[strlen(tmpDir) - 1] != '\\')
         strcat(tmpDir, "\\");
-    strcat(tmpDir, "_ISTMP0.DIR");
-    DosCreateDir((PSZ)tmpDir, NULL);            // may exist already
+    // InstallShield 5 (LAYOUT.BIN next to the script): its 16 bit SETUP.EXE puts
+    // the engine straight into %TEMP% and runs it with
+    //   -f<script> -z1 -cx -x<%TEMP%\>
+    // Without -x the engine takes its own directory as the source and looks
+    // there for LAYOUT.BIN (Acrobat 4: ends at once with exit code 4).
+    strcpy(dst, srcDir);
+    strcat(dst, "LAYOUT.BIN");
+    fIS5 = FileExists(dst);
+    if (fIS5)
+        strcpy(tmpBase, tmpDir);                // "C:\VAR\TEMP\"
+    if (fIS5)
+        tmpDir[strlen(tmpDir) - 1] = 0;         // engine directly in %TEMP%
+    else
+    {
+        strcat(tmpDir, "_ISTMP0.DIR");
+        DosCreateDir((PSZ)tmpDir, NULL);        // may exist already
+    }
 
     // header: magic, version, copyright, file count at 0x4E, entries at 0x52
     // entry: offset, packed size, size, 8 bytes date/attributes,
@@ -531,6 +548,31 @@ static BOOL __attribute__((noinline)) IS3Bootstrap(char *exeName, char **pCmdlin
     if (!acmeExe[0])
         goto done;
 
+    // InstallShield 5: the engine reads LAYOUT.BIN, _SETUP.DLL, _SYS1.CAB etc.
+    // from its own directory; the 16 bit SETUP.EXE copies all setup files
+    // there except the DATA*.CAB archives (Acrobat 4: exit code 4 otherwise)
+    if (fIS5)
+    {
+        static const char *is5Files[] = { "LAYOUT.BIN", "_SETUP.DLL", "OS.DAT", "LANG.DAT",
+                                          "_SYS1.CAB", "_SYS1.HDR", "_USER1.CAB", "_USER1.HDR",
+                                          "_ISDEL.EXE", "SETUP.INS", "SETUP.INI", "SETUP.LID",
+                                          "DATA.TAG", "SETUP.BMP" };
+        for (i = 0; i < sizeof(is5Files) / sizeof(is5Files[0]); i++)
+        {
+            strcpy(name, srcDir);
+            strcat(name, is5Files[i]);
+            if (!FileExists(name))
+                continue;
+            strcpy(dst, tmpDir);
+            strcat(dst, "\\");
+            strcat(dst, is5Files[i]);
+            ClearReadOnly(dst);
+            rc = DosCopy((PSZ)name, (PSZ)dst, DCPY_EXISTING);
+            DBG(("PE: IS5: copy %s -> %s rc=%d\n", name, dst, (int)rc));
+            ClearReadOnly(dst);
+        }
+    }
+
     // command line: -f<script> and our arguments
     strcpy(acmeCmd, "-f");
     if (*str_find_char(ins, ' '))
@@ -541,6 +583,20 @@ static BOOL __attribute__((noinline)) IS3Bootstrap(char *exeName, char **pCmdlin
     }
     else
         strcat(acmeCmd, ins);
+    if (fIS5 && strlen(acmeCmd) + strlen(tmpBase) + 20 < sizeof(acmeCmd))
+    {
+        strcat(acmeCmd, " -z1 -cx -x");
+        strcat(acmeCmd, tmpBase);
+        // -x1"<source directory\>": where the engine finds DATA1.HDR/.CAB
+        // (SETUP.EXE of Acrobat 4 builds exactly this; without it the copy
+        // step ends with error -132)
+        if (strlen(acmeCmd) + strlen(srcDir) + 8 < sizeof(acmeCmd))
+        {
+            strcat(acmeCmd, " -x1\"");
+            strcat(acmeCmd, srcDir);
+            strcat(acmeCmd, "\"");
+        }
+    }
     if (*pCmdline && **pCmdline && strlen(acmeCmd) + strlen(*pCmdline) + 2 < sizeof(acmeCmd))
     {
         strcat(acmeCmd, " ");
@@ -559,6 +615,104 @@ static BOOL __attribute__((noinline)) IS3Bootstrap(char *exeName, char **pCmdlin
 done:
     DosFreeMem(data);
     return fRet;
+}
+//******************************************************************************
+// A .msi file is not an executable: start Odin's native MSIEXEC.EXE (same
+// directory as PE.EXE) with "/i <msi> <rest>", like Windows does for the "open"
+// verb of .msi files (and .msp: "/p").
+// Returns TRUE if the file was handled (*pRc = exit code or error rc).
+//******************************************************************************
+static BOOL IsMsiExt(const char *name, int *pIsPatch)
+{
+    int len = strlen(name);
+    const char *e;
+
+    if (len < 5)
+        return FALSE;
+    e = name + len - 4;
+    if (e[0] != '.')
+        return FALSE;
+    if ((e[1] | 0x20) == 'm' && (e[2] | 0x20) == 's' && (e[3] | 0x20) == 'i')
+    {
+        *pIsPatch = 0;
+        return TRUE;
+    }
+    if ((e[1] | 0x20) == 'm' && (e[2] | 0x20) == 's' && (e[3] | 0x20) == 'p')
+    {
+        *pIsPatch = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL RunMsiExec(const char *msiFile, const char *rest, int fPatch,
+                       char *errMsg, int cbErr, ULONG *pRc)
+{
+    PTIB   ptib;
+    PPIB   ppib;
+    char   pgm[CCHMAXPATH];
+    char   full[CCHMAXPATH];
+    char   args[CCHMAXPATH * 2 + 512];
+    char   fail[CCHMAXPATH];
+    RESULTCODES res;
+    char  *p;
+    int    n;
+    APIRET rc;
+
+    /* full path of the msi file (the child may change directories) */
+    if (DosQueryPathInfo((PSZ)msiFile, FIL_QUERYFULLNAME, full, sizeof(full)) != NO_ERROR)
+        strcpy(full, msiFile);
+
+    /* MSIEXEC.EXE next to PE.EXE, else let DosExecPgm search the PATH */
+    strcpy(pgm, "msiexec.exe");
+    pgm[0] = 0;
+    if (DosGetInfoBlocks(&ptib, &ppib) == 0 &&
+        DosQueryModuleName(ppib->pib_hmte, sizeof(pgm), pgm) == 0)
+    {
+        p = pgm + strlen(pgm) - 1;
+        while (p >= pgm && *p != '\\' && *p != '/')
+            --p;
+        if (p >= pgm)
+        {
+            p[1] = 0;
+            strcat(pgm, "msiexec.exe");
+            FILESTATUS3 fs;
+            if (DosQueryPathInfo(pgm, FIL_STANDARD, &fs, sizeof(fs)) != NO_ERROR)
+                strcpy(pgm, "msiexec.exe");
+        }
+        else
+            strcpy(pgm, "msiexec.exe");
+    }
+    else
+        strcpy(pgm, "msiexec.exe");
+
+    /* argument block: program name \0 arguments \0 \0 */
+    n = 0;
+    strcpy(args, "msiexec.exe");
+    n = strlen(args) + 1;
+    strcpy(args + n, fPatch ? "/p \"" : "/i \"");
+    strcat(args + n, full);
+    strcat(args + n, "\"");
+    if (rest && *rest)
+    {
+        strcat(args + n, " ");
+        strcat(args + n, rest);
+    }
+    n += strlen(args + n) + 1;
+    args[n] = 0;
+
+    DBG(("PE: MSI: %s %s\n", pgm, args + strlen(args) + 1));
+
+    res.codeTerminate = 0;
+    res.codeResult = 0;
+    rc = DosExecPgm(fail, sizeof(fail), EXEC_SYNC, (PSZ)args, NULL, &res, (PSZ)pgm);
+    if (rc)
+    {
+        snprintf(errMsg, cbErr, "Can't start %s for %s (rc=%d)", pgm, msiFile, (int)rc);
+        return FALSE;
+    }
+    *pRc = res.codeResult;
+    return TRUE;
 }
 //******************************************************************************
 //******************************************************************************
@@ -682,6 +836,12 @@ int simple_main()
             {
                 strcpy(exeName, newExeName);
             }
+            /* patch 317: like Windows, also search PATH (pe msiexec.exe) */
+            else if(DosSearchPath( SEARCH_ENVIRONMENT | SEARCH_IGNORENETERRS
+                              , "PATH", exeName, newExeName, sizeof(newExeName)) == NO_ERROR)
+            {
+                strcpy(exeName, newExeName);
+            }
         }
 
         DBG(("PE: Win32 EXE:          '%s'\n", exeName));
@@ -698,6 +858,23 @@ int simple_main()
     {
         // No command line, show the usage message
         pszErrorMsg = INFO_BANNER;
+    }
+
+    // a .msi / .msp package: hand it to MSIEXEC.EXE
+    if (!pszErrorMsg)
+    {
+        int fPatch = 0;
+        if (IsMsiExt(exeName, &fPatch))
+        {
+            ULONG msiRc = 0;
+            szErrorMsg[0] = 0;
+            if (RunMsiExec(exeName, win32cmdline, fPatch, szErrorMsg, sizeof(szErrorMsg), &msiRc))
+            {
+                DBG(("PE: END (msiexec returned %d)\n", (int)msiRc));
+                return (int)msiRc;
+            }
+            pszErrorMsg = szErrorMsg;
+        }
     }
 
     // a 16 bit ACME setup bootstrapper? Do its work and run the 32 bit setup

@@ -247,11 +247,9 @@ MMRESULT DAudioWaveOut::reset()
     LPWAVEHDR tmpwavehdr;
 
     dprintf(("DAudioWaveOut::reset %s", (State == STATE_PLAYING) ? "playing" : "stopped"));
-    if(State != STATE_PLAYING)
-        return(MMSYSERR_HANDLEBUSY);
-
-    // Stop the playback.
-    sendIOCTL(DAUDIO_STOP, &cmd);
+    // Windows: resetting a stopped or paused device succeeds (see DartWaveOut::reset)
+    if(State == STATE_PLAYING || State == STATE_PAUSED)
+        sendIOCTL(DAUDIO_STOP, &cmd);
 
     wmutex.enter();
     while(wavehdr)
@@ -348,7 +346,11 @@ BOOL DAudioWaveOut::isDirectAudioAvailable()
     if(!fUseDirectAudio) return FALSE;
 
     if(!fTested) {
-        if(PROFILE_GetOdinIniInt(SECTION_WINMM, KEY_DIRECTAUDIO, 1) == 0) {
+        // default DART: the DirectAudio PDD path fails on current drivers
+        // (Monster Truck Madness: first waveOutWrite rc 1, then no WOM_DONE
+        // ever, so no sound at all). ODIN.INI [WINMM] DirectAudio=1 still
+        // selects it.
+        if(PROFILE_GetOdinIniInt(SECTION_WINMM, KEY_DIRECTAUDIO, 0) == 0) {
             fTested = TRUE;
             return FALSE;
         }

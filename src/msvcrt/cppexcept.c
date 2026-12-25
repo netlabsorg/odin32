@@ -50,11 +50,27 @@ static DWORD cxx_frame_handler( PEXCEPTION_RECORD rec, cxx_exception_frame* fram
                                 int nested_trylevel, CONTEXT86 *context );
 
 /* call a function with a given ebp */
+/* The handler is a funclet of the MSVC function that owns ebp: it may use
+ * ebx, esi and edi freely without saving them. Save them here, else our
+ * caller loses its own values (Paint Shop Pro 6 crashed in
+ * call_catch_block when ebx, its thread_data pointer, came back as 0). */
 inline static void *call_ebp_func( void *func, void *ebp )
 {
     void *ret;
-    __asm__ __volatile__ ("pushl %%ebp; movl %2,%%ebp; call *%%eax; popl %%ebp" \
-                          : "=a" (ret) : "0" (func), "g" (ebp) : "ecx", "edx", "memory" );
+    int dummy_ecx, dummy_edx;
+    __asm__ __volatile__ ("pushl %%ebp\n\t"
+                          "pushl %%ebx\n\t"
+                          "pushl %%esi\n\t"
+                          "pushl %%edi\n\t"
+                          "movl %%edx,%%ebp\n\t"
+                          "call *%%eax\n\t"
+                          "popl %%edi\n\t"
+                          "popl %%esi\n\t"
+                          "popl %%ebx\n\t"
+                          "popl %%ebp"
+                          : "=a" (ret), "=d" (dummy_edx), "=c" (dummy_ecx)
+                          : "0" (func), "1" (ebp)
+                          : "memory" );
     return ret;
 }
 
@@ -228,6 +244,30 @@ static void cxx_local_unwind( cxx_exception_frame* frame, cxx_function_descr *de
         trylevel = descr->unwind_table[trylevel].prev;
     }
     frame->trylevel = last_level;
+}
+
+/*********************************************************************
+ *		__CxxLongjmpUnwind (MSVCRT.@)
+ *
+ * Called by longjmp() for a jump buffer set up with _setjmp3 in a C++
+ * function (VC6 code, e.g. Acrobat 5 plug-ins): unwind the C++ objects of
+ * the frame down to the saved trylevel. The jump buffer is
+ * Ebp Ebx Edi Esi Esp Eip Registration TryLevel Cookie UnwindFunc
+ * UnwindData[6]; UnwindData[0] holds the function descriptor.
+ */
+VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);   /* kernel32 */
+
+void __stdcall MSVCRT___CxxLongjmpUnwind( const unsigned long *buf )
+{
+    {
+        static int cnt = 0;
+        if (cnt++ < 50) OdinTraceExt("CRT-cxxlongjmpunwind", buf[6], ((buf[7] & 0xFFFF) << 16) | (buf[10] & 0xFFFF));
+    }
+    cxx_exception_frame *frame = (cxx_exception_frame *)buf[6];
+    cxx_function_descr  *descr = (cxx_function_descr *)buf[10];
+
+    TRACE( "unwinding frame %p descr %p trylevel %ld\n", frame, descr, (long)buf[7] );
+    if (frame && descr) cxx_local_unwind( frame, descr, (int)buf[7] );
 }
 
 /* exception frame for nested exceptions in catch block */

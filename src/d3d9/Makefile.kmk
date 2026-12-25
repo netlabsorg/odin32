@@ -1,0 +1,21 @@
+## @file
+# D3D9 library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,d3d9)
+
+DLLS               += d3d9
+d3d9_TEMPLATE   = OdinSimpleDLL
+
+d3d9_SOURCES    = \
+    d3d9.cpp \
+    d3d9rsrc.orc \
+    d3d9.def
+
+d3d9_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

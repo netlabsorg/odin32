@@ -48,6 +48,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
 char MSVCRT_current_lc_all[MAX_LOCALE_LENGTH];
 LCID MSVCRT_current_lc_all_lcid;
 int MSVCRT_current_lc_all_cp;
+extern unsigned int MSVCRT___lc_codepage;        /* patch 647, mingw647.c */
 
 /* MT */
 #define LOCK_LOCALE   _mlock(_SETLOCALE_LOCK);
@@ -280,6 +281,7 @@ static void msvcrt_set_ctype(unsigned int codepage, LCID lcid)
 
     memset(MSVCRT_current_ctype, 0, sizeof(MSVCRT__ctype));
     MSVCRT_current_lc_all_cp = codepage;
+    MSVCRT___lc_codepage = codepage;
 
     /* Switch ctype macros to MBCS if needed */
     MSVCRT___mb_cur_max = cp.MaxCharSize;
@@ -356,6 +358,7 @@ char* MSVCRT_setlocale(int category, const char* locale)
     case MSVCRT_LC_CTYPE:
       /* Restore C locale ctype info */
       MSVCRT___mb_cur_max = 1;
+      MSVCRT___lc_codepage = 0;
       memcpy(MSVCRT_current_ctype, MSVCRT__ctype, sizeof(MSVCRT__ctype));
       memset(MSVCRT_mbctype, 0, sizeof(MSVCRT_mbctype));
       if (!lc_all) break;

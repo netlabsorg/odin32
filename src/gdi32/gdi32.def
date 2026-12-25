@@ -386,8 +386,29 @@ EXPORTS
 
     "_GdiCombineVisRgn@12"                                      @1218 NONAME
     "_GdiSetVisRgn@8"                                           @1219 NONAME
-    "_GdiCombineVisRgnClipRgn@12"                               @1220 NONAME
+    "_GdiCombineVisRgnClipRgn@12"                               @1220
 
-    "_GetPMQueueName@12"                                        @1221 NONAME
+    "_GetPMQueueName@12"                                        @1221
     GdiAlphaBlend              = "_GdiAlphaBlend@44"        @1222
     SetDCBrushColor                = "_SetDCBrushColor@8"  @1223
+    OdinGetRealizedPalette         = "_OdinGetRealizedPalette@4"  @1224
+    CreateFontPackage              = "_CreateFontPackage@68"      @1225
+    GetFontUnicodeRanges           = "_GetFontUnicodeRanges@8"    @1226
+    AddFontMemResourceEx           = "_AddFontMemResourceEx@16"   @1227
+    RemoveFontMemResourceEx        = "_RemoveFontMemResourceEx@4" @1228
+    GetTextExtentPointI            = "_GetTextExtentPointI@16"    @1229
+    ScriptItemize                  = "_ScriptItemize@28"          @1230
+    ScriptShape                    = "_ScriptShape@40"            @1231
+    ScriptFreeCache                = "_ScriptFreeCache@4"         @1232
+    AddFontResourceExW             = "_AddFontResourceExW@12"     @1233
+    RemoveFontResourceExW          = "_RemoveFontResourceExW@12"  @1234
+    GdiGradientFill                = "_GdiGradientFill@24"        @1235
+    GetLayout                        = "_GetLayout@4" @1236
+    SetLayout                        = "_SetLayout@8" @1237
+    GetDCBrushColor                  = "_GetDCBrushColor@4" @1238
+    GetDCPenColor                    = "_GetDCPenColor@4" @1239
+    SetDCPenColor                    = "_SetDCPenColor@8" @1240
+    GetCharWidthI                    = "_GetCharWidthI@20" @1241
+    GetCharABCWidthsI                = "_GetCharABCWidthsI@20" @1242
+    GetTextExtentExPointI            = "_GetTextExtentExPointI@28" @1243
+    ColorCorrectPalette              = "_ColorCorrectPalette@16" @1244

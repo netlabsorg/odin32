@@ -43,6 +43,7 @@
 #include <os2win.h>
 #include "odintrace.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <unicode.h>
@@ -184,6 +185,15 @@ static HMDeviceHandler*  _Optlink _HMDeviceFind(LPSTR pszDeviceName);
                                /* get next free handle from the handle table */
 static ULONG            _Optlink _HMHandleGetFree(void);
 
+// patch 538: with ODIN_XPROC=1 handle values from XVAL538 on are only given out
+// by other processes; an empty one is looked up in the shared mailbox
+#define XVAL538 0x3000
+extern "C" int  OdinXprocOn538(void);                          // kobjects.cpp
+extern "C" int  OdinXprocFetch538(ULONG value);                // kobjects.cpp
+extern "C" void OdinDirAdd538(ULONG value, ULONG userData);    // kobjects.cpp
+#define XEMPTY538(h) (INVALID_HANDLE_VALUE == TabWin32Handles[h].hmHandleData.hHMHandle && \
+                      ((h) < XVAL538 || !OdinXprocFetch538(h)))
+
                                        /* get handle table entry from handle */
 static ULONG            _Optlink _HMHandleQuery(HANDLE hHandle);
 
@@ -271,15 +281,16 @@ static VOID *_HMDeviceGetData (LPSTR pszDeviceName)
 static ULONG _HMHandleGetFree(void)
 {
   register ULONG ulLoop;
+  const ULONG max538 = OdinXprocOn538() ? XVAL538 : MAX_OS2_HMHANDLES;
 
   handleMutex.enter();
 
   //find next free handle; do not reuse handles until we have no choice
-  if(lastIndex >= MAX_OS2_HMHANDLES) {
+  if(lastIndex >= max538) {
         lastIndex = 1;
   }
 
-  for (ulLoop = lastIndex;ulLoop < MAX_OS2_HMHANDLES; ulLoop++)
+  for (ulLoop = lastIndex;ulLoop < max538; ulLoop++)
   {
                                                        /* free handle found ? */
     if (INVALID_HANDLE_VALUE == TabWin32Handles[ulLoop].hmHandleData.hHMHandle)
@@ -475,7 +486,7 @@ INLINE ULONG _HMHandleQuery(HANDLE hHandle)
     }
 
                                                    /* Oops, invalid handle ! */
-  if (INVALID_HANDLE_VALUE == TabWin32Handles[hHandle].hmHandleData.hHMHandle)
+  if (XEMPTY538(hHandle))
         return(INVALID_HANDLE_VALUE);       /* nope, ERROR_INVALID_HANDLE */
 
     return( hHandle);                       /* OK, we've got our handle index */
@@ -514,7 +525,7 @@ PHMHANDLE HMHandleQueryPtr(HANDLE hHandle)
             return(NULL);
         }
     }
-    if (INVALID_HANDLE_VALUE == TabWin32Handles[hHandle].hmHandleData.hHMHandle)
+    if (XEMPTY538(hHandle))
     {
         SetLastError(ERROR_INVALID_HANDLE);       /* set win32 error information */
         return(NULL);              /* nope, ERROR_INVALID_HANDLE */
@@ -1008,8 +1019,7 @@ DWORD  HMHandleValidate (ULONG hHandle)
             return(ERROR_INVALID_HANDLE);
     }
 
-    if (TabWin32Handles[hHandle].hmHandleData.hHMHandle == INVALID_HANDLE_VALUE)
-                                                                  /* valid ? */
+    if (XEMPTY538(hHandle))                                       /* valid ? */
         return(ERROR_INVALID_HANDLE);                  /* raise error condition */
 
     return(NO_ERROR);
@@ -1381,7 +1391,7 @@ BOOL HMDuplicateHandle(HANDLE  srcprocess,
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
-HANDLE HMCreateFile(LPCSTR lpFileName,
+static HANDLE sioCreate511(LPCSTR lpFileName,
                    DWORD  dwDesiredAccess,
                    DWORD  dwShareMode,
                    LPSECURITY_ATTRIBUTES lpSecurityAttributes,
@@ -1442,7 +1452,10 @@ HANDLE HMCreateFile(LPCSTR lpFileName,
     if(pDeviceHandler == HMGlobals.pHMOpen32) {
         /* PF When create flag is set we do not care about zero in desired access
               verified in Win2k */
-        if(dwDesiredAccess == 0 && dwCreationDisposition != CREATE_NEW) {
+        /* Patch 665: the same for CREATE_ALWAYS and for OPEN_ALWAYS if the file does not exist yet (setup of Office 2010
+              creates SetupTempKeyFile.tmp without any access to see whether another setup is running) */
+        if(dwDesiredAccess == 0 && dwCreationDisposition != CREATE_NEW && dwCreationDisposition != CREATE_ALWAYS &&
+           !(dwCreationDisposition == OPEN_ALWAYS && GetFileAttributesA(lpFileName) == (DWORD)-1)) {
              dprintf(("File information access!"));
              pDeviceHandler = HMGlobals.pHMInfoFile;
         }
@@ -1467,7 +1480,21 @@ HANDLE HMCreateFile(LPCSTR lpFileName,
   else
   {
     memset(&HMHandleTemp, 0, sizeof(HMHandleTemp));
-    HMHandleTemp.dwAccess   = dwDesiredAccess;
+    {
+      /* Win32 programs often ask for specific file rights instead of GENERIC_*
+         (Chromium: FILE_APPEND_DATA for LevelDB logs, GENERIC_READ|GENERIC_WRITE|DELETE).
+         The OS/2 open mode is derived from the GENERIC_* bits only, so add them;
+         an append-only handle gets an internal marker (bit 23, reserved in ACCESS_MASK):
+         every write of such a handle goes to the end of the file, like on Windows. */
+      DWORD acc = dwDesiredAccess;
+      if(acc & (0x80000000 | 0x20000000 | 0x10000000 | 0x0001 | 0x0020))  /* GENERIC_READ/EXECUTE/ALL, FILE_READ_DATA, FILE_EXECUTE */
+          acc |= 0x80000000;
+      if(acc & (0x40000000 | 0x10000000 | 0x0002 | 0x0004))              /* GENERIC_WRITE/ALL, FILE_WRITE_DATA, FILE_APPEND_DATA */
+          acc |= 0x40000000;
+      if((dwDesiredAccess & 0x0004) && !(dwDesiredAccess & (0x40000000 | 0x10000000 | 0x0002)))
+          acc |= 0x00800000;                                              /* append only */
+      HMHandleTemp.dwAccess = acc;
+    }
     HMHandleTemp.dwShare    = dwShareMode;
     HMHandleTemp.dwCreation = dwCreationDisposition;
     HMHandleTemp.dwFlags    = dwFlagsAndAttributes;
@@ -1486,6 +1513,7 @@ HANDLE HMCreateFile(LPCSTR lpFileName,
          &HMHandleTemp,
          sizeof(HMHANDLEDATA));
 
+  SetLastError(ERROR_SUCCESS);                    /* 616: only what the handler sets counts */
   rc = pDeviceHandler->CreateFile(lpFileName,     /* call the device handler */
                                   &HMHandleTemp,
                                   lpSecurityAttributes,
@@ -1510,6 +1538,9 @@ HANDLE HMCreateFile(LPCSTR lpFileName,
   }
   else
   {
+    /* 616: the file was there before (OPEN_ALWAYS, CREATE_ALWAYS) */
+    DWORD exists616 = (GetLastError() == ERROR_ALREADY_EXISTS) ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS;
+
     /* copy data fields that might have been modified by CreateFile */
     memcpy(&TabWin32Handles[iIndexNew].hmHandleData,
            &HMHandleTemp,
@@ -1520,7 +1551,7 @@ HANDLE HMCreateFile(LPCSTR lpFileName,
         HMSetHandleInformation(iIndexNew, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     }
 
-    SetLastError(ERROR_SUCCESS); //@@@PH 1999/10/27 rc5desg requires this?
+    SetLastError(exists616); //@@@PH 1999/10/27 rc5desg requires this?
   }
 
   return (HFILE)iIndexNew;                             /* return valid handle */
@@ -1580,6 +1611,15 @@ HFILE WIN32API OpenFile(LPCSTR lpFileName, OFSTRUCT* pOFStruct,
   dprintf(("KERNEL32: OpenFile(%s, %08xh, %08xh)\n",
            lpFileName, pOFStruct, fuMode));
 
+  // OF_REOPEN takes the name from the OFSTRUCT; programs then often pass
+  // NULL as name (Corel's viewer filters: OpenFile(NULL, &of, OF_REOPEN|OF_DELETE))
+  if((fuMode & OF_REOPEN) && pOFStruct)
+      lpFileName = (LPCSTR)pOFStruct->szPathName;
+  if(lpFileName == NULL || pOFStruct == NULL) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return (INVALID_HANDLE_VALUE);
+  }
+
   // name resolving
   CHAR szFilename[260];
   if (TRUE == HandleNamesResolveName((PSZ)lpFileName,
@@ -1598,6 +1638,7 @@ HFILE WIN32API OpenFile(LPCSTR lpFileName, OFSTRUCT* pOFStruct,
   else pDeviceHandler = _HMDeviceFind((LPSTR)lpFileName);          /* find device */
   if (NULL == pDeviceHandler)                  /* this name is unknown to us */
   {
+    OdinTrace("OpenFile-nodevice", lpFileName, fuMode, 0);
     SetLastError(ERROR_FILE_NOT_FOUND);
     return (INVALID_HANDLE_VALUE);                           /* signal error */
   }
@@ -1668,10 +1709,12 @@ HFILE WIN32API OpenFile(LPCSTR lpFileName, OFSTRUCT* pOFStruct,
   {
     FREEHANDLE(iIndexNew);
 //      TabWin32Handles[iIndexNew].hmHandleData.hHMHandle = INVALID_HANDLE_VALUE;
+      OdinTrace("OpenFile-FAIL", lpFileName, fuMode, pOFStruct->nErrCode);
       SetLastError(pOFStruct->nErrCode);
       return (INVALID_HANDLE_VALUE);                           /* signal error */
   }
   else {
+      OdinTrace("OpenFile", lpFileName, fuMode, iIndexNew);
       if(fuMode & (OF_DELETE|OF_EXIST)) {
           //file handle already closed
           FREEHANDLE(iIndexNew);
@@ -1846,7 +1889,9 @@ BOOL HMGetFileNameFromHandle(HANDLE hObject, LPSTR lpszFileName, DWORD cbFileNam
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
-BOOL HMCloseHandle(HANDLE hObject)
+extern "C" VOID WIN32API OdinIocpPortClosed385(HANDLE h);
+
+static BOOL sioClose511(HANDLE hObject)
 {
   int       iIndex;                           /* index into the handle table */
   BOOL      fResult;       /* result from the device handler's CloseHandle() */
@@ -1854,6 +1899,13 @@ BOOL HMCloseHandle(HANDLE hObject)
 
                                                           /* validate handle */
   iIndex = _HMHandleQuery(hObject);                         /* get the index */
+  if (-1 == iIndex && OdinXprocOn538() && (ULONG)hObject >= XVAL538 && (ULONG)hObject < MAX_OS2_HMHANDLES)
+  {
+    /* 540: stands for an object we could not hand over; Chromium insists on
+     * closing it and stops the process when that fails */
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+  }
   if (-1 == iIndex)                                               /* error ? */
   {
     //@@@PH it may occur someone closes e.g. a semaphore handle
@@ -1897,6 +1949,7 @@ BOOL HMCloseHandle(HANDLE hObject)
 
   if (fResult == TRUE)                   /* remove handle if close succeeded */
   {
+    OdinIocpPortClosed385(hObject);
     FREEHANDLE(iIndex);
 //    pHMHandle->hmHandleData.hHMHandle = INVALID_HANDLE_VALUE; /* mark handle as free */
     SetLastError(ERROR_SUCCESS); //@@@PH 1999/10/27 rc5desg requires this?
@@ -1918,7 +1971,7 @@ BOOL HMCloseHandle(HANDLE hObject)
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
-BOOL HMReadFile(HANDLE       hFile,
+static BOOL sioRead511(HANDLE       hFile,
                 LPVOID       lpBuffer,
                 DWORD        nNumberOfBytesToRead,
                 LPDWORD      lpNumberOfBytesRead,
@@ -1966,7 +2019,7 @@ BOOL HMReadFile(HANDLE       hFile,
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
-BOOL HMWriteFile(HANDLE       hFile,
+static BOOL sioWrite511(HANDLE       hFile,
                  LPCVOID      lpBuffer,
                  DWORD        nNumberOfBytesToWrite,
                  LPDWORD      lpNumberOfBytesWritten,
@@ -2146,7 +2199,7 @@ BOOL WIN32API GetFileInformationByHandle (HANDLE                     hFile,
  * Author    : Patrick Haller [Wed, 1999/06/17 20:44]
  *****************************************************************************/
 
-BOOL WIN32API SetEndOfFile (HANDLE hFile)
+static BOOL sioSetEof511(HANDLE hFile)
 {
     OdinTrace("SetEndOfFile", NULL, (DWORD)hFile, 0);
   int       iIndex;                           /* index into the handle table */
@@ -2289,6 +2342,7 @@ DWORD WIN32API GetFileSize (HANDLE hFile, PDWORD pSize)
 
   dwResult = pHMHandle->pDeviceHandler->GetFileSize(&pHMHandle->hmHandleData,
                                                     pSize);
+  OdinTrace("GetFileSize-res", NULL, dwResult, pSize ? *pSize : 0);
 
   return (dwResult);                                  /* deliver return code */
 }
@@ -2341,6 +2395,7 @@ DWORD WIN32API SetFilePointer (HANDLE hFile,
                                                        lDistanceToMove,
                                                        lpDistanceToMoveHigh,
                                                        dwMoveMethod);
+  OdinTrace("SetFilePointer-res", NULL, dwResult, (DWORD)lDistanceToMove);
 
   return (dwResult);                                  /* deliver return code */
 }
@@ -2434,7 +2489,7 @@ BOOL WIN32API LockFile (HANDLE        hFile,
  * Author    : Patrick Haller [Mon, 1998/06/15 08:00]
  *****************************************************************************/
 
-BOOL WIN32API LockFileEx(HANDLE        hFile,
+static BOOL stlLockEx514(HANDLE        hFile,
                   DWORD         dwFlags,
                   DWORD         dwReserved,
                   DWORD         nNumberOfBytesToLockLow,
@@ -2579,6 +2634,23 @@ BOOL WIN32API UnlockFileEx(HANDLE        hFile,
  * Author    : Patrick Haller [Wed, 1999/06/17 20:44]
  *****************************************************************************/
 
+extern "C" unsigned long long OdinStWaitBegin(unsigned long ms);                 /* hangdump.cpp (patch 314) */
+extern "C" void OdinStWaitEnd(unsigned long long t0, unsigned long ms, int kind, int timedOut);
+extern "C" int  OdinHrtWait(unsigned long ms, int (*poll)(void *), void *ctx);   /* patch 317 */
+typedef struct { HMDeviceHandler *dev; PHMHANDLEDATA data; DWORD ret; } HRTSINGLE;
+static int hrtPollSingle(void *p)
+{
+  HRTSINGLE *c = (HRTSINGLE *)p;
+  c->ret = c->dev->WaitForSingleObject(c->data, 0);
+  return c->ret != WAIT_TIMEOUT;
+}
+typedef struct { DWORD n; PHANDLE h; BOOL all; DWORD ret; } HRTMULTI;
+static int hrtPollMulti(void *p)
+{
+  HRTMULTI *c = (HRTMULTI *)p;
+  c->ret = O32_WaitForMultipleObjects(c->n, c->h, c->all, 0);
+  return c->ret != WAIT_TIMEOUT;
+}
 DWORD HMWaitForSingleObject(HANDLE hObject,
                             DWORD  dwTimeout)
 {
@@ -2621,9 +2693,11 @@ DWORD HMWaitForSingleObject(HANDLE hObject,
 //-> must active check in pmwindow.cpp if this is enabled again!
 //          teb->o.odin.fIgnoreMsgs = TRUE;
 
+          OdinTrace("WAIT282-begin", "", (DWORD)hObject, 0);
           while(TRUE) {
               dwResult = HMMsgWaitForMultipleObjects(1, &hObject, FALSE,
                                                      INFINITE, QS_ALLINPUT);
+              OdinTrace("WAIT282-wake", "", (DWORD)hObject, dwResult);
               if(dwResult == WAIT_OBJECT_0 + 1) {
                   MSG msg ;
 
@@ -2653,6 +2727,7 @@ DWORD HMWaitForSingleObject(HANDLE hObject,
        else {
           // maybe handles from CreateProcess() ...
           dwResult = O32_WaitForSingleObject(hObject, dwTimeout);
+          OdinTrace("WAIT282-o32", "", (DWORD)hObject, dwResult);
           return (dwResult);
        }
   }
@@ -2661,8 +2736,16 @@ DWORD HMWaitForSingleObject(HANDLE hObject,
   if (!pHMHandle || !pHMHandle->pDeviceHandler)
       return ERROR_SYS_INTERNAL;
 
-  dwResult = pHMHandle->pDeviceHandler->WaitForSingleObject(&pHMHandle->hmHandleData,
-                                                            dwTimeout);
+  {
+    unsigned long long t0 = OdinStWaitBegin(dwTimeout);
+    HRTSINGLE c = { pHMHandle->pDeviceHandler, &pHMHandle->hmHandleData, WAIT_TIMEOUT };
+    int hr = OdinHrtWait(dwTimeout, hrtPollSingle, &c);
+    if(hr >= 0) dwResult = hr ? c.ret : WAIT_TIMEOUT;
+    else
+    dwResult = pHMHandle->pDeviceHandler->WaitForSingleObject(&pHMHandle->hmHandleData,
+                                                              dwTimeout);
+    OdinStWaitEnd(t0, dwTimeout, 0, dwResult == WAIT_TIMEOUT);
+  }
 
   return (dwResult);                                  /* deliver return code */
 }
@@ -2721,7 +2804,7 @@ DWORD HMWaitForSingleObjectEx(HANDLE hObject,
  * Author    : Patrick Haller [Wed, 1999/06/17 20:44]
  *****************************************************************************/
 
-BOOL WIN32API FlushFileBuffers(HANDLE hFile)
+static BOOL sioFlush511(HANDLE hFile)
 {
     OdinTrace("FlushFileBuffers", NULL, (DWORD)hFile, 0);
   int       iIndex;                           /* index into the handle table */
@@ -3192,6 +3275,7 @@ BOOL WIN32API ReleaseSemaphore(HANDLE hEvent,
  * Author    : Patrick Haller [Wed, 1998/02/11 20:44]
  *****************************************************************************/
 
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
 HANDLE HMCreateFileMapping(HANDLE                hFile,
                            LPSECURITY_ATTRIBUTES lpFileMappingAttributes,
                            DWORD                 flProtect,
@@ -3245,6 +3329,7 @@ HANDLE HMCreateFileMapping(HANDLE                hFile,
   if(rc != NO_ERROR)     /* oops, creation failed within the device handler */
   {
       if(rc != ERROR_ALREADY_EXISTS) {
+          OdinEvent348("CFM392", rc, flProtect, (unsigned long)hFile);
           FREEHANDLE(iIndexNew);
 //          TabWin32Handles[iIndexNew].hmHandleData.hHMHandle = INVALID_HANDLE_VALUE;
           SetLastError(rc);          /* Hehe, OS/2 and NT are pretty compatible :) */
@@ -3443,10 +3528,18 @@ DWORD HMWaitForMultipleObjects (DWORD   cObjects,
   // OK, now forward to Open32.
   // @@@PH: Note this will fail on handles that do NOT belong to Open32
   //        but to i.e. the console subsystem!
-  rc = O32_WaitForMultipleObjects(cObjects,
-                                  pArrayOfHandles,
-                                  fWaitAll,
-                                  dwTimeout);
+  {
+    unsigned long long t0 = OdinStWaitBegin(dwTimeout);
+    HRTMULTI c = { cObjects, pArrayOfHandles, fWaitAll, WAIT_TIMEOUT };
+    int hr = OdinHrtWait(dwTimeout, hrtPollMulti, &c);
+    if(hr >= 0) rc = hr ? c.ret : WAIT_TIMEOUT;
+    else
+    rc = O32_WaitForMultipleObjects(cObjects,
+                                    pArrayOfHandles,
+                                    fWaitAll,
+                                    dwTimeout);
+    OdinStWaitEnd(t0, dwTimeout, 0, rc == WAIT_TIMEOUT);
+  }
 
   return (rc);                            // OK, done
 }
@@ -3799,3 +3892,415 @@ unsigned WIN32API HMQueryObjectType(HANDLE hObject)
 
 } // extern "C"
 
+
+/*****************************************************************************
+ * Patch 511: ODIN_SLOWIO=<logfile> times the calls on disk files. A call of
+ * 20 ms or more gets its own line, running totals are written every 10 s.
+ * Without the variable the wrappers only test one flag.
+ *****************************************************************************/
+extern "C" void OdinSlowIoWrite(const char *path, const char *line, unsigned long len);
+
+#define SIO_OPEN    0
+#define SIO_READ    1
+#define SIO_WRITE   2
+#define SIO_CLOSE   3
+#define SIO_SETEOF  4
+#define SIO_FLUSH   5
+#define SIO_OPS     6
+
+static const char   *sioName[SIO_OPS] = { "open", "read", "write", "close", "seteof", "flush" };
+static int           sioState = -1;             /* -1 not looked up, 0 off, 1 on */
+static char          sioPath[260];
+static DWORD         sioPerMs = 1;              /* timer ticks per millisecond */
+static volatile LONG sioLock = 0;
+static DWORD         sioCnt[SIO_OPS], sioTicks[SIO_OPS], sioMax[SIO_OPS], sioSlow[SIO_OPS];
+static DWORD         sioLast = 0;
+
+static DWORD sioNow(void)
+{
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return c.LowPart;
+}
+
+static int sioOn(void)
+{
+    if(sioState < 0) {
+        DWORD err = GetLastError();
+        const char *p = getenv("ODIN_SLOWIO");
+        LARGE_INTEGER f;
+        int on = 0;
+        if(p && *p && strlen(p) < sizeof(sioPath) &&
+           QueryPerformanceFrequency(&f) && f.LowPart >= 1000)
+        {
+            strcpy(sioPath, p);
+            sioPerMs = f.LowPart / 1000;
+            on = 1;
+        }
+        sioState = on;
+        SetLastError(err);
+    }
+    return sioState;
+}
+
+static void sioNote(int op, HANDLE h, DWORD size, DWORD start, const char *name)
+{
+    DWORD err   = GetLastError();               /* the caller must still see it */
+    DWORD ticks = sioNow() - start;
+    DWORD ms    = ticks / sioPerMs;
+    DWORD now;
+    char  line[640], file[260];
+    int   n, i, summary = 0;
+
+    if(op != SIO_OPEN && op != SIO_CLOSE && GetFileType(h) != FILE_TYPE_DISK) {
+        SetLastError(err);
+        return;
+    }
+    now = GetTickCount();
+    while(__sync_lock_test_and_set(&sioLock, 1)) Sleep(0);
+    sioCnt[op]++;
+    sioTicks[op] += ticks;
+    if(ms > sioMax[op]) sioMax[op] = ms;
+    if(ms >= 20) sioSlow[op]++;
+    if(now - sioLast >= 10000) { sioLast = now; summary = 1; }
+    __sync_lock_release(&sioLock);
+
+    if(ms >= 20) {
+        if(!name) {
+            file[0] = 0;
+            if(op != SIO_CLOSE) HMGetFileNameFromHandle(h, file, sizeof(file));
+            name = file;
+        }
+        n = sprintf(line, "%lu tid %lu %s %lu ms size %lu h %lx %.400s\r\n",
+                    (unsigned long)now, (unsigned long)GetCurrentThreadId(), sioName[op],
+                    (unsigned long)ms, (unsigned long)size, (unsigned long)h, name);
+        OdinSlowIoWrite(sioPath, line, n);
+    }
+    if(summary) {
+        for(i = 0; i < SIO_OPS; i++) {
+            n = sprintf(line, "%lu SUM %s calls %lu total %lu ms max %lu ms slow %lu\r\n",
+                        (unsigned long)now, sioName[i], (unsigned long)sioCnt[i],
+                        (unsigned long)(sioTicks[i] / sioPerMs),
+                        (unsigned long)sioMax[i], (unsigned long)sioSlow[i]);
+            OdinSlowIoWrite(sioPath, line, n);
+        }
+    }
+    SetLastError(err);
+}
+
+/* 514: the same calls for ODIN_STALL; handles of the cookie database apart */
+extern "C" unsigned long OdinStallBegin(void);
+extern "C" void OdinStallEnd(int cat, unsigned long start, unsigned long obj,
+                             unsigned long caller, unsigned long owner);
+
+#define STL_CK_MAX 16
+static volatile HANDLE stlCk[STL_CK_MAX];
+
+static int stlIsCk(HANDLE h)
+{
+    int i;
+    for(i = 0; i < STL_CK_MAX; i++)
+        if(stlCk[i] == h) return 1;
+    return 0;
+}
+
+/* categories as in hangdump.cpp: 2..8 ordinary files, 9..13 cookie database */
+static int stlCat(HANDLE h, int op)
+{
+    static const int ck[SIO_OPS] = { 9, 10, 11, 12, 12, 12 };
+    if(stlIsCk(h)) return ck[op];
+    if(op != SIO_CLOSE && op != SIO_OPEN && GetFileType(h) != FILE_TYPE_DISK) return -1;
+    return 2 + op;
+}
+
+static void stlFile(int op, HANDLE h, unsigned long start)
+{
+    DWORD err = GetLastError();
+    int cat = stlCat(h, op);
+    SetLastError(err);
+    if(cat >= 0) OdinStallEnd(cat, start, (unsigned long)h, 0, 0);
+}
+
+/* Patch 621 (log only): the browser threw its cache away at the second start without a word. Note
+ * what the thread that opened the index does next: files (last 4 letters, result, error), reads
+ * (offset, size, first word). 60 lines at most. */
+extern volatile unsigned long g_cacheTid621;
+static volatile LONG cacheN621 = 0;
+static BOOL cacheOn621(void)
+{
+    return g_cacheTid621 && g_cacheTid621 == GetCurrentThreadId() && cacheN621 < 60;
+}
+HANDLE HMCreateFile(LPCSTR lpFileName,
+                    DWORD  dwDesiredAccess,
+                    DWORD  dwShareMode,
+                    LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                    DWORD  dwCreationDisposition,
+                    DWORD  dwFlagsAndAttributes,
+                    HANDLE hTemplateFile)
+{
+    unsigned long st = OdinStallBegin();
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    HANDLE h = sioCreate511(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                            dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    if(cacheOn621() && lpFileName) {
+        DWORD err = GetLastError(), tail = 0;
+        int   len = strlen(lpFileName);
+        for(int i = (len > 4 ? len - 4 : 0); i < len; i++) tail = (tail << 8) | (unsigned char)lpFileName[i];
+        cacheN621++;
+        OdinEvent348("CACHEOPEN621", tail, (unsigned long)h, (dwCreationDisposition << 16) | (err & 0xFFFF));
+        SetLastError(err);
+    }
+    if(on) sioNote(SIO_OPEN, h, 0, t, lpFileName ? lpFileName : "");
+    if(st) {
+        int cat = SIO_OPEN + 2;
+        if(lpFileName && strstr(lpFileName, "Cookies")) {
+            cat = 9;
+            if(h != INVALID_HANDLE_VALUE) {
+                int i;
+                for(i = 0; i < STL_CK_MAX; i++)
+                    if(__sync_bool_compare_and_swap(&stlCk[i], (HANDLE)0, h)) break;
+            }
+        }
+        OdinStallEnd(cat, st, (unsigned long)h, 0, 0);
+    }
+    return h;
+}
+
+BOOL HMCloseHandle(HANDLE hObject)
+{
+    unsigned long st = OdinStallBegin();
+    int   ck = st ? stlIsCk(hObject) : 0;
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    BOOL  rc = sioClose511(hObject);
+    if(on) sioNote(SIO_CLOSE, hObject, 0, t, NULL);
+    if(st) {
+        if(ck) {
+            int i;
+            for(i = 0; i < STL_CK_MAX; i++)
+                __sync_bool_compare_and_swap(&stlCk[i], hObject, (HANDLE)0);
+        }
+        OdinStallEnd(ck ? 12 : SIO_CLOSE + 2, st, (unsigned long)hObject, 0, 0);
+    }
+    return rc;
+}
+
+BOOL HMReadFile(HANDLE       hFile,
+                LPVOID       lpBuffer,
+                DWORD        nNumberOfBytesToRead,
+                LPDWORD      lpNumberOfBytesRead,
+                LPOVERLAPPED lpOverlapped,
+                LPOVERLAPPED_COMPLETION_ROUTINE  lpCompletionRoutine)
+{
+    unsigned long st = OdinStallBegin();
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    BOOL  rc = sioRead511(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead,
+                          lpOverlapped, lpCompletionRoutine);
+    if(cacheOn621()) {
+        DWORD err = GetLastError();
+        cacheN621++;
+        OdinEvent348(rc ? "CACHEREAD621" : "CACHEREADERR621", lpOverlapped ? lpOverlapped->Offset : 0xFFFFFFFF,
+                     nNumberOfBytesToRead, rc && nNumberOfBytesToRead >= 4 ? *(unsigned long *)lpBuffer : err);
+        SetLastError(err);
+    }
+    if(on) sioNote(SIO_READ, hFile, nNumberOfBytesToRead, t, NULL);
+    if(st) stlFile(SIO_READ, hFile, st);
+    return rc;
+}
+
+BOOL HMWriteFile(HANDLE       hFile,
+                 LPCVOID      lpBuffer,
+                 DWORD        nNumberOfBytesToWrite,
+                 LPDWORD      lpNumberOfBytesWritten,
+                 LPOVERLAPPED lpOverlapped,
+                 LPOVERLAPPED_COMPLETION_ROUTINE  lpCompletionRoutine)
+{
+    unsigned long st = OdinStallBegin();
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    BOOL  rc = sioWrite511(hFile, lpBuffer, nNumberOfBytesToWrite, lpNumberOfBytesWritten,
+                           lpOverlapped, lpCompletionRoutine);
+    if(on) sioNote(SIO_WRITE, hFile, nNumberOfBytesToWrite, t, NULL);
+    if(st) stlFile(SIO_WRITE, hFile, st);
+    return rc;
+}
+
+BOOL WIN32API SetEndOfFile(HANDLE hFile)
+{
+    unsigned long st = OdinStallBegin();
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    BOOL  rc = sioSetEof511(hFile);
+    if(on) sioNote(SIO_SETEOF, hFile, 0, t, NULL);
+    if(st) stlFile(SIO_SETEOF, hFile, st);
+    return rc;
+}
+
+BOOL WIN32API FlushFileBuffers(HANDLE hFile)
+{
+    unsigned long st = OdinStallBegin();
+    int   on = sioOn();
+    DWORD t  = on ? sioNow() : 0;
+    BOOL  rc = sioFlush511(hFile);
+    if(on) sioNote(SIO_FLUSH, hFile, 0, t, NULL);
+    if(st) stlFile(SIO_FLUSH, hFile, st);
+    return rc;
+}
+
+BOOL WIN32API LockFileEx(HANDLE hFile, DWORD dwFlags, DWORD dwReserved,
+                         DWORD nLow, DWORD nHigh, LPOVERLAPPED lpOverlapped)
+{
+    unsigned long st = OdinStallBegin();
+    BOOL rc = stlLockEx514(hFile, dwFlags, dwReserved, nLow, nHigh, lpOverlapped);
+    if(st) {
+        DWORD err = GetLastError();
+        int cat = stlIsCk(hFile) ? 13 : 8;
+        SetLastError(err);
+        OdinStallEnd(cat, st, (unsigned long)hFile, 0, 0);
+    }
+    return rc;
+}
+
+/*****************************************************************************
+ * Patch 533: put a section handle into the table at the value the parent
+ * process used (inherited handle).
+ *****************************************************************************/
+extern "C" int HMInstallSection533(ULONG value, ULONG userData)
+{
+    if(value == 0 || value >= MAX_OS2_HMHANDLES) return 0;
+
+    handleMutex.enter();
+    if(TabWin32Handles[value].hmHandleData.hHMHandle != INVALID_HANDLE_VALUE) {
+        handleMutex.leave();
+        return 0;
+    }
+    memset(&TabWin32Handles[value].hmHandleData, 0, sizeof(TabWin32Handles[value].hmHandleData));
+    TabWin32Handles[value].hmHandleData.hHMHandle      = value;
+    TabWin32Handles[value].hmHandleData.hWin32Handle   = (HANDLE)value;
+    TabWin32Handles[value].hmHandleData.dwInternalType = HMTYPE_MEMMAP;
+    TabWin32Handles[value].hmHandleData.dwUserData     = userData;
+    TabWin32Handles[value].hmHandleData.dwAccess       = 0x000F001F;   /* FILE_MAP_ALL_ACCESS */
+    TabWin32Handles[value].pDeviceHandler              = HMGlobals.pHMFileMapping;
+    handleMutex.leave();
+    OdinDirAdd538(value, userData);
+    return 1;
+}
+
+/*****************************************************************************
+ * Patch 534: inherited Mojo pipe. The child has the same OS/2 file handle
+ * (DosExecPgm inheritance); only the Win32 handle has to be rebuilt.
+ *****************************************************************************/
+extern "C" LPVOID OdinMojoMarker534(void);          // hmnpipe.cpp
+extern "C" void   OdinDirAddPipe540(ULONG value, ULONG hpipe, ULONG flags);  // kobjects.cpp
+
+extern "C" int HMPipeInfo534(HANDLE h, ULONG *hfile, ULONG *flags, ULONG *access, ULONG *type)
+{
+    ULONG i = (ULONG)h;
+
+    if(i == 0 || i >= MAX_OS2_HMHANDLES) return 0;
+    if(TabWin32Handles[i].hmHandleData.hHMHandle == INVALID_HANDLE_VALUE) return 0;
+    if(TabWin32Handles[i].pDeviceHandler != HMGlobals.pHMNamedPipe) return 0;
+    *hfile  = (ULONG)TabWin32Handles[i].hmHandleData.hHMHandle;
+    *flags  = TabWin32Handles[i].hmHandleData.dwFlags;
+    *access = TabWin32Handles[i].hmHandleData.dwAccess;
+    *type   = TabWin32Handles[i].hmHandleData.dwInternalType;
+    return 1;
+}
+
+extern "C" int HMInstallPipe534(ULONG value, ULONG hfile, ULONG flags, ULONG access, ULONG type)
+{
+    if(value == 0 || value >= MAX_OS2_HMHANDLES) return 0;
+
+    handleMutex.enter();
+    if(TabWin32Handles[value].hmHandleData.hHMHandle != INVALID_HANDLE_VALUE) {
+        handleMutex.leave();
+        return 0;
+    }
+    memset(&TabWin32Handles[value].hmHandleData, 0, sizeof(TabWin32Handles[value].hmHandleData));
+    TabWin32Handles[value].hmHandleData.hHMHandle      = hfile;
+    TabWin32Handles[value].hmHandleData.hWin32Handle   = (HANDLE)value;
+    TabWin32Handles[value].hmHandleData.dwInternalType = type;
+    TabWin32Handles[value].hmHandleData.dwFlags        = flags;
+    TabWin32Handles[value].hmHandleData.dwAccess       = access;
+    TabWin32Handles[value].hmHandleData.lpHandlerData  = OdinMojoMarker534();
+    TabWin32Handles[value].pDeviceHandler              = HMGlobals.pHMNamedPipe;
+    handleMutex.leave();
+    OdinDirAddPipe540(value, hfile, flags);
+    return 1;
+}
+
+/* patch 538: a normal handle of this process for a section object; 0 = none free */
+extern "C" ULONG HMNewSection538(ULONG userData)
+{
+    ULONG i = _HMHandleGetFree();
+
+    if(i == (ULONG)-1) return 0;
+    TabWin32Handles[i].hmHandleData.dwInternalType = HMTYPE_MEMMAP;
+    TabWin32Handles[i].hmHandleData.dwUserData     = userData;
+    TabWin32Handles[i].hmHandleData.dwAccess       = 0x000F001F;
+    TabWin32Handles[i].pDeviceHandler              = HMGlobals.pHMFileMapping;
+    OdinDirAdd538(i, userData);
+    return i;
+}
+
+extern "C" int HMSlotUsed538(ULONG value)
+{
+    return TabWin32Handles[value].hmHandleData.hHMHandle != INVALID_HANDLE_VALUE;
+}
+
+/* patch 539: give the open object of handle 'from' the free handle value 'to' */
+extern "C" int HMMoveHandle539(ULONG from, ULONG to)
+{
+    int ok = 0;
+
+    if(from == 0 || from >= MAX_OS2_HMHANDLES || to == 0 || to >= MAX_OS2_HMHANDLES) return 0;
+    handleMutex.enter();
+    if(TabWin32Handles[from].hmHandleData.hHMHandle != INVALID_HANDLE_VALUE &&
+       TabWin32Handles[to].hmHandleData.hHMHandle == INVALID_HANDLE_VALUE)
+    {
+        ULONG os2 = (ULONG)TabWin32Handles[from].hmHandleData.hHMHandle;
+
+        TabWin32Handles[to].pDeviceHandler = TabWin32Handles[from].pDeviceHandler;
+        TabWin32Handles[to].hmHandleData   = TabWin32Handles[from].hmHandleData;
+        TabWin32Handles[to].hmHandleData.hWin32Handle = (HANDLE)to;
+        TabWin32Handles[to].hmHandleData.hHMHandle    = os2;
+        TabWin32Handles[from].hmHandleData.hHMHandle  = INVALID_HANDLE_VALUE;
+        ok = 1;
+    }
+    handleMutex.leave();
+    return ok;
+}
+
+/* patch 539: path and open mode of a disk file handle */
+extern "C" int HMFileInfo539(HANDLE h, char *path, ULONG cb, ULONG *access, ULONG *share, ULONG *flags)
+{
+    ULONG i = _HMHandleQuery(h);
+
+    if(i == (ULONG)-1 || TabWin32Handles[i].hmHandleData.dwInternalType == HMTYPE_MEMMAP ||
+       TabWin32Handles[i].hmHandleData.dwInternalType == HMTYPE_PIPE) return 0;
+    if(GetFileType(h) != FILE_TYPE_DISK) return 0;
+    path[0] = 0;
+    if(!HMGetFileNameFromHandle(h, path, cb) || !path[0]) return 0;
+    *access = TabWin32Handles[i].hmHandleData.dwAccess;
+    *share  = TabWin32Handles[i].hmHandleData.dwShare;
+    *flags  = TabWin32Handles[i].hmHandleData.dwFlags;
+    return 1;
+}
+
+/* patch 540: a normal handle of this process for a Mojo pipe; 0 = none free */
+extern "C" ULONG HMNewPipe540(ULONG hpipe, ULONG flags)
+{
+    ULONG i = _HMHandleGetFree();
+
+    if(i == (ULONG)-1) return 0;
+    TabWin32Handles[i].hmHandleData.hHMHandle      = hpipe;
+    TabWin32Handles[i].hmHandleData.dwInternalType = HMTYPE_PIPE;
+    TabWin32Handles[i].hmHandleData.dwFlags        = flags;
+    TabWin32Handles[i].hmHandleData.dwAccess       = GENERIC_READ | GENERIC_WRITE;
+    TabWin32Handles[i].hmHandleData.lpHandlerData  = OdinMojoMarker534();
+    TabWin32Handles[i].pDeviceHandler              = HMGlobals.pHMNamedPipe;
+    OdinDirAddPipe540(i, hpipe, flags);
+    return i;
+}

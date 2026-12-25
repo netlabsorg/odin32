@@ -262,34 +262,69 @@ static MSVCRT_wchar_t *wstrdupa(const char *str)
 static int __wine_main_argc = 0;
 static char **__wine_main_argv = NULL;
 static WCHAR **__wine_main_wargv = NULL;
-char *argv[255];
+/* Patch 689: split the command line like Microsoft's runtime. Before, it was cut at every blank, also inside
+ * of quotes ("C:\Program Files\..." became two arguments with the quotes left in, eclipse.exe -vm), and
+ * a command line of more than 254 characters was written behind the buffer.
+ *   2n backslashes before a quote: n backslashes, the quote starts or ends a quoted part
+ *   2n+1 backslashes before a quote: n backslashes and a quote as a character
+ *   two quotes inside a quoted part: a quote as a character
+ * The first argument, the program, knows no backslash rule. */
+static char **split_args689(const char *cmd, int *pargc)
+{
+    int    len = strlen(cmd), argc = 0, quoted = 0, n;
+    char **list = HeapAlloc(GetProcessHeap(), 0, (len / 2 + 3) * sizeof(char *) + len + 2);
+    char  *d;
+
+    *pargc = 0;
+    if(!list) return NULL;
+    d = (char *)(list + len / 2 + 3);
+
+    list[argc++] = d;                                   /* the program */
+    while(*cmd && (quoted || (*cmd != ' ' && *cmd != '\t'))) {
+        if(*cmd == '"') quoted = !quoted;
+        else *d++ = *cmd;
+        cmd++;
+    }
+    *d++ = 0;
+
+    for(;;) {
+        while(*cmd == ' ' || *cmd == '\t') cmd++;
+        if(!*cmd) break;
+        list[argc++] = d;
+        quoted = 0;
+        for(;;) {
+            for(n = 0; *cmd == '\\'; cmd++) n++;
+            if(*cmd == '"') {
+                int literal = n & 1;
+                for(n /= 2; n; n--) *d++ = '\\';
+                if(literal) *d++ = '"';
+                else {
+                    if(quoted && cmd[1] == '"') { *d++ = '"'; cmd++; }
+                    else quoted = !quoted;
+                }
+                cmd++;
+                continue;
+            }
+            for(; n; n--) *d++ = '\\';
+            if(!*cmd || (!quoted && (*cmd == ' ' || *cmd == '\t'))) break;
+            *d++ = *cmd++;
+        }
+        *d++ = 0;
+    }
+    list[argc] = NULL;
+    *pargc = argc;
+    return list;
+}
 
 static void set_library_argv( char **incargv)
 {
     int argc = 0;
     WCHAR *p;
     WCHAR **wargv;
-    char *token2 = NULL;
     DWORD total = 0;
+    char **argv = split_args689(incargv[0], &argc);
 
-    char argvbuf[255];
-
-    strcpy(argvbuf,incargv[0]);
-
-    if (argvbuf[0] == '\"')
-     token2 = strtok(argvbuf, "\"");
-    else
-     token2 = strtok(argvbuf, " ");
-
-    if (token2)
-    do
-    {
-      argv[argc] = HeapAlloc( GetProcessHeap(), 0, strlen(token2)+1);
-      strcpy(argv[argc++],token2);
-    }
-    while (token2 = strtok(NULL, " "));
-
-    argv[argc] = NULL;
+    if (!argv) return;
     for (argc = 0; argv[argc]; argc++)
         total += MultiByteToWideChar( CP_ACP, 0, argv[argc], -1, NULL, 0 );
 

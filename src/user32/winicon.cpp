@@ -58,6 +58,7 @@
 
 #define DBG_LOCALLOG    DBG_winicon
 #include "dbglocal.h"
+extern "C" VOID WIN32API OdinTraceExt(const char *tag, DWORD a, DWORD b);
 
 
 /**********************************************************************
@@ -90,6 +91,15 @@ static HGLOBAL CURSORICON_CreateFromResource( HINSTANCE hInstance, DWORD dwResGr
                                               UINT cbSize, BOOL bIcon, DWORD dwVersion, INT width, INT height, UINT loadflags );
 static HGLOBAL CURSORICON_CreateFromResourceImpl( HINSTANCE hInstance, DWORD dwResGroupId, HGLOBAL hObj, LPBYTE bits,
                                               UINT cbSize, BOOL bIcon, DWORD dwVersion, INT width, INT height, UINT loadflags );
+
+/* Patch 714: bytes per row of the AND mask in an icon resource. The rows are filled up to 4 bytes, CreateBitmap wants 2.
+ * It makes a difference for widths like 48 (8 and 6 bytes): the mask was read shifted, black stripes in the icon.
+ * 0: the data is shorter than that, the caller goes by the old rules. */
+static int MaskWidth714(int width, int height, int bytes)
+{
+    int w = ((width + 31) / 32) * 4;
+    return bytes >= w * height ? w : 0;
+}
 static HGLOBAL CURSORICON_Copy( HGLOBAL handle );
 static CURSORICONDIRENTRY *CURSORICON_FindBestIcon( CURSORICONDIR *dir, int width,
                                                     int height, int colors );
@@ -148,6 +158,65 @@ HICON WIN32API CreateIconFromResourceEx(LPBYTE bits, UINT cbSize,
 {
     dprintf(("USER32:  CreateIconFromResourceEx %X %d %d %X %d %d %X,", bits, cbSize, bIcon, dwVersion, width, height, cFlag));
     return CURSORICON_CreateFromResource(0, -1, 0, bits, cbSize, bIcon, dwVersion, width, height, cFlag );
+}
+/***********************************************************************
+ * Patch 656: a 32 bpp cursor carries its transparency in the alpha channel, Windows ignores the AND mask then.
+ * Chromium passes a mask with random contents (custom cursors of web pages, e.g. the hand of Google Maps).
+ *
+ * color: 32 bpp, bottom-up, gets the alpha values; mask: 1 bpp, top-down, is made from them.
+ * Returns the colors for the PM pointer (malloc) or NULL if there is no alpha channel.
+ *
+ * Patch 657: GetDIBits returns the alpha values of Chromium's cursors now, the DIB section is only used if it has any.
+ */
+static char *AlphaToMask656(HBITMAP hbmColor, unsigned char *color, int w, int h, unsigned char *mask, int maskWidth)
+{
+    DIBSECTION ds;
+    unsigned char *out, *bits = NULL;
+    int  i, x, y, n = w * h, nSame = 0, nFlipped = 0, nBits = 0, nColor = 0, rc;
+    BOOL fSame, fFlipped;
+
+    /* PM's bitmap need not keep the 4th byte, the memory of a DIB section does. Its rows can be in either order */
+    memset(&ds, 0, sizeof(ds));
+    rc = GetObjectA(hbmColor, sizeof(ds), &ds);
+    if(rc == sizeof(ds) && ds.dsBm.bmBitsPixel == 32 &&
+       ds.dsBm.bmWidth == w && ds.dsBm.bmHeight == h && ds.dsBm.bmWidthBytes == w * 4)
+        bits = (unsigned char *)ds.dsBm.bmBits;
+    for(i=0;i<n;i++) if(color[i*4 + 3]) nColor++;
+    if(bits)
+    {
+        for(y=0;y<h;y++) {
+            for(x=0;x<w;x++) {
+                unsigned char *c = color + (y*w + x)*4;
+                if(memcmp(c, bits + (y*w + x)*4, 3))       nSame++;
+                if(memcmp(c, bits + ((h-1-y)*w + x)*4, 3)) nFlipped++;
+                if(bits[(y*w + x)*4 + 3]) nBits++;
+            }
+        }
+        fSame    = (nSame == 0);        /* differences */
+        fFlipped = (nFlipped == 0);
+        if(nBits && (fSame || fFlipped)) {
+            for(y=0;y<h;y++) {
+                for(x=0;x<w;x++) color[(y*w + x)*4 + 3] = bits[((fSame ? y : h-1-y)*w + x)*4 + 3];
+            }
+        }
+    }
+    if(!nColor && !(nBits && (nSame == 0 || nFlipped == 0))) return NULL;
+
+    out = (unsigned char *)malloc(n * 4);
+    if(!out) return NULL;
+    memset(mask, 0, h * maskWidth);
+    for(y=0;y<h;y++) {
+        for(x=0;x<w;x++) {
+            unsigned char *c = color + (y*w + x)*4, *d = out + (y*w + x)*4;
+            if(c[3] < 128) {
+                d[0] = d[1] = d[2] = 0;
+                mask[(h-1-y)*maskWidth + x/8] |= (0x80 >> (x & 7));
+            }
+            else memcpy(d, c, 3);
+            d[3] = 0;
+        }
+    }
+    return (char *)out;
 }
 /**********************************************************************
  *          CreateIconIndirect      (USER32.78)
@@ -266,7 +335,18 @@ HICON WINAPI CreateIconIndirect(ICONINFO *iconinfo)
         }
 
 #ifdef __WIN32OS2__
-        info->hColorBmp = OSLibWinCreatePointer(info, (char*)(info + 1), (LPBITMAP_W)&bmpAnd, (char*)(info + 1) + sizeAnd, (LPBITMAP_W)&bmpXor, iconinfo->fIcon == FALSE);
+        char *pAlpha656 = NULL;
+        if(!iconinfo->fIcon && iconinfo->hbmColor && bmpXor.bmBitsPixel == 32 && bmpXor.bmWidthBytes == bmpXor.bmWidth * 4 &&
+           bmpAnd.bmBitsPixel == 1 && bmpAnd.bmWidth == bmpXor.bmWidth && bmpAnd.bmHeight == bmpXor.bmHeight)
+        {
+            pAlpha656 = AlphaToMask656(iconinfo->hbmColor, (unsigned char *)(info + 1) + sizeAnd, bmpXor.bmWidth, bmpXor.bmHeight,
+                                       (unsigned char *)(info + 1), bmpAnd.bmWidthBytes);
+            OdinTraceExt("CUR656-alpha", (bmpXor.bmWidth << 16) | bmpXor.bmHeight, pAlpha656 != NULL);
+        }
+        info->hColorBmp = OSLibWinCreatePointer(info, (char*)(info + 1), (LPBITMAP_W)&bmpAnd,
+                                                pAlpha656 ? pAlpha656 : (char*)(info + 1) + sizeAnd,
+                                                (LPBITMAP_W)&bmpXor, iconinfo->fIcon == FALSE);
+        if(pAlpha656) free(pAlpha656);
 #endif
         GlobalUnlock(hObj);
 
@@ -327,17 +407,30 @@ BOOL WINAPI GetIconInfo(HICON hIcon, ICONINFO *iconinfo)
     char            *pAlphaColor = NULL, *pAlphaMask = NULL;
 
     dprintf(("GetIconInfo %x %x", hIcon, iconinfo));
+    static int nIITrace = 0;
+    HICON hIconOrg = hIcon;
 
 #ifdef __WIN32OS2__
     hIcon = ObjQueryHandleData(hIcon, HNDL_CURSORICON);
     if(hIcon == -1) {
         dprintf(("ERROR: Invalid cursor/icon!"));
+        OdinTraceExt("USR-iconinfo-badhandle", (DWORD)hIconOrg, 0);
         return 0;
     }
 #endif
     ciconinfo = (CURSORICONINFO *)GlobalLock((HGLOBAL)hIcon);
-    if (!ciconinfo)
+    if (!ciconinfo) {
+        OdinTraceExt("USR-iconinfo-nolock", (DWORD)hIconOrg, (DWORD)hIcon);
+        //callers that ignore the result must not use stale bitmap handles
+        if(iconinfo) memset(iconinfo, 0, sizeof(ICONINFO));
+        SetLastError(ERROR_INVALID_CURSOR_HANDLE);
         return FALSE;
+    }
+    if(nIITrace < 200) {
+        nIITrace++;
+        OdinTraceExt("USR-iconinfo", (DWORD)hIconOrg,
+                     (ciconinfo->nWidth << 16) | (ciconinfo->nHeight << 8) | ciconinfo->bBitsPerPixel);
+    }
 
     if((ciconinfo->ptHotSpot.x == ICON_HOTSPOT) &&
        (ciconinfo->ptHotSpot.y == ICON_HOTSPOT))
@@ -500,6 +593,26 @@ HCURSOR WIN32API GetCursor(void)
        hActiveCursorPM = hActiveCursor = 0;
     }
     return hActiveCursor;
+}
+//******************************************************************************
+//GetCursorInfo (Win98/NT5): state, handle and position of the global cursor.
+//Returns the arrow cursor when the application has not set one, so callers
+//that read the cursor image (Chromium tooltips) always get a valid handle.
+//******************************************************************************
+typedef struct { DWORD cbSize; DWORD flags; HCURSOR hCursor; POINT ptScreenPos; } ODIN_CURSORINFO;
+
+BOOL WIN32API GetCursorInfo(ODIN_CURSORINFO *pci)
+{
+    if(!pci || pci->cbSize < sizeof(ODIN_CURSORINFO)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    HCURSOR hCur = GetCursor();
+    if(!hCur) hCur = LoadCursorA(0, (LPCSTR)32512); //IDC_ARROW
+    pci->flags   = 1;   //CURSOR_SHOWING
+    pci->hCursor = hCur;
+    GetCursorPos(&pci->ptScreenPos);
+    return TRUE;
 }
 //******************************************************************************
 //******************************************************************************
@@ -1126,11 +1239,9 @@ static HGLOBAL CURSORICON_CreateFromResourceImpl( HINSTANCE hInstance, DWORD dwR
             {
                 if(bIcon)
                 {
-                    //a 32 bpp source is scaled into a 24 bpp bitmap; the compatible
-                    //bitmap of the memory DC has only 4 bits per pixel
-                    if(bmi->bmiHeader.biBitCount == 32) {
-                        hXorBits = CreateBitmap(width, height, 1, 24, NULL);
-                    }
+                    //always scaled into a 24 bpp bitmap; the compatible bitmap of the memory DC
+                    //had only 4 bits per pixel and is monochrome since patch 654, as on Windows
+                    hXorBits = CreateBitmap(width, height, 1, 24, NULL);
                     if(!hXorBits) {
                         hXorBits = CreateCompatibleBitmap(hdc, width, height);
                     }
@@ -1234,6 +1345,17 @@ static HGLOBAL CURSORICON_CreateFromResourceImpl( HINSTANCE hInstance, DWORD dwR
 
                             newpix += ((pInfo->bmiHeader.biHeight-1)*linewidth);
 
+                            int dibwidth = MaskWidth714(pInfo->bmiHeader.biWidth, pInfo->bmiHeader.biHeight, cbSize - size - colorsize);
+
+                            if(dibwidth > linewidth)
+                            {
+                                for(int i=0;i<pInfo->bmiHeader.biHeight;i++) {
+                                    memcpy(newpix, xbits, linewidth);
+                                    newpix -= linewidth;
+                                    xbits  += dibwidth;
+                                }
+                            }
+                            else
                             if(cbSize - size - colorsize - bwsize == bwsize)
                             {//this means an AND and XOR mask is present (interleaved; and/xor)
                                 for(int i=0;i<pInfo->bmiHeader.biHeight;i++) {
@@ -1298,6 +1420,17 @@ static HGLOBAL CURSORICON_CreateFromResourceImpl( HINSTANCE hInstance, DWORD dwR
 
                     newpix += ((height-1)*linewidth);
 
+                    int dibwidth = MaskWidth714(width, height, cbSize - size - colorsize);
+
+                    if(dibwidth > linewidth)
+                    {
+                        for(int i=0;i<height;i++) {
+                            memcpy(newpix, xbits, linewidth);
+                            newpix -= linewidth;
+                            xbits  += dibwidth;
+                        }
+                    }
+                    else
                     if(cbSize - size - colorsize - bwsize == bwsize)
                     {//this means an AND and XOR mask is present (interleaved; and/xor)
                         for(int i=0;i<height;i++) {

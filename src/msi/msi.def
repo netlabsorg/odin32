@@ -1,0 +1,292 @@
+LIBRARY MSI INITINSTANCE TERMINSTANCE
+DESCRIPTION 'Odin MSI.DLL (Windows Installer, port of Wine 1.0)'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+    MsiAdvertiseProductA                     = "_MsiAdvertiseProductA@16"  @5
+    MsiAdvertiseProductW                     = "_MsiAdvertiseProductW@16"  @6
+    MsiCloseAllHandles                       = "_MsiCloseAllHandles@0"  @7
+    MsiCloseHandle                           = "_MsiCloseHandle@4"  @8
+    MsiCollectUserInfoA                      = "_MsiCollectUserInfoA@4"  @9
+    MsiCollectUserInfoW                      = "_MsiCollectUserInfoW@4"  @10
+    MsiConfigureFeatureA                     = "_MsiConfigureFeatureA@12"  @11
+; MsiConfigureFeatureFromDescriptorA       stub in Wine 1.0  @12
+; MsiConfigureFeatureFromDescriptorW       stub in Wine 1.0  @13
+    MsiConfigureFeatureW                     = "_MsiConfigureFeatureW@12"  @14
+    MsiConfigureProductA                     = "_MsiConfigureProductA@12"  @15
+    MsiConfigureProductW                     = "_MsiConfigureProductW@12"  @16
+    MsiCreateRecord                          = "_MsiCreateRecord@4"  @17
+    MsiDatabaseApplyTransformA               = "_MsiDatabaseApplyTransformA@12"  @18
+    MsiDatabaseApplyTransformW               = "_MsiDatabaseApplyTransformW@12"  @19
+    MsiDatabaseCommit                        = "_MsiDatabaseCommit@4"  @20
+    MsiDatabaseExportA                       = "_MsiDatabaseExportA@16"  @21
+    MsiDatabaseExportW                       = "_MsiDatabaseExportW@16"  @22
+    MsiDatabaseGenerateTransformA            = "_MsiDatabaseGenerateTransformA@20"  @23
+    MsiDatabaseGenerateTransformW            = "_MsiDatabaseGenerateTransformW@20"  @24
+    MsiDatabaseGetPrimaryKeysA               = "_MsiDatabaseGetPrimaryKeysA@12"  @25
+    MsiDatabaseGetPrimaryKeysW               = "_MsiDatabaseGetPrimaryKeysW@12"  @26
+    MsiDatabaseImportA                       = "_MsiDatabaseImportA@12"  @27
+    MsiDatabaseImportW                       = "_MsiDatabaseImportW@12"  @28
+; MsiDatabaseMergeA                        stub in Wine 1.0  @29
+; MsiDatabaseMergeW                        stub in Wine 1.0  @30
+    MsiDatabaseOpenViewA                     = "_MsiDatabaseOpenViewA@12"  @31
+    MsiDatabaseOpenViewW                     = "_MsiDatabaseOpenViewW@12"  @32
+    MsiDoActionA                             = "_MsiDoActionA@8"  @33
+    MsiDoActionW                             = "_MsiDoActionW@8"  @34
+    MsiEnableUIPreview                       = "_MsiEnableUIPreview@8"  @35
+    MsiEnumClientsA                          = "_MsiEnumClientsA@12"  @36
+    MsiEnumClientsW                          = "_MsiEnumClientsW@12"  @37
+    MsiEnumComponentQualifiersA              = "_MsiEnumComponentQualifiersA@24"  @38
+    MsiEnumComponentQualifiersW              = "_MsiEnumComponentQualifiersW@24"  @39
+    MsiEnumComponentsA                       = "_MsiEnumComponentsA@8"  @40
+    MsiEnumComponentsW                       = "_MsiEnumComponentsW@8"  @41
+    MsiEnumFeaturesA                         = "_MsiEnumFeaturesA@16"  @42
+    MsiEnumFeaturesW                         = "_MsiEnumFeaturesW@16"  @43
+    MsiEnumProductsA                         = "_MsiEnumProductsA@8"  @44
+    MsiEnumProductsW                         = "_MsiEnumProductsW@8"  @45
+    MsiEvaluateConditionA                    = "_MsiEvaluateConditionA@8"  @46
+    MsiEvaluateConditionW                    = "_MsiEvaluateConditionW@8"  @47
+    MsiGetLastErrorRecord                    = "_MsiGetLastErrorRecord@0"  @48
+    MsiGetActiveDatabase                     = "_MsiGetActiveDatabase@4"  @49
+    MsiGetComponentStateA                    = "_MsiGetComponentStateA@16"  @50
+    MsiGetComponentStateW                    = "_MsiGetComponentStateW@16"  @51
+    MsiGetDatabaseState                      = "_MsiGetDatabaseState@4"  @52
+    MsiGetFeatureCostA                       = "_MsiGetFeatureCostA@20"  @53
+    MsiGetFeatureCostW                       = "_MsiGetFeatureCostW@20"  @54
+; MsiGetFeatureInfoA                       stub in Wine 1.0  @55
+; MsiGetFeatureInfoW                       stub in Wine 1.0  @56
+    MsiGetFeatureStateA                      = "_MsiGetFeatureStateA@16"  @57
+    MsiGetFeatureStateW                      = "_MsiGetFeatureStateW@16"  @58
+    MsiGetFeatureUsageA                      = "_MsiGetFeatureUsageA@16"  @59
+    MsiGetFeatureUsageW                      = "_MsiGetFeatureUsageW@16"  @60
+    MsiGetFeatureValidStatesA                = "_MsiGetFeatureValidStatesA@12"  @61
+    MsiGetFeatureValidStatesW                = "_MsiGetFeatureValidStatesW@12"  @62
+    MsiGetLanguage                           = "_MsiGetLanguage@4"  @63
+    MsiGetMode                               = "_MsiGetMode@8"  @64
+    MsiGetProductCodeA                       = "_MsiGetProductCodeA@8"  @65
+    MsiGetProductCodeW                       = "_MsiGetProductCodeW@8"  @66
+    MsiGetProductInfoA                       = "_MsiGetProductInfoA@16"  @67
+; MsiGetProductInfoFromScriptA             stub in Wine 1.0  @68
+; MsiGetProductInfoFromScriptW             stub in Wine 1.0  @69
+    MsiGetProductInfoW                       = "_MsiGetProductInfoW@16"  @70
+    MsiGetProductPropertyA                   = "_MsiGetProductPropertyA@16"  @71
+    MsiGetProductPropertyW                   = "_MsiGetProductPropertyW@16"  @72
+    MsiGetPropertyA                          = "_MsiGetPropertyA@16"  @73
+    MsiGetPropertyW                          = "_MsiGetPropertyW@16"  @74
+    MsiGetSourcePathA                        = "_MsiGetSourcePathA@16"  @75
+    MsiGetSourcePathW                        = "_MsiGetSourcePathW@16"  @76
+    MsiGetSummaryInformationA                = "_MsiGetSummaryInformationA@16"  @77
+    MsiGetSummaryInformationW                = "_MsiGetSummaryInformationW@16"  @78
+    MsiGetTargetPathA                        = "_MsiGetTargetPathA@16"  @79
+    MsiGetTargetPathW                        = "_MsiGetTargetPathW@16"  @80
+    MsiGetUserInfoA                          = "_MsiGetUserInfoA@28"  @81
+    MsiGetUserInfoW                          = "_MsiGetUserInfoW@28"  @82
+; MsiInstallMissingComponentA              stub in Wine 1.0  @83
+; MsiInstallMissingComponentW              stub in Wine 1.0  @84
+; MsiInstallMissingFileA                   stub in Wine 1.0  @85
+; MsiInstallMissingFileW                   stub in Wine 1.0  @86
+    MsiInstallProductA                       = "_MsiInstallProductA@8"  @87
+    MsiInstallProductW                       = "_MsiInstallProductW@8"  @88
+    MsiLocateComponentA                      = "_MsiLocateComponentA@12"  @89
+    MsiLocateComponentW                      = "_MsiLocateComponentW@12"  @90
+    MsiOpenDatabaseA                         = "_MsiOpenDatabaseA@12"  @91
+    MsiOpenDatabaseW                         = "_MsiOpenDatabaseW@12"  @92
+    MsiOpenPackageA                          = "_MsiOpenPackageA@8"  @93
+    MsiOpenPackageW                          = "_MsiOpenPackageW@8"  @94
+    MsiOpenProductA                          = "_MsiOpenProductA@8"  @95
+    MsiOpenProductW                          = "_MsiOpenProductW@8"  @96
+    MsiPreviewBillboardA                     = "_MsiPreviewBillboardA@12"  @97
+    MsiPreviewBillboardW                     = "_MsiPreviewBillboardW@12"  @98
+    MsiPreviewDialogA                        = "_MsiPreviewDialogA@8"  @99
+    MsiPreviewDialogW                        = "_MsiPreviewDialogW@8"  @100
+; MsiProcessAdvertiseScriptA               stub in Wine 1.0  @101
+; MsiProcessAdvertiseScriptW               stub in Wine 1.0  @102
+    MsiProcessMessage                        = "_MsiProcessMessage@12"  @103
+; MsiProvideComponentA                     stub in Wine 1.0  @104
+    MsiProvideComponentFromDescriptorA       = "_MsiProvideComponentFromDescriptorA@16"  @105
+    MsiProvideComponentFromDescriptorW       = "_MsiProvideComponentFromDescriptorW@16"  @106
+; MsiProvideComponentW                     stub in Wine 1.0  @107
+    MsiProvideQualifiedComponentA            = "_MsiProvideQualifiedComponentA@20"  @108
+    MsiProvideQualifiedComponentW            = "_MsiProvideQualifiedComponentW@20"  @109
+    MsiQueryFeatureStateA                    = "_MsiQueryFeatureStateA@8"  @110
+    MsiQueryFeatureStateW                    = "_MsiQueryFeatureStateW@8"  @111
+    MsiQueryProductStateA                    = "_MsiQueryProductStateA@4"  @112
+    MsiQueryProductStateW                    = "_MsiQueryProductStateW@4"  @113
+    MsiRecordDataSize                        = "_MsiRecordDataSize@8"  @114
+    MsiRecordGetFieldCount                   = "_MsiRecordGetFieldCount@4"  @115
+    MsiRecordGetInteger                      = "_MsiRecordGetInteger@8"  @116
+    MsiRecordGetStringA                      = "_MsiRecordGetStringA@16"  @117
+    MsiRecordGetStringW                      = "_MsiRecordGetStringW@16"  @118
+    MsiRecordIsNull                          = "_MsiRecordIsNull@8"  @119
+    MsiRecordReadStream                      = "_MsiRecordReadStream@16"  @120
+    MsiRecordSetInteger                      = "_MsiRecordSetInteger@12"  @121
+    MsiRecordSetStreamA                      = "_MsiRecordSetStreamA@12"  @122
+    MsiRecordSetStreamW                      = "_MsiRecordSetStreamW@12"  @123
+    MsiRecordSetStringA                      = "_MsiRecordSetStringA@12"  @124
+    MsiRecordSetStringW                      = "_MsiRecordSetStringW@12"  @125
+    MsiReinstallFeatureA                     = "_MsiReinstallFeatureA@12"  @126
+; MsiReinstallFeatureFromDescriptorA       stub in Wine 1.0  @127
+; MsiReinstallFeatureFromDescriptorW       stub in Wine 1.0  @128
+    MsiReinstallFeatureW                     = "_MsiReinstallFeatureW@12"  @129
+    MsiReinstallProductA                     = "_MsiReinstallProductA@8"  @130
+    MsiReinstallProductW                     = "_MsiReinstallProductW@8"  @131
+    MsiSequenceA                             = "_MsiSequenceA@12"  @132
+    MsiSequenceW                             = "_MsiSequenceW@12"  @133
+    MsiSetComponentStateA                    = "_MsiSetComponentStateA@12"  @134
+    MsiSetComponentStateW                    = "_MsiSetComponentStateW@12"  @135
+    MsiSetExternalUIA                        = "_MsiSetExternalUIA@12"  @136
+    MsiSetExternalUIW                        = "_MsiSetExternalUIW@12"  @137
+    MsiSetFeatureStateA                      = "_MsiSetFeatureStateA@12"  @138
+    MsiSetFeatureStateW                      = "_MsiSetFeatureStateW@12"  @139
+    MsiSetInstallLevel                       = "_MsiSetInstallLevel@8"  @140
+    MsiSetInternalUI                         = "_MsiSetInternalUI@8"  @141
+; MsiVerifyDiskSpace                       stub in Wine 1.0  @142
+    MsiSetMode                               = "_MsiSetMode@12"  @143
+    MsiSetPropertyA                          = "_MsiSetPropertyA@12"  @144
+    MsiSetPropertyW                          = "_MsiSetPropertyW@12"  @145
+    MsiSetTargetPathA                        = "_MsiSetTargetPathA@12"  @146
+    MsiSetTargetPathW                        = "_MsiSetTargetPathW@12"  @147
+    MsiSummaryInfoGetPropertyA               = "_MsiSummaryInfoGetPropertyA@28"  @148
+    MsiSummaryInfoGetPropertyCount           = "_MsiSummaryInfoGetPropertyCount@8"  @149
+    MsiSummaryInfoGetPropertyW               = "_MsiSummaryInfoGetPropertyW@28"  @150
+    MsiSummaryInfoPersist                    = "_MsiSummaryInfoPersist@4"  @151
+    MsiSummaryInfoSetPropertyA               = "_MsiSummaryInfoSetPropertyA@24"  @152
+    MsiSummaryInfoSetPropertyW               = "_MsiSummaryInfoSetPropertyW@24"  @153
+    MsiUseFeatureA                           = "_MsiUseFeatureA@8"  @154
+    MsiUseFeatureW                           = "_MsiUseFeatureW@8"  @155
+    MsiVerifyPackageA                        = "_MsiVerifyPackageA@4"  @156
+    MsiVerifyPackageW                        = "_MsiVerifyPackageW@4"  @157
+    MsiViewClose                             = "_MsiViewClose@4"  @158
+    MsiViewExecute                           = "_MsiViewExecute@8"  @159
+    MsiViewFetch                             = "_MsiViewFetch@8"  @160
+    MsiViewGetErrorA                         = "_MsiViewGetErrorA@12"  @161
+    MsiViewGetErrorW                         = "_MsiViewGetErrorW@12"  @162
+    MsiViewModify                            = "_MsiViewModify@12"  @163
+    MsiDatabaseIsTablePersistentA            = "_MsiDatabaseIsTablePersistentA@8"  @164
+    MsiDatabaseIsTablePersistentW            = "_MsiDatabaseIsTablePersistentW@8"  @165
+    MsiViewGetColumnInfo                     = "_MsiViewGetColumnInfo@12"  @166
+    MsiRecordClearData                       = "_MsiRecordClearData@4"  @167
+    MsiEnableLogA                            = "_MsiEnableLogA@12"  @168
+    MsiEnableLogW                            = "_MsiEnableLogW@12"  @169
+    MsiFormatRecordA                         = "_MsiFormatRecordA@16"  @170
+    MsiFormatRecordW                         = "_MsiFormatRecordW@16"  @171
+    MsiGetComponentPathA                     = "_MsiGetComponentPathA@16"  @172
+    MsiGetComponentPathW                     = "_MsiGetComponentPathW@16"  @173
+    MsiApplyPatchA                           = "_MsiApplyPatchA@16"  @174
+    MsiApplyPatchW                           = "_MsiApplyPatchW@16"  @175
+    MsiAdvertiseScriptA                      = "_MsiAdvertiseScriptA@16"  @176
+    MsiAdvertiseScriptW                      = "_MsiAdvertiseScriptW@16"  @177
+; MsiGetPatchInfoA                         stub in Wine 1.0  @178
+; MsiGetPatchInfoW                         stub in Wine 1.0  @179
+    MsiEnumPatchesA                          = "_MsiEnumPatchesA@20"  @180
+    MsiEnumPatchesW                          = "_MsiEnumPatchesW@20"  @181
+    DllGetVersion                            = "_DllGetVersion@4"  @182
+; MsiGetProductCodeFromPackageCodeA        stub in Wine 1.0  @183
+; MsiGetProductCodeFromPackageCodeW        stub in Wine 1.0  @184
+; MsiCreateTransformSummaryInfoA           stub in Wine 1.0  @185
+; MsiCreateTransformSummaryInfoW           stub in Wine 1.0  @186
+; MsiQueryFeatureStateFromDescriptorA      stub in Wine 1.0  @187
+; MsiQueryFeatureStateFromDescriptorW      stub in Wine 1.0  @188
+    MsiConfigureProductExA                   = "_MsiConfigureProductExA@16"  @189
+    MsiConfigureProductExW                   = "_MsiConfigureProductExW@16"  @190
+; MsiInvalidateFeatureCache                stub in Wine 1.0  @191
+    MsiUseFeatureExA                         = "_MsiUseFeatureExA@16"  @192
+    MsiUseFeatureExW                         = "_MsiUseFeatureExW@16"  @193
+    MsiGetFileVersionA                       = "_MsiGetFileVersionA@20"  @194
+    MsiGetFileVersionW                       = "_MsiGetFileVersionW@20"  @195
+    MsiLoadStringA                           = "_MsiLoadStringA@20"  @196
+    MsiLoadStringW                           = "_MsiLoadStringW@20"  @197
+    MsiMessageBoxA                           = "_MsiMessageBoxA@24"  @198
+    MsiMessageBoxW                           = "_MsiMessageBoxW@24"  @199
+    MsiDecomposeDescriptorA                  = "_MsiDecomposeDescriptorA@20"  @200
+    MsiDecomposeDescriptorW                  = "_MsiDecomposeDescriptorW@20"  @201
+    MsiProvideQualifiedComponentExA          = "_MsiProvideQualifiedComponentExA@32"  @202
+    MsiProvideQualifiedComponentExW          = "_MsiProvideQualifiedComponentExW@32"  @203
+    MsiEnumRelatedProductsA                  = "_MsiEnumRelatedProductsA@16"  @204
+    MsiEnumRelatedProductsW                  = "_MsiEnumRelatedProductsW@16"  @205
+; MsiSetFeatureAttributesA                 stub in Wine 1.0  @206
+; MsiSetFeatureAttributesW                 stub in Wine 1.0  @207
+    MsiSourceListClearAllA                   = "_MsiSourceListClearAllA@12"  @208
+    MsiSourceListClearAllW                   = "_MsiSourceListClearAllW@12"  @209
+    MsiSourceListAddSourceA                  = "_MsiSourceListAddSourceA@16"  @210
+    MsiSourceListAddSourceW                  = "_MsiSourceListAddSourceW@16"  @211
+; MsiSourceListForceResolutionA            stub in Wine 1.0  @212
+; MsiSourceListForceResolutionW            stub in Wine 1.0  @213
+    MsiIsProductElevatedA                    = "_MsiIsProductElevatedA@8"  @214
+    MsiIsProductElevatedW                    = "_MsiIsProductElevatedW@8"  @215
+    MsiGetShortcutTargetA                    = "_MsiGetShortcutTargetA@16"  @216
+    MsiGetShortcutTargetW                    = "_MsiGetShortcutTargetW@16"  @217
+    MsiGetFileHashA                          = "_MsiGetFileHashA@12"  @218
+    MsiGetFileHashW                          = "_MsiGetFileHashW@12"  @219
+; MsiEnumComponentCostsA                   stub in Wine 1.0  @220
+    MsiEnumComponentCostsW                   = "_MsiEnumComponentCostsW@32"  @221
+    MsiCreateAndVerifyInstallerDirectory     = "_MsiCreateAndVerifyInstallerDirectory@4"  @222
+    MsiGetFileSignatureInformationA          = "_MsiGetFileSignatureInformationA@20"  @223
+    MsiGetFileSignatureInformationW          = "_MsiGetFileSignatureInformationW@20"  @224
+    MsiProvideAssemblyA                      = "_MsiProvideAssemblyA@24"  @225
+    MsiProvideAssemblyW                      = "_MsiProvideAssemblyW@24"  @226
+    MsiAdvertiseProductExA                   = "_MsiAdvertiseProductExA@24"  @227
+    MsiAdvertiseProductExW                   = "_MsiAdvertiseProductExW@24"  @228
+; MsiNotifySidChangeA                      stub in Wine 1.0  @229
+; MsiNotifySidChangeW                      stub in Wine 1.0  @230
+    MsiOpenPackageExA                        = "_MsiOpenPackageExA@12"  @231
+    MsiOpenPackageExW                        = "_MsiOpenPackageExW@12"  @232
+; MsiDeleteUserDataA                       stub in Wine 1.0  @233
+; MsiDeleteUserDataW                       stub in Wine 1.0  @234
+; Migrate10CachedPackagesA                 stub in Wine 1.0  @235
+; Migrate10CachedPackagesW                 stub in Wine 1.0  @236
+; MsiRemovePatchesA                        stub in Wine 1.0  @237
+; MsiRemovePatchesW                        stub in Wine 1.0  @238
+; MsiApplyMultiplePatchesA                 stub in Wine 1.0  @239
+; MsiApplyMultiplePatchesW                 stub in Wine 1.0  @240
+; MsiExtractPatchXMLDataA                  stub in Wine 1.0  @241
+; MsiExtractPatchXMLDataW                  stub in Wine 1.0  @242
+; MsiGetPatchInfoExA                       stub in Wine 1.0  @243
+; MsiGetPatchInfoExW                       stub in Wine 1.0  @244
+    MsiEnumProductsExA                       = "_MsiEnumProductsExA@32"  @245
+    MsiEnumProductsExW                       = "_MsiEnumProductsExW@32"  @246
+    MsiGetProductInfoExA                     = "_MsiGetProductInfoExA@24"  @247
+    MsiGetProductInfoExW                     = "_MsiGetProductInfoExW@24"  @248
+    MsiQueryComponentStateA                  = "_MsiQueryComponentStateA@20"  @249
+    MsiQueryComponentStateW                  = "_MsiQueryComponentStateW@20"  @250
+; MsiQueryFeatureStateExA                  stub in Wine 1.0  @251
+; MsiQueryFeatureStateExW                  stub in Wine 1.0  @252
+; MsiDeterminePatchSequenceA               stub in Wine 1.0  @253
+; MsiDeterminePatchSequenceW               stub in Wine 1.0  @254
+    MsiSourceListAddSourceExA                = "_MsiSourceListAddSourceExA@24"  @255
+    MsiSourceListAddSourceExW                = "_MsiSourceListAddSourceExW@24"  @256
+; MsiSourceListClearSourceA                stub in Wine 1.0  @257
+; MsiSourceListClearSourceW                stub in Wine 1.0  @258
+; MsiSourceListClearAllExA                 stub in Wine 1.0  @259
+; MsiSourceListClearAllExW                 stub in Wine 1.0  @260
+; MsiSourceListForceResolutionExA          stub in Wine 1.0  @261
+; MsiSourceListForceResolutionExW          stub in Wine 1.0  @262
+    MsiSourceListEnumSourcesA                = "_MsiSourceListEnumSourcesA@28"  @263
+    MsiSourceListEnumSourcesW                = "_MsiSourceListEnumSourcesW@28"  @264
+    MsiSourceListGetInfoA                    = "_MsiSourceListGetInfoA@28"  @265
+    MsiSourceListGetInfoW                    = "_MsiSourceListGetInfoW@28"  @266
+    MsiSourceListSetInfoA                    = "_MsiSourceListSetInfoA@24"  @267
+    MsiSourceListSetInfoW                    = "_MsiSourceListSetInfoW@24"  @268
+; MsiEnumPatchesExA                        stub in Wine 1.0  @269
+; MsiEnumPatchesExW                        stub in Wine 1.0  @270
+    MsiSourceListEnumMediaDisksA             = "_MsiSourceListEnumMediaDisksA@40"  @271
+    MsiSourceListEnumMediaDisksW             = "_MsiSourceListEnumMediaDisksW@40"  @272
+    MsiSourceListAddMediaDiskA               = "_MsiSourceListAddMediaDiskA@28"  @273
+    MsiSourceListAddMediaDiskW               = "_MsiSourceListAddMediaDiskW@28"  @274
+; MsiSourceListClearMediaDiskA             stub in Wine 1.0  @275
+; MsiSourceListClearMediaDiskW             stub in Wine 1.0  @276
+; MsiDetermineApplicablePatchesA           stub in Wine 1.0  @277
+; MsiDetermineApplicablePatchesW           stub in Wine 1.0  @278
+; MsiMessageBoxExA                         stub in Wine 1.0  @279
+; MsiMessageBoxExW                         stub in Wine 1.0  @280
+; MsiSetExternalUIRecord                   stub in Wine 1.0  @281
+; @ stdcall -private DllCanUnloadNow()
+; @ stdcall -private DllGetClassObject(ptr ptr ptr)
+; @ stdcall -private DllRegisterServer()
+; @ stdcall -private DllUnregisterServer()
+
+; COM server entry points ("@ stdcall -private" in msi.spec, ordinals chosen for Odin)
+    DllCanUnloadNow                          = "_DllCanUnloadNow@0"  @290
+    DllGetClassObject                        = "_DllGetClassObject@12"  @291
+    DllRegisterServer                        = "_DllRegisterServer@0"  @292
+    DllUnregisterServer                      = "_DllUnregisterServer@0"  @293

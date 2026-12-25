@@ -79,6 +79,7 @@ typedef struct _ASYNCTHREADPARM
 		} asyncselect;
         } u;
         _ASYNCTHREADPARM *next;
+        ULONG           dwQuietUntil;   //poller: leave out until this ms count
 } ASYNCTHREADPARM, *PASYNCTHREADPARM;
 
 extern VMutex asyncThreadMutex;
@@ -90,6 +91,13 @@ void  RemoveFromQueue(PASYNCTHREADPARM pThreadParm);
 void  EnableAsyncEvent(SOCKET s, ULONG flags);
 BOOL  QueryAsyncEvent(SOCKET s, int *pMode, ULONG *pNofityHandle, ULONG *pNofityData, ULONG *plEvent);
 BOOL  FindAndSetAsyncEvent(SOCKET s, int mode, int notifyHandle, int notifyData, ULONG lEventMask);
+
+/* WSAAsyncSelect/WSAEventSelect: one poller thread for all sockets (asyncapi.cpp) */
+ULONG QueueAsyncSelect(PASYNCTHREADPARM pThreadParm);
+PASYNCTHREADPARM *AsyncSelectListHead(void);   //caller owns asyncThreadMutex
+void  AsyncSelectStartPoller(void);
+void  AsyncSelectWake(void);
+void  AsyncSelectSync(void);
 
 void  WSACancelAllAsyncRequests();
 void  WSAWaitForAllAsyncRequests();

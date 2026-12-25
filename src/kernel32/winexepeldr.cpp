@@ -39,6 +39,7 @@
 
 #define DBG_LOCALLOG	DBG_winexepeldr
 #include "dbglocal.h"
+extern void OdinRawTrace(const char *tag, const char *str, unsigned long a, unsigned long b);
 
 
 #ifdef PROFILE
@@ -50,6 +51,8 @@
 extern char szErrorModule[];
 
 BOOL fPeLoader = FALSE;
+
+void OdinRunEnter650(const char *exe);    /* progcfg636.cpp */
 
 //******************************************************************************
 //Called by ring 3 pe loader to create win32 executable
@@ -74,7 +77,29 @@ DWORD WIN32API CreateWin32PeLdrExe(char *szFileName, char *szCmdLine,
  char   *szFullCmdLine;
 
   fPeLoader = TRUE;
+  OdinRunEnter650(szFileName);          /* patch 650, progcfg636.cpp */
 
+  /* 380: started by a Win32 parent with DETACHED_PROCESS / CREATE_NO_WINDOW: no console (see CreateProcess) */
+  /* pe.c never sets peoptions, so read the /OPT:[...] block from this process's own command line */
+  if(fConsoleApp) {
+      PPIB ppib382; PTIB ptib382;
+      const char *a382 = NULL, *o382 = NULL, *e382 = NULL;
+      if(DosGetInfoBlocks(&ptib382, &ppib382) == 0 && ppib382->pib_pchcmd) {
+          a382 = ppib382->pib_pchcmd + strlen(ppib382->pib_pchcmd) + 1;   /* arguments */
+          o382 = strstr(a382, "/OPT:[");
+          if(o382) e382 = strchr(o382, ']');
+      }
+      if(!(o382 && e382 && (unsigned)(e382 - o382) < 512)) o382 = NULL;
+      if(o382) {
+          char opt382[512];
+          memcpy(opt382, o382, e382 - o382); opt382[e382 - o382] = 0;
+          if(!strstr(opt382, "NOCONSOLE")) o382 = NULL;
+      }
+      if(o382) {
+      OdinRawTrace("DET380-noconsole", szFileName, 0, 0);
+      fConsoleApp = FALSE;
+      }
+  }
   WinExe = new Win32PeLdrExe(szFileName, fConsoleApp);
 
   rc = DosGetInfoBlocks(&ptib, &ppib);

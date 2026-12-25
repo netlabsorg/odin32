@@ -1,0 +1,21 @@
+## @file
+# DWRITE library
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,dwrite)
+
+DLLS               += dwrite
+dwrite_TEMPLATE   = OdinSimpleDLL
+
+dwrite_SOURCES    = \
+    dwrite.cpp \
+    dwritersrc.orc \
+    dwrite.def
+
+dwrite_LIBS       = \
+    $(PATH_STAGE_LIB)/kernel32.lib
+
+include $(FILE_KBUILD_SUB_FOOTER)

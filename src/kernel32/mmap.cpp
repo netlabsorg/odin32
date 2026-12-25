@@ -1,3 +1,4 @@
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
 /* $Id: mmap.cpp,v 1.72 2004-04-06 14:20:20 sandervl Exp $ */
 
 /*
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "odintrace.h"
 #include <win/virtual.h>
 #include <odincrt.h>
 #include <handlemanager.h>
@@ -39,6 +41,9 @@
 
 #define DBG_LOCALLOG    DBG_mmap
 #include "dbglocal.h"
+
+#include "grow587.h"
+#include "mmfill590.h"
 
 static LPCSTR pszMMapSemName = MEMMAP_CRITSECTION_NAME;
 
@@ -69,15 +74,13 @@ void FinalizeMemMaps()
 //******************************************************************************
 //******************************************************************************
 Win32MemMap::Win32MemMap(HANDLE hfile, ULONG size, ULONG fdwProtect, LPSTR lpszName)
-               : nrMappings(0), pMapping(NULL), mMapAccess(0), referenced(0),
+               : nrMappings(0), pMapping(NULL), mMapAccess(0), referenced(1),
                  image(0), pWriteBitmap(NULL), lpszFileName(NULL)
 {
-    DosEnterCriticalSection(&globalmapcritsect);
-    next    = memmaps;
-    memmaps = this;
-    DosLeaveCriticalSection(&globalmapcritsect);
+    next = NULL;
 
-    hMemFile = hOrgMemFile = hfile;
+    hOrgMemFile = hfile;
+    hMemFile = (HANDLE)-1; // 443: own only a successfully duplicated file handle
 
     mSize      = size;
     mProtFlags = fdwProtect;
@@ -89,19 +92,15 @@ Win32MemMap::Win32MemMap(HANDLE hfile, ULONG size, ULONG fdwProtect, LPSTR lpszN
         strcpy(lpszMapName, lpszName);
     }
     else  lpszMapName = NULL;
-    AddRef();
 }
 //******************************************************************************
 //Map constructor used for executable image maps (only used internally)
 //******************************************************************************
 Win32MemMap::Win32MemMap(Win32PeLdrImage *pImage, ULONG baseAddress, ULONG size)
-               : nrMappings(0), pMapping(NULL), mMapAccess(0), referenced(0),
+               : nrMappings(0), pMapping(NULL), mMapAccess(0), referenced(1),
                  image(0), pWriteBitmap(NULL), lpszFileName(NULL)
 {
-    DosEnterCriticalSection(&globalmapcritsect);
-    next    = memmaps;
-    memmaps = this;
-    DosLeaveCriticalSection(&globalmapcritsect);
+    next = NULL;
 
     hMemFile = hOrgMemFile = -1;
 
@@ -113,34 +112,34 @@ Win32MemMap::Win32MemMap(Win32PeLdrImage *pImage, ULONG baseAddress, ULONG size)
 
     image      = pImage;
     lpszMapName= NULL;
-    AddRef();
 }
 //******************************************************************************
 //******************************************************************************
 BOOL Win32MemMap::Init(DWORD aMSize)
 {
     mapMutex.enter();
-    if(hMemFile != -1)
+    if(hOrgMemFile != (HANDLE)-1)
     {
         lpszFileName = (char *)_smalloc(MMAP_MAX_FILENAME_LENGTH);
-        if(HMGetFileNameFromHandle(hMemFile, lpszFileName, MMAP_MAX_FILENAME_LENGTH) == FALSE) {
-            return FALSE;
-        }
-#if 0
-        if(DuplicateHandle(GetCurrentProcess(), hMemFile, GetCurrentProcess(),
-                           &hMemFile, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE)
-#else
-        if(HMDuplicateHandle(GetCurrentProcess(), hMemFile, GetCurrentProcess(),
-                           &hMemFile, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE)
-#endif
-        {
-            dprintf(("Win32MemMap::Init: DuplicateHandle failed!"));
+        if(!lpszFileName) { OdinEvent348("MMAPINIT392", 1, (ULONG)hOrgMemFile, aMSize); goto fail; }
+        if(HMGetFileNameFromHandle(hOrgMemFile, lpszFileName, MMAP_MAX_FILENAME_LENGTH) == FALSE) {
+            OdinEvent348("MMAPINIT392", 2, (ULONG)hOrgMemFile, GetLastError());
             goto fail;
         }
+        HANDLE duplicate = (HANDLE)-1;
+        if(HMDuplicateHandle(GetCurrentProcess(), hOrgMemFile, GetCurrentProcess(),
+                           &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE)
+        {
+            dprintf(("Win32MemMap::Init: DuplicateHandle failed!"));
+            OdinEvent348("MMAPINIT392", 3, (ULONG)hOrgMemFile, GetLastError());
+            goto fail;
+        }
+        hMemFile = duplicate;
         mSize = SetFilePointer(hMemFile, 0, NULL, FILE_BEGIN);
         mSize = SetFilePointer(hMemFile, 0, NULL, FILE_END);
         if(mSize == -1) {
             dprintf(("Win32MemMap::init: SetFilePointer failed to set pos end"));
+            OdinEvent348("MMAPINIT392", 4, (ULONG)hMemFile, GetLastError());
             goto fail;
         }
         if (mSize < aMSize)
@@ -148,9 +147,10 @@ BOOL Win32MemMap::Init(DWORD aMSize)
             dprintf(("Win32MemMap::init: file size %d, memory map size %d", mSize, aMSize));
             //Froloff: Need to check if exist the possibility of file to memory
             //         mapping not from the beginning of file
+            ULONG old587 = mSize;
             mSize = SetFilePointer(hMemFile, aMSize, NULL, FILE_BEGIN);
             // Commit filesize changes onto disk
-            SetEndOfFile(hMemFile);
+            if(SetEndOfFile(hMemFile)) OdinGrow587(hMemFile, old587, aMSize);
         }
 #if 0
         //SvL: Temporary limitation of size (Warp Server Advanced doesn't allow
@@ -163,12 +163,14 @@ BOOL Win32MemMap::Init(DWORD aMSize)
     }
     // Allocate the memory for the map right now
     if(allocateMap() == FALSE) {
+        OdinEvent348("MMAPFAIL391-alloc", aMSize, mSize, (ULONG)mProtFlags);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         goto fail;
     }
 
     dprintf(("CreateFileMappingA for file %x, prot %x size %d, name %s", hMemFile, mProtFlags, mSize, lpszMapName));
     mapMutex.leave();
+    publish443();
     return TRUE;
 fail:
     mapMutex.leave();
@@ -176,6 +178,25 @@ fail:
 }
 //******************************************************************************
 //******************************************************************************
+// MAP443-LIFETIME: only fully initialized objects enter the lookup registry.
+// The initial reference belongs to the creator, not to the registry.
+extern "C" const char *OdinMap443Marker(void) { return "MAP443-LIFETIME"; }
+void Win32MemMap::publish443()
+{
+    DosEnterCriticalSection(&globalmapcritsect);
+    next = memmaps;
+    memmaps = this;
+    DosLeaveCriticalSection(&globalmapcritsect);
+}
+void Win32MemMap::unlink443Locked()
+{
+    Win32MemMap **link = &memmaps;
+    while(*link && *link != this) link = &(*link)->next;
+    if(*link == this) *link = next;
+    next = NULL;
+}
+static void mmReadHandleDrop(void *map);   //below (patch 313)
+extern "C" void OdinPc560Flush(ULONG addr, ULONG size);     //oslibmem.cpp
 Win32MemMap::~Win32MemMap()
 {
     Win32MemMapView::deleteViews(this); //delete all views of our memory mapped file
@@ -183,60 +204,56 @@ Win32MemMap::~Win32MemMap()
     dprintf(("Win32MemMap dtor: deleting map %x %x", pMapping, mSize));
 
     mapMutex.enter();
-    if(lpszMapName) {
-        free(lpszMapName);
-    }
-    if(lpszFileName) {
-        free(lpszFileName);
-    }
     if(pMapping && !image) {
         dprintf(("Free map memory"));
         if(lpszMapName) {
+                extern volatile ULONG g_mmShN, g_mmShB;
                 OSLibDosFreeMem(pMapping);
+                __sync_fetch_and_sub(&g_mmShN, 1);
+                __sync_fetch_and_sub(&g_mmShB, (mSize + 0xFFFF) & ~0xFFFF);
         }
-        else    VirtualFree(pMapping, 0, MEM_RELEASE);
+        else
+        if(!mmPoolFree(pMapping))
+                VirtualFree(pMapping, 0, MEM_RELEASE);
 
         pMapping = NULL;
     }
+    mmReadHandleDrop(this);
     if(hMemFile != -1) {
         dprintf(("Win32MemMap dtor: closing memory file %x", hMemFile));
         CloseHandle(hMemFile);
         hMemFile = -1;
     }
     if(pWriteBitmap) free(pWriteBitmap);
+    if(lpszMapName) free(lpszMapName);
+    if(lpszFileName) free(lpszFileName);
 
     mapMutex.leave();
 
-    DosEnterCriticalSection(&globalmapcritsect);
-    Win32MemMap *map = memmaps;
 
-    if(map == this) {
-        memmaps = next;
-    }
-    else {
-        while(map->next) {
-            if(map->next == this)
-                break;
-            map = map->next;
-        }
-        if(map->next) {
-            map->next = next;
-        }
-        else dprintf(("Win32MemMap::~Win32MemMap: map not found!! (%x)", this));
-    }
-    DosLeaveCriticalSection(&globalmapcritsect);
 }
 //******************************************************************************
 //******************************************************************************
 int Win32MemMap::Release()
 {
-    dprintf(("Win32MemMap::Release %s (%d)", lpszMapName, referenced-1));
-    --referenced;
-    if(referenced == 0) {
-        delete this;
-        return 0;
+    // Fast path: dropping a nonfinal reference does not lock the registry.
+    // The final decrement and unlink are one transaction with all lookups.
+    // Never hold the registry lock across the destructor / native file I/O.
+    for(;;) {
+        ULONG count = __sync_fetch_and_add(&referenced, 0);
+        if(count > 1) {
+            if(__sync_bool_compare_and_swap(&referenced, count, count-1))
+                return count-1;
+            continue;
+        }
+        if(!count) return 0; // shutdown/reentrant cleanup of an already retired object
+        DosEnterCriticalSection(&globalmapcritsect);
+        ULONG remaining = __sync_sub_and_fetch(&referenced, 1);
+        if(!remaining) unlink443Locked();
+        DosLeaveCriticalSection(&globalmapcritsect);
+        if(!remaining) delete this;
+        return remaining;
     }
-    return referenced;
 }
 //******************************************************************************
 // Win32MemMap::commitRange
@@ -256,12 +273,86 @@ int Win32MemMap::Release()
 //   FALSE                      - failure
 //
 //******************************************************************************
+//Synchronous read handles for maps whose own handle is an overlapped one (patch 313).
+//Used under the map's mapMutex; the table has its own spin lock.
+#define MMRD_MAX 32
+static struct { void *map; HANDLE h; } mmRd[MMRD_MAX];
+static volatile LONG mmRdLock = 0;
+static void mmRdEnter() { for(int i = 0; __sync_lock_test_and_set(&mmRdLock, 1); i++) Sleep(i < 4 ? 0 : 1); }     // 558
+static void mmRdLeave() { __sync_lock_release(&mmRdLock); }
+
+static HANDLE mmReadHandle(void *map, const char *fileName)
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int i, freeSlot = -1;
+    mmRdEnter();
+    for(i = 0; i < MMRD_MAX; i++) {
+        if(mmRd[i].map == map) { h = mmRd[i].h; break; }
+        if(!mmRd[i].map && freeSlot < 0) freeSlot = i;
+    }
+    mmRdLeave();
+    if(h != INVALID_HANDLE_VALUE) return h;
+    if(!fileName || !fileName[0]) return INVALID_HANDLE_VALUE;
+    h = CreateFileA(fileName, GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, 0, NULL);
+    if(h == INVALID_HANDLE_VALUE) return h;
+    mmRdEnter();
+    for(i = 0; i < MMRD_MAX && mmRd[i].map; i++) ;
+    if(i < MMRD_MAX) { mmRd[i].map = map; mmRd[i].h = h; mmRdLeave(); return h; }
+    mmRdLeave();
+    //table full: the caller reads and we cannot keep it; leak-free fallback
+    //is not possible here, so keep the old behaviour of a temporary handle
+    return h;   //closed by mmReadHandleRelease
+}
+
+//close a handle that is not in the table (table was full)
+static void mmReadHandleRelease(void *map, HANDLE h)
+{
+    int i, kept = 0;
+    mmRdEnter();
+    for(i = 0; i < MMRD_MAX; i++) if(mmRd[i].map == map && mmRd[i].h == h) kept = 1;
+    mmRdLeave();
+    if(!kept) CloseHandle(h);
+}
+
+//the map goes away: close its read handle
+static void mmReadHandleDrop(void *map)
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int i;
+    mmRdEnter();
+    for(i = 0; i < MMRD_MAX; i++)
+        if(mmRd[i].map == map) { h = mmRd[i].h; mmRd[i].map = NULL; mmRd[i].h = 0; break; }
+    mmRdLeave();
+    if(h != INVALID_HANDLE_VALUE && h != 0) CloseHandle(h);
+}
+
+/* Patch 623: only the state of the pages that are wanted now. VirtualQuery asks for the whole rest
+ * of the object, and DosQueryMem walks through it page by page; done for every page of a buffer of
+ * 6.8 MB that took 4.9 s (ReadFile into shared memory while the first page of a site is loaded). */
+static void mmQuery623(ULONG addr, ULONG size, MEMORY_BASIC_INFORMATION *info)
+{
+    DWORD cb = (size + 0xFFF) & ~0xFFF, fl = 0;
+    if(OSLibDosQueryMem((LPVOID)addr, &cb, &fl) != 0 || cb == 0) {
+        info->State      = MEM_FREE;            // as VirtualQuery does it
+        info->RegionSize = 0x1000;
+        return;
+    }
+    info->State      = (fl & 0x10 /*PAG_COMMIT*/) ? MEM_COMMIT : MEM_RESERVE;
+    info->RegionSize = (cb + 0xFFF) & ~0xFFF;
+}
+
 BOOL Win32MemMap::commitRange(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess, int nrpages)
 {
     LPVOID lpPageFaultAddr = (LPVOID)((ULONG)pMapping + offset);
     DWORD  pageAddr        = (DWORD)lpPageFaultAddr & ~0xFFF;
 
     dprintf(("Win32MemMap::commitRange %x (faultaddr %x)", pageAddr, lpPageFaultAddr));
+
+    //623: maps without a file have no dirty pages to track, commitPage takes any number at once
+    if(fWriteAccess && hMemFile == -1 && !image && !(mProtFlags & PAGE_WRITECOPY))
+        return commitPage(ulFaultAddr, offset, TRUE, nrpages);
 
     if(fWriteAccess)
     {//writes are handled on a per-page basis
@@ -277,6 +368,22 @@ BOOL Win32MemMap::commitRange(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess
         return TRUE;
     }
     else    return commitPage(ulFaultAddr, offset, FALSE, nrpages);
+}
+/* Patch 615 (log only): the first page of the index of Chromium's disk cache, when it is read from
+ * the file and when it is written back. Number of entries, last file number, crash mark. */
+static void index615(const char *what, const ULONG *p, ULONG size)
+{
+    static volatile LONG n = 0;
+    if(size >= 64 && p[0] == 0xC104CAC3 && n < 40) {      //621: data_N: number and entry size, entries, updating
+        InterlockedIncrement((LPLONG)&n);
+        OdinEvent348(*what == 'I' && what[3] == 'R' ? "BLKREAD621" : "BLKWRITE621",
+                     (p[2] << 16) | (p[3] & 0xFFFF), (p[4] << 16) | (p[5] & 0xFFFF), p[14]);
+        return;
+    }
+    if(size < 64 || p[0] != 0xC103CAC3 || n >= 40) return;
+    InterlockedIncrement((LPLONG)&n);
+    OdinEvent348("IDXMORE621", p[9], p[14], p[7]);        //experiment, damage mark, table length
+    OdinEvent348(what, p[2], p[4], p[8]);
 }
 //******************************************************************************
 // Win32MemMap::commitPage
@@ -311,15 +418,19 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
  DWORD oldProt, newProt, nrBytesRead;
  int i;
 
-//  mapMutex.enter();
+  //serialize page commits of this map (two threads faulting on the same page)
+  mapMutex.enter();
 
   if(image) {
+      mapMutex.leave();
       return image->commitPage(pageAddr, fWriteAccess);
   }
 
   if(fWriteAccess && (mProtFlags & PAGE_WRITECOPY))
   {//this is a COW map, call commitGuardPage to handle write faults
-      return commitGuardPage(ulFaultAddr, offset, fWriteAccess);
+      BOOL rcGuard = commitGuardPage(ulFaultAddr, offset, fWriteAccess);
+      mapMutex.leave();
+      return rcGuard;
   }
 
   dprintf(("Win32MemMap::commitPage %x (faultaddr %x)", pageAddr, lpPageFaultAddr));
@@ -333,18 +444,27 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
       if(view) {
           if(!(view->getAccessFlags() & MEMMAP_ACCESS_WRITE)) {
               dprintf(("Write access for a readonly view!!"));
+              mapMutex.leave();
               return FALSE;
           }
       }
       else {
           DebugInt3(); //can't happen
+          mapMutex.leave();
           return FALSE;
       }
   }
 
   int faultsize = nrpages*PAGE_SIZE;
 
-  if(fWriteAccess)
+  //Maps without a file (page file backed shared memory) never need dirty
+  //page tracking: commit them read/write at once and NRPAGES_TOCOMMIT pages
+  //per fault.  This saves the second (write) fault on every page and most
+  //of the exceptions (Chromium touches thousands of such pages).
+  BOOL fAnon = (hMemFile == -1);
+  BOOL fRW   = fWriteAccess || fAnon;
+
+  if(fWriteAccess && !fAnon)
   {//write access needs special care, so do that on a per page basis
       dprintf(("Write access -> handle only one page"));
       faultsize = PAGE_SIZE;
@@ -362,10 +482,8 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
 
   while(faultsize)
   {
-        if(VirtualQuery((LPSTR)pageAddr, &memInfo, sizeof(MEMORY_BASIC_INFORMATION)) == 0) {
-            dprintf(("Win32MemMap::commitPage: VirtualQuery (%x,%x) failed for %x", pageAddr, nrpages*PAGE_SIZE));
-            goto fail;
-        }
+        mmQuery623(pageAddr, faultsize, &memInfo);
+        offset = pageAddr - (ULONG)pMapping;    //623: also for maps without a file, the views are updated with it
         memInfo.RegionSize = min(memInfo.RegionSize, faultsize);
         //Only changes the state of the pages with the same attribute flags
         //(returned in memInfo.RegionSize)
@@ -373,16 +491,15 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
         //other pages have already been committed
         if(!(memInfo.State & MEM_COMMIT))
         {
-            if(VirtualAlloc((LPVOID)pageAddr, memInfo.RegionSize, MEM_COMMIT, PAGE_READWRITE) == FALSE) {
-                goto fail;
-            }
-
-            //Part of the memory map has been committed, so now we can change
-            //the protection flags of the aliases (DosSetMem fails for reserved pages)
-            updateViewPages(offset, memInfo.RegionSize, (fWriteAccess) ? PAGEVIEW_VIEW : PAGEVIEW_READONLY);
-
+            //File maps: read the data into a private buffer *before* the pages are
+            //committed. Committed pages are visible through all views at once; a
+            //second thread could write to them while ReadFile was still filling
+            //them and its data was then overwritten with the file contents
+            //(Chromium: "Corruption detected in shared-memory segment").
+            LPSTR fileData = NULL;
+            DWORD fileBytes = 0;
             if(hMemFile != -1)
-            {//now read the page(s) from disk
+            {
                 DWORD size;
 
                 offset = pageAddr - (ULONG)pMapping;
@@ -395,29 +512,76 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
                 }
                 if(size)
                 {
-                if(SetFilePointer(hMemFile, offset, NULL, FILE_BEGIN) != offset) {
-                    dprintf(("Win32MemMap::commitPage: SetFilePointer failed to set pos to %x", offset));
-                    goto fail;
-                }
-                if(ReadFile(hMemFile, (LPSTR)pageAddr, size, &nrBytesRead, NULL) == FALSE) {
-                    dprintf(("Win32MemMap::commitPage: ReadFile failed for %x", pageAddr));
-                    goto fail;
-                }
-                if(nrBytesRead != size) {
-                    dprintf(("Win32MemMap::commitPage: ReadFile didn't read all bytes for %x", pageAddr));
-                    goto fail;
-                }
+                    DWORD fileSize = GetFileSize(hMemFile, NULL);
+                    //the part behind the end of the file reads as zeros
+                    if(fileSize == 0xFFFFFFFF || offset < fileSize)
+                    {
+                        fileData = (LPSTR)malloc(size);
+                        if(fileData == NULL) goto fail;
+                        if(SetFilePointer(hMemFile, offset, NULL, FILE_BEGIN) != offset ||
+                           ReadFile(hMemFile, fileData, size, &fileBytes, NULL) == FALSE)
+                        {
+                            //The handle may be an overlapped one (FILE_FLAG_OVERLAPPED,
+                            //Chromium's disk cache): read through a private synchronous
+                            //handle of the file.
+                            //(patch 313: the handle stays open for the life of the map;
+                            // it was opened and closed again on every fault)
+                            DWORD  err = GetLastError();
+                            BOOL   ok  = FALSE;
+                            HANDLE hRd = mmReadHandle(this, lpszFileName);
+                            if(hRd != INVALID_HANDLE_VALUE) {
+                                if(SetFilePointer(hRd, offset, NULL, FILE_BEGIN) == offset &&
+                                   ReadFile(hRd, fileData, size, &fileBytes, NULL))
+                                    ok = TRUE;
+                                mmReadHandleRelease(this, hRd);
+                            }
+                            if(!ok) OdinTrace("MMAP-readfail", NULL, offset, err);
+                            if(!ok) {
+                                free(fileData);
+                                goto fail;
+                            }
+                        }
+                        if(fileBytes > size) fileBytes = size;
+                    }
                 }
             }
+
+            //569: MEM_TOP_DOWN is ignored but keeps this away from the page cache: patch 567
+            //committed the following pages as well, and they then passed for pages whose
+            //file data had already been read
+            if(VirtualAlloc((LPVOID)pageAddr, memInfo.RegionSize, MEM_COMMIT|MEM_TOP_DOWN, PAGE_READWRITE) == FALSE) {
+                if(fileData) free(fileData);
+                goto fail;
+            }
+            //fresh committed pages are zero; copy the file data in at once
+            //(590: only what is not zero; kept for the comparison below)
+            if(fileData) mm590Fill((char *)pageAddr, fileData, fileBytes);
+            if(fileData && offset == 0) index615("IDXREAD615", (ULONG *)fileData, fileBytes);
+
+            //Part of the memory map has been committed, so now we can change
+            //the protection flags of the aliases (DosSetMem fails for reserved pages)
+            updateViewPages(offset, memInfo.RegionSize, (fRW) ? PAGEVIEW_VIEW : PAGEVIEW_READONLY);
             //We set the protection flags to PAGE_READONLY, unless this pagefault
             //was due to a write access
             //This way we can track dirty pages which need to be flushed to
             //disk when FlushViewOfFile is called or the map is closed.
-            if(!fWriteAccess)
+            if(!fRW)
             {
                 if(VirtualProtect((LPVOID)pageAddr, memInfo.RegionSize, PAGE_READONLY, &oldProt) == FALSE) {
                     dprintf(("VirtualProtect %x %x PAGE_READWRITE failed with %d!!", pageAddr, memInfo.RegionSize, GetLastError()));
+                    if(fileData) free(fileData);
                     goto fail;
+                }
+                //590: somebody wrote before the page was read only: it has to go to the file
+                if(hMemFile != -1 && pWriteBitmap && !(mProtFlags & (PAGE_READONLY|PAGE_WRITECOPY)))
+                {
+                    for(ULONG o590 = 0; o590 < memInfo.RegionSize; o590 += PAGE_SIZE) {
+                        ULONG n590 = memInfo.RegionSize - o590;
+                        if(n590 > PAGE_SIZE) n590 = PAGE_SIZE;
+                        if(mm590Changed((char *)pageAddr + o590, n590, fileData + o590,
+                                        fileBytes > o590 ? fileBytes - o590 : 0))
+                            markDirtyPages((pageAddr + o590 - (ULONG)pMapping) >> PAGE_SHIFT, 1);
+                    }
                 }
             }
             else
@@ -435,6 +599,7 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
                 //is touched, we need to reload it. So set the GUARD flags.
                 updateViewPages(offset, memInfo.RegionSize, PAGEVIEW_GUARD);
             }
+            if(fileData) free(fileData);
         }
         else
         if(fWriteAccess)
@@ -465,10 +630,10 @@ BOOL Win32MemMap::commitPage(ULONG ulFaultAddr, ULONG offset, BOOL fWriteAccess,
         pageAddr  += memInfo.RegionSize;
   }
 
-//  mapMutex.leave();
+  mapMutex.leave();
   return TRUE;
 fail:
-//  mapMutex.leave();
+  mapMutex.leave();
   return FALSE;
 }
 //******************************************************************************
@@ -571,13 +736,15 @@ fail:
 //******************************************************************************
 BOOL Win32MemMap::updateViewPages(ULONG offset, ULONG size, PAGEVIEW flags)
 {
-    Win32MemMapView **views = (Win32MemMapView **)alloca(sizeof(Win32MemMapView*)*nrMappings);
+    // 384: use a single count for stack allocation and the bounded lookup.
+    ULONG capacity = __sync_fetch_and_add(&nrMappings, 0);
+    Win32MemMapView **views = (Win32MemMapView **)alloca(sizeof(Win32MemMapView*)*capacity);
     int localmaps;
 
     if(views)
     {
-        localmaps = Win32MemMapView::findViews(this, nrMappings, views);
-        if(localmaps <= nrMappings)
+        localmaps = Win32MemMapView::findViews(this, capacity, views);
+        if((ULONG)localmaps <= capacity)
         {
             for(int i=0;i<localmaps;i++)
             {
@@ -613,9 +780,15 @@ BOOL Win32MemMap::invalidatePages(ULONG offset, ULONG size)
 
     offset &= ~0xFFF;
     size   += diff;
+    //the file may have grown beyond the map
+    if(offset >= mSize) return TRUE;
+    if(offset + size > mSize) size = mSize - offset;
 
     dprintf(("Win32MemMap::invalidatePages %x %x", offset, size));
     ret = VirtualFree((LPSTR)pMapping + offset, size, MEM_DECOMMIT);
+    //565: really decommit, not only mark (page cache, patch 560): the next access
+    //has to fault to read the file again, and the pool may reuse this memory
+    OdinPc560Flush((ULONG)pMapping + offset, size);
     if(ret == FALSE) {
         dprintf(("ERROR: Win32MemMap::invalidatePages: VirtualFree failed!!"));
     }
@@ -651,18 +824,39 @@ BOOL Win32MemMap::allocateMap()
 
         //All named file mappings are shared (files & memory only)
         if(lpszMapName) {
-            pMapping = VirtualAllocShared(mSize, fAlloc, PAGE_READWRITE, lpszMapName);
+            if(!strncmp(lpszMapName, "ODINX_", 6)) {
+                /* patch 533: open it if another process made it, else create
+                 * it committed and above 512 MB (0x400 = OBJ_ANY) */
+                if(OSLibDosGetNamedSharedMem(&pMapping, lpszMapName) != 0) {
+                    pMapping = NULL;
+                    if(OSLibDosAllocSharedMem(&pMapping, mSize, 0x413, lpszMapName) != 0 &&
+                       OSLibDosAllocSharedMem(&pMapping, mSize, 0x013, lpszMapName) != 0)
+                        pMapping = NULL;
+                }
+            }
+            else
+                pMapping = VirtualAllocShared(mSize, fAlloc, PAGE_READWRITE, lpszMapName);
+            if(pMapping) {
+                extern volatile ULONG g_mmShN, g_mmShB;
+                __sync_fetch_and_add(&g_mmShN, 1);
+                __sync_fetch_and_add(&g_mmShB, (mSize + 0xFFFF) & ~0xFFFF);
+            }
         }
         else {
-            pMapping = VirtualAlloc(0, mSize, fAlloc, PAGE_READWRITE);
+            //small maps without file come from the map pool (see mmapview.cpp)
+            if(hMemFile == -1 && !image)
+                pMapping = mmPoolAlloc(mSize);
+            if(pMapping == NULL)
+                pMapping = VirtualAlloc(0, mSize, fAlloc, PAGE_READWRITE);
         }
         if(pMapping == NULL) {
             dprintf(("Win32MemMap::mapViewOfFile: VirtualAlloc %x %x failed!", mSize, fAlloc));
             goto fail;
         }
         //Windows NT seems to commit memory for memory maps, regardsless of the SEC_COMMIT flag
-        if((hMemFile == -1 && !image)) {//commit memory
-            VirtualAlloc(pMapping, mSize, MEM_COMMIT, PAGE_READWRITE);
+        if((hMemFile == -1 && !image) && !mmPoolIsHi((ULONG)pMapping) &&
+           !(lpszMapName && !strncmp(lpszMapName, "ODINX_", 6))) {//commit memory (pool memory is committed)
+            VirtualAlloc(pMapping, mSize, MEM_COMMIT|MEM_TOP_DOWN, PAGE_READWRITE);     //569
         }
 
         DWORD nrPages = mSize >> PAGE_SHIFT;
@@ -713,6 +907,7 @@ LPVOID Win32MemMap::mapViewOfFile(ULONG size, ULONG offset, ULONG fdwAccess)
 {
     DWORD processId = GetCurrentProcessId();
 
+    ULONG why391 = 0;
     mapMutex.enter();
     ULONG memFlags = (mProtFlags & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY));
     Win32MemMapView *mapview;
@@ -720,20 +915,24 @@ LPVOID Win32MemMap::mapViewOfFile(ULONG size, ULONG offset, ULONG fdwAccess)
     //@@@PH: if(fdwAccess & ~(FILE_MAP_WRITE|FILE_MAP_READ|FILE_MAP_COPY))
     // Docs say FILE_MAP_ALL_ACCESS is same as FILE_MAP_WRITE. Doesn't match reality though.
     if(fdwAccess & ~FILE_MAP_ALL_ACCESS)
-        goto parmfail;
+        { why391 = 1; goto parmfail; }
     if((fdwAccess & FILE_MAP_WRITE) && !(mProtFlags & PAGE_READWRITE))
-        goto parmfail;
+        { why391 = 2; goto parmfail; }
     // CreateFileMapping docs say that PAGE_WRITECOPY is equivalent to PAGE_READONLY and thus
     // is okay for FILE_MAP_READ too
     if((fdwAccess & FILE_MAP_READ) && !(mProtFlags & (PAGE_READWRITE|PAGE_READONLY|PAGE_WRITECOPY)))
-        goto parmfail;
+        { why391 = 3; goto parmfail; }
 
     if (fdwAccess != FILE_MAP_ALL_ACCESS)
         if((fdwAccess & FILE_MAP_COPY) && !(mProtFlags & PAGE_WRITECOPY))
-             goto parmfail;
+             { why391 = 4; goto parmfail; }
 
+    // 384: reject overflow and zero-length views at/past the end.
+    // Preserve the existing writable-file extension path for nonzero sizes.
+    if(size > (ULONG)-1 - offset || (!size && offset >= mSize))
+        { why391 = 5; goto parmfail; }
     if(offset+size > mSize && (!(fdwAccess & FILE_MAP_WRITE) || hMemFile == -1))
-        goto parmfail;
+        { why391 = 6; goto parmfail; }
 
     //SvL: TODO: Doesn't work for multiple views
     if(offset+size > mSize) {
@@ -742,12 +941,12 @@ LPVOID Win32MemMap::mapViewOfFile(ULONG size, ULONG offset, ULONG fdwAccess)
 
     mapview = new Win32MemMapView(this, offset, (size == 0) ? (mSize - offset) : size, fdwAccess);
     if(mapview == NULL) {
-        goto fail;
+        why391 = 20; goto fail;
     }
     if(mapview->everythingOk() == FALSE) {
         dprintf(("Win32MemMap::mapViewOfFile: !mapview->everythingOk"));
         delete mapview;
-        goto fail;
+        why391 = 21; goto fail;
     }
     mapMutex.leave();
     SetLastError(ERROR_SUCCESS);
@@ -758,6 +957,7 @@ parmfail:
     //NT4 SP6 returns ERROR_ACCESS_DENIED for most invalid parameters
     SetLastError(ERROR_ACCESS_DENIED);
 fail:
+    if(why391) { OdinEvent348("MMAPFAIL391", (fdwAccess << 8) | why391, size, offset); OdinEvent348("MMAPFAIL391b", mSize, mProtFlags, GetLastError()); }
     mapMutex.leave();
     return 0;
 }
@@ -788,7 +988,9 @@ BOOL Win32MemMap::unmapViewOfFile(LPVOID addr)
         goto fail;
 
     view = Win32MemMapView::findView((ULONG)addr);
-    if(view == NULL)
+    // 384: an unmap must identify an actual view base of this mapping.
+    if(view == NULL || view->getViewAddr() != addr ||
+       (view->getParentMap() != this && view->getOwnerMap() != this))
         goto fail;
 
     delete view;
@@ -810,9 +1012,50 @@ fail:
 //TODO: Are apps allowed to change the protection flags of memory mapped pages?
 //      I'm assuming they aren't for now.
 //******************************************************************************
+/* Patch 612: write a page of a mapped file. The handle can be one for overlapped access: Chromium's
+ * disk cache opens its files that way. WriteFile without an OVERLAPPED structure fails with such a
+ * handle, so the changes in the index and in the headers of the cache files never got to the disk.
+ * After every start the cache began with old numbers: it tried thousands of file names that
+ * were taken already, while the page was white, and did not find what it had stored.
+ * (Reading had the same problem, see commitPage.) */
+volatile ULONG g_mmWrite612[2] = {0, 0};        /* pages written: usual way, overlapped handle */
+static BOOL g_mmExit622 = FALSE;               // the process ends, all maps are written back
+static BOOL write612(HANDLE hFile, ULONG offset, LPVOID data, ULONG size);
+/* Patch 622: often the browser ends without closing its cache; the crash mark is still set then
+ * although everything is written back here. Write 2 for "written at the end of the process", which
+ * cacheIndex616() (oslibdos.cpp) takes for good. */
+static void indexEnd622(HANDLE hFile, ULONG offset, const ULONG *p, ULONG size)
+{
+  ULONG two = 2;
+  if(g_mmExit622 && offset == 0 && size >= 64 && p[0] == 0xC103CAC3 && p[8] != 0)
+      write612(hFile, 32, &two, sizeof(two));
+}
+static BOOL write612(HANDLE hFile, ULONG offset, LPVOID data, ULONG size)
+{
+  ULONG written = 0;
+
+  if(offset == 0) index615("IDXWRITE615", (ULONG *)data, size);
+  if(SetFilePointer(hFile, offset, NULL, FILE_BEGIN) == offset &&
+     WriteFile(hFile, data, size, &written, NULL) && written == size) {
+      __sync_fetch_and_add(&g_mmWrite612[0], 1);
+      indexEnd622(hFile, offset, (ULONG *)data, size);
+      return TRUE;
+  }
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof(ov));
+  ov.Offset = offset;
+  written   = 0;
+  if(WriteFile(hFile, data, size, &written, &ov) && written == size) {
+      __sync_fetch_and_add(&g_mmWrite612[1], 1);
+      indexEnd622(hFile, offset, (ULONG *)data, size);
+      return TRUE;
+  }
+  OdinEvent348("MMAPWRITE612", offset, size, GetLastError());
+  return FALSE;
+}
 BOOL Win32MemMap::flushView(ULONG viewaddr, ULONG offset, ULONG cbFlush)
 {
-  ULONG nrBytesWritten, size, accessflags, oldProt;
+  ULONG size, accessflags, oldProt;
   Win32MemMapView *view;
   int i;
 
@@ -868,27 +1111,24 @@ BOOL Win32MemMap::flushView(ULONG viewaddr, ULONG offset, ULONG cbFlush)
           }
           dprintf(("Win32MemMap::flushView for offset %x, size %d", offset, size));
 
-          if(SetFilePointer(hMemFile, offset, NULL, FILE_BEGIN) != offset) {
-              dprintf(("Win32MemMap::flushView: SetFilePointer failed to set pos to %x", offset));
-              goto fail;
-          }
-          if(WriteFile(hMemFile, (LPSTR)((ULONG)pMapping + offset), size, &nrBytesWritten, NULL) == FALSE) {
-              dprintf(("Win32MemMap::flushView: WriteFile failed for %x", (ULONG)pMapping + offset));
-              goto fail;
-          }
-          if(nrBytesWritten != size) {
-              dprintf(("Win32MemMap::flushView: WriteFile didn't write all bytes for %x", (ULONG)pMapping + offset));
-              goto fail;
-          }
+          //Patch 612: first make the page readonly and clean, then write it. The other way round
+          //a change between the write and the protection was not noticed and never got to the
+          //file; now it faults, and the page is dirty again.
           clearDirtyPages(startPage, 1);
 
-          //We've just flushed the page to disk, so we need to track future writes
-          //again; Set page to readonly (first memory map, then alias(es))
+          //We need to track future writes again; Set page to readonly (first memory map, then alias(es))
           if(VirtualProtect((LPVOID)((ULONG)pMapping + offset), size, PAGE_READONLY, &oldProt) == FALSE) {
               dprintf(("VirtualProtect %x %x PAGE_READWRITE failed with %d!!", (ULONG)pMapping + offset, size, GetLastError()));
+              markDirtyPages(startPage, 1);
               goto fail;
           }
           updateViewPages(offset, size, PAGEVIEW_READONLY);
+
+          if(!write612(hMemFile, offset, (LPSTR)((ULONG)pMapping + offset), size)) {
+              dprintf(("Win32MemMap::flushView: WriteFile failed for %x", (ULONG)pMapping + offset));
+              markDirtyPages(startPage, 1);
+              goto fail;
+          }
       }
 
       if(cbFlush < size)
@@ -906,6 +1146,23 @@ parmfail:
   return FALSE;
 fail:
   return FALSE;
+}
+//******************************************************************************
+//******************************************************************************
+Win32MemMap *Win32MemMap::findOwn538(LPSTR lpszName)
+{
+  DWORD pid = GetCurrentProcessId();
+
+  DosEnterCriticalSection(&globalmapcritsect);
+  Win32MemMap *map = memmaps;
+  while(map) {
+      if(map->mProcessId == pid && map->lpszMapName && !strcmp(map->lpszMapName, lpszName))
+          break;
+      map = map->next;
+  }
+  if(map) map->AddRef();
+  DosLeaveCriticalSection(&globalmapcritsect);
+  return map;
 }
 //******************************************************************************
 //******************************************************************************
@@ -929,6 +1186,48 @@ Win32MemMap *Win32MemMap::findMap(LPSTR lpszName)
   DosLeaveCriticalSection(&globalmapcritsect);
   if(!map) dprintf(("Win32MemMap::findMap: couldn't find map %s", lpszName));
   return map;
+}
+//******************************************************************************
+//******************************************************************************
+//******************************************************************************
+// WriteFile changed [offset, offset+size) of a file: every map of that file in
+// this process must read these pages again (SQLite reads through a mapping and
+// writes with WriteFile; stale pages corrupted Chromium's History database).
+//******************************************************************************
+void Win32MemMap::invalidateFileRange(HANDLE hFile, ULONG offset, ULONG size)
+{
+  DWORD processId = GetCurrentProcessId();
+  char  szFileName[260];
+  Win32MemMap *maps[16];
+  int   n = 0, i;
+
+  if(hFile == -1 || size == 0) return;
+  {
+    BOOL fAny = FALSE;
+    DosEnterCriticalSection(&globalmapcritsect);
+    for(Win32MemMap *m = memmaps; m; m = m->next) {
+        if(m->mProcessId == processId && m->lpszFileName) { fAny = TRUE; break; }
+    }
+    DosLeaveCriticalSection(&globalmapcritsect);
+    if(!fAny) return;
+  }
+  if(HMGetFileNameFromHandle(hFile, szFileName, sizeof(szFileName)) == FALSE)
+    return;
+
+  DosEnterCriticalSection(&globalmapcritsect);
+  for(Win32MemMap *m = memmaps; m && n < 16; m = m->next) {
+      if(m->mProcessId == processId && m->lpszFileName &&
+         !strcmp(m->lpszFileName, szFileName) && m->getFileHandle() != hFile) {
+          m->AddRef();
+          maps[n++] = m;
+      }
+  }
+  DosLeaveCriticalSection(&globalmapcritsect);
+
+  for(i = 0; i < n; i++) {
+      maps[i]->invalidatePages(offset, size);
+      maps[i]->Release();
+  }
 }
 //******************************************************************************
 //******************************************************************************
@@ -1005,6 +1304,7 @@ void Win32MemMap::deleteAll()
 
   //delete all maps created by this process
   DosEnterCriticalSection(&globalmapcritsect);
+  g_mmExit622 = TRUE;
 
 startdeleteviews:
   map = memmaps;
@@ -1039,6 +1339,7 @@ startdelete:
           //delete map can delete multiple objects (duplicate memory map), so make
           //sure our nextmap pointer remains valid by increasing the refcount
           if(nextmap) nextmap->AddRef();
+          map->unlink443Locked(); // existing forced ExitProcess deletion only
           delete map;
 
           if(nextmap && nextmap->Release() == 0) {
@@ -1051,6 +1352,7 @@ startdelete:
       map = nextmap;
   }
   DosLeaveCriticalSection(&globalmapcritsect);
+  if(g_mmWrite612[0] | g_mmWrite612[1]) OdinEvent348("MMAPFLUSH612", g_mmWrite612[0], g_mmWrite612[1], 0);
 }
 //******************************************************************************
 // Win32MemMapView::markDirtyPages

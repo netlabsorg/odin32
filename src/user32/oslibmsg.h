@@ -44,6 +44,7 @@ BOOL  OSLibWinTranslateMessage(MSG *msg);
 
 ULONG OSLibWinQueryMsgTime();
 BOOL  OSLibWinWaitMessage();
+void  OSLibWinFlushStuckMsg(void);
 BOOL  OSLibWinInSendMessage();
 DWORD OSLibWinGetMessagePos();
 LONG  OSLibWinGetMessageTime();

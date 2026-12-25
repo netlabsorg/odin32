@@ -13,6 +13,8 @@
 #define INCL_WIN
 #define INCL_BASE
 #define INCL_DOSPROCESS
+#define INCL_DOSEXCEPTIONS
+#define INCL_DOSMEMMGR
 #define INCL_DOSERRORS
 #define INCL_DOSSEL
 #define INCL_DOSNLS        /* National Language Support values */
@@ -299,11 +301,36 @@ ULONG OSLibWinInitialize()
 //Dispatches messages sent to this thread's windows by other threads (PM
 //processes them as a side effect of retrieving messages); no real message
 //matches the filter, so nothing is removed from the queue.
+extern "C" int Odin352TryPM(ULONG hab,ULONG which,ULONG *result);
+extern "C" ULONG Odin352NativePMCall(ULONG hab,ULONG which)
+{
+  if(which) {
+      ULONG st=WinQueryQueueStatus(HWND_DESKTOP);
+      if(!((st | (st >> 16)) & QS_SENDMSG)) return 0;
+  }
+  QMSG qmsg;
+  WinPeekMsg((HAB)hab,&qmsg,NULLHANDLE,0xFFFF,0xFFFF,PM_NOREMOVE);
+  return 1;
+}
 void OSLibWinDispatchSentMessages(ULONG hab)
 {
-  QMSG qmsg;
+  ULONG result;
+  if(!Odin352TryPM(hab,0,&result)) Odin352NativePMCall(hab,0);
+}
+int OSLibWinDispatchSentMessagesIfAny(ULONG hab)
+{
+  ULONG result;
+  if(Odin352TryPM(hab,1,&result)) return (int)result;
+  return (int)Odin352NativePMCall(hab,1);
+}
+//******************************************************************************
+ULONG OSLibCurrentTid(void)
+{
+  PTIB ptib;
+  PPIB ppib;
 
-  WinPeekMsg((HAB)hab, &qmsg, NULLHANDLE, 0xFFFF, 0xFFFF, PM_NOREMOVE);
+  DosGetInfoBlocks(&ptib, &ppib);
+  return ptib->tib_ptib2->tib2_ultid;
 }
 //******************************************************************************
 //******************************************************************************
@@ -396,3 +423,62 @@ ULONG OSLibImSetMsgQueueProperty( ULONG hmq, ULONG ulFlag )
 //******************************************************************************
 //******************************************************************************
 
+//******************************************************************************
+// Fiber support (fiber.cpp): stacks in low memory (16-bit thunks) and OS/2 TIB
+// stack bounds covering every stack the thread runs on (exception records)
+//******************************************************************************
+ULONG OSLibFiberStackAlloc(ULONG size)
+{
+    PVOID p = NULL;
+    if(DosAllocMem(&p, size, PAG_READ | PAG_WRITE | PAG_COMMIT | OBJ_TILE)) return 0;
+    return (ULONG)p;
+}
+void OSLibFiberStackFree(ULONG p)
+{
+    if(p) DosFreeMem((PVOID)p);
+}
+void OSLibTIBExtendStack(ULONG low, ULONG top)
+{
+    PTIB  ptib;
+    PPIB  ppib;
+    ULONG cb = sizeof(TIB), fl = 0;
+    if(DosGetInfoBlocks(&ptib, &ppib) || !ptib) return;
+    if(DosQueryMem(ptib, &cb, &fl) || !(fl & PAG_WRITE)) return;
+    if(low && low < (ULONG)ptib->tib_pstack)      ptib->tib_pstack      = (PVOID)low;
+    if(top && top > (ULONG)ptib->tib_pstacklimit) ptib->tib_pstacklimit = (PVOID)top;
+}
+
+
+/* Patch 350: typed access to the actual native OS/2 TIB; all callers are the
+ * opt-in internal stack canaries. Keep native declarations out of thread.cpp. */
+extern "C" ULONG Odin350NativeTib(volatile ULONG **chain, volatile ULONG **low,
+                                  volatile ULONG **top)
+{
+    PTIB t=NULL;
+    PPIB p=NULL;
+    ULONG cb=sizeof(TIB), flags=0;
+    APIRET rc=DosGetInfoBlocks(&t,&p);
+    if(rc) return rc;
+    if(!t) return 0xffffffffUL;
+    rc=DosQueryMem(t,&cb,&flags);
+    if(rc) return rc;
+    if(!(flags&PAG_WRITE) || cb<sizeof(TIB)) return 0xfffffffeUL;
+    *chain=(volatile ULONG *)&t->tib_pexchain;
+    *low=(volatile ULONG *)&t->tib_pstack;
+    *top=(volatile ULONG *)&t->tib_pstacklimit;
+    return 0;
+}
+extern "C" ULONG Odin350NativeReg(void *frame,int install)
+{
+    return install ? DosSetExceptionHandler((PEXCEPTIONREGISTRATIONRECORD)frame)
+                   : DosUnsetExceptionHandler((PEXCEPTIONREGISTRATIONRECORD)frame);
+}
+extern "C" ULONG Odin350NativePM(ULONG hab,ULONG *hmq)
+{
+    PTIB t=NULL;
+    PPIB p=NULL;
+    *hmq=0;
+    if(DosGetInfoBlocks(&t,&p) || !t || !p || !t->tib_ptib2) return 0;
+    *hmq=(ULONG)WinQueueFromID((HAB)hab,p->pib_ulpid,t->tib_ptib2->tib2_ultid);
+    return (ULONG)WinQuerySysValue(HWND_DESKTOP,SV_CXSCREEN);
+}

@@ -278,6 +278,7 @@ EXPORTS
     GetClipboardViewer         = "_GetClipboardViewer@0"     @224
     GetCursor                  = "_GetCursor@0"              @225
     GetCursorPos               = "_GetCursorPos@4"           @226
+    GetCursorInfo              = "_GetCursorInfo@4"          @2613
     GetDC                      = "_GetDC@4"                  @227
     GetDCEx                    = "_GetDCEx@12"               @228
     GetDesktopWindow           = "_GetDesktopWindow@0"       @229
@@ -400,7 +401,7 @@ EXPORTS
     IsDialogMessageW           = "_IsDialogMessageW@8"       @343
     IsDlgButtonChecked         = "_IsDlgButtonChecked@8"     @344
     IsHungThread               = "_IsHungThread@4"           @345
-    IsHungAppWindow            = "_IsHungAppWindow@8"        @1345
+    IsHungAppWindow            = "_IsHungAppWindow@4"        @1345
     IsIconic                   = "_IsIconic@4"               @346
     IsMenu                     = "_IsMenu@4"                 @347
     IsRectEmpty                = "_IsRectEmpty@4"            @348
@@ -791,6 +792,14 @@ EXPORTS
     GetDisplayConfigBufferSizes      = "_GetDisplayConfigBufferSizes@12"      @2063
     QueryDisplayConfig               = "_QueryDisplayConfig@24"               @2064
     GetLastInputInfo                 = "_GetLastInputInfo@4"                  @2065
-    GetUpdatedClipboardFormats       = "_GetUpdatedClipboardFormats@12"       @2613
+    GetUpdatedClipboardFormats       = "_GetUpdatedClipboardFormats@12"       @2624
     AnimateWindow                    = "_AnimateWindow@12"                    @2614
     GetRawInputDeviceList            = "_GetRawInputDeviceList@12"            @2615
+    OdinNoteWindowBlit               = "_OdinNoteWindowBlit@32"               @2625
+    GetClipboardSequenceNumber       = "_GetClipboardSequenceNumber@0"        @2626
+    GetGuiResources                  = "_GetGuiResources@8"                   @2616
+    AllowSetForegroundWindow         = "_AllowSetForegroundWindow@4"          @2617
+    CloseGestureInfoHandle           = "_CloseGestureInfoHandle@4"            @2619
+    GetProcessDefaultLayout          = "_GetProcessDefaultLayout@4"           @2621
+    SetProcessDefaultLayout          = "_SetProcessDefaultLayout@4"           @2622
+    IsWinEventHookInstalled          = "_IsWinEventHookInstalled@4" @2623

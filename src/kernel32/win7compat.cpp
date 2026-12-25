@@ -110,172 +110,7 @@ BOOL WINAPI VirtualFreeEx(HANDLE hProcess, LPVOID addr, DWORD size, DWORD type)
 /*****************************************************************************
  * Fibers
  *****************************************************************************/
-/* A fiber is a user-mode stack plus saved registers.  The current fiber is kept in the TEB's FiberData slot (NT
- * offset 0x10, the unused "selector manager list" field here); the first dword of a FIBER is the fiber parameter,
- * as on Windows.  Switching saves ebx/esi/edi/ebp on the old stack, stores esp in the fiber, and also exchanges the
- * TEB's exception chain and stack limits so that SEH and stack checks follow the fiber. */
-typedef struct _ODINFIBER {
-    PVOID   param;              /* 00 FiberData (must be first) */
-    PVOID   except;             /* 04 saved exception chain */
-    PVOID   stackTop;           /* 08 saved stack base (high) */
-    PVOID   stackLow;           /* 0c saved stack limit (low) */
-    DWORD   esp;                /* 10 saved stack pointer while not running */
-    PVOID   stackAlloc;         /* 14 VirtualAlloc'ed stack (NULL for a converted thread) */
-    LPFIBER_START_ROUTINE start;/* 18 */
-    BOOL    isThread;           /* 1c */
-} ODINFIBER;
-
-extern "C" void odinSwitchStacks(DWORD *saveEsp, DWORD newEsp);
-__asm__(".text\n"
-        ".globl _odinSwitchStacks\n"
-        "_odinSwitchStacks:\n"
-        "    movl 4(%esp), %eax\n"
-        "    movl 8(%esp), %edx\n"
-        "    pushl %ebx\n"
-        "    pushl %esi\n"
-        "    pushl %edi\n"
-        "    pushl %ebp\n"
-        "    movl %esp, (%eax)\n"
-        "    movl %edx, %esp\n"
-        "    popl %ebp\n"
-        "    popl %edi\n"
-        "    popl %esi\n"
-        "    popl %ebx\n"
-        "    ret\n");
-
-static ODINFIBER *currentFiber(void)
-{
-    TEB *teb = GetThreadTEB();
-    return teb ? (ODINFIBER *)teb->selman_list : NULL;
-}
-
-static void WINAPI odinFiberEntry(void)
-{
-    ODINFIBER *f = currentFiber();
-    OdinTrace("FIBER-entry", NULL, (DWORD)f, f ? (DWORD)f->start : 0);
-    if(f && f->start)
-        f->start(f->param);
-    OdinTrace("FIBER-return", NULL, 0, 0);
-    ExitThread(0);                  /* returning from a fiber function ends the thread */
-}
-
-BOOL WINAPI IsThreadAFiber(void)
-{
-    static int noFiber = -1;
-    if(noFiber < 0) noFiber = getenv("ODIN_NOFIBER") ? 1 : 0;   /* programs that only use a fiber for a bigger stack (Chromium) then run on the thread stack */
-    if(noFiber) return TRUE;
-    return currentFiber() != NULL;
-}
-
-LPVOID WINAPI ConvertThreadToFiberEx(LPVOID param, DWORD flags)
-{
-    TEB *teb = GetThreadTEB();
-    ODINFIBER *f;
-    if(!teb)
-        return NULL;
-    if(teb->selman_list) {
-        SetLastError(ERROR_ALREADY_FIBER);
-        return NULL;
-    }
-    f = (ODINFIBER *)LocalAlloc(LPTR, sizeof(ODINFIBER));
-    if(!f)
-        return NULL;
-    f->param = param;
-    f->isThread = TRUE;
-    f->except = teb->except;
-    f->stackTop = teb->stack_top;
-    f->stackLow = teb->stack_low;
-    teb->selman_list = (DWORD)f;
-    return f;
-}
-
-LPVOID WINAPI ConvertThreadToFiber(LPVOID param)
-{
-    return ConvertThreadToFiberEx(param, 0);
-}
-
-BOOL WINAPI ConvertFiberToThread(void)
-{
-    TEB *teb = GetThreadTEB();
-    ODINFIBER *f = currentFiber();
-    if(!teb || !f || !f->isThread) {
-        SetLastError(ERROR_ALREADY_THREAD);
-        return FALSE;
-    }
-    teb->selman_list = 0;
-    LocalFree((HLOCAL)f);
-    return TRUE;
-}
-
-LPVOID WINAPI CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_ROUTINE start, LPVOID param)
-{
-    ODINFIBER *f;
-    DWORD *sp;
-    SIZE_T size = reserve ? reserve : (commit ? commit : 0x100000);
-    BYTE *stack;
-    if(size < 0x10000)
-        size = 0x10000;
-    f = (ODINFIBER *)LocalAlloc(LPTR, sizeof(ODINFIBER));
-    if(!f)
-        return NULL;
-    stack = (BYTE *)VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if(!stack) {
-        LocalFree((HLOCAL)f);
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return NULL;
-    }
-    f->param = param;
-    f->start = start;
-    f->stackAlloc = stack;
-    f->stackLow = stack;
-    f->stackTop = stack + size;
-    f->except = (PVOID)-1;
-    /* initial frame as odinSwitchStacks expects it: ebp edi esi ebx, then the "return" address */
-    sp = (DWORD *)(stack + size) - 4;           /* leave room above for the dummy return address */
-    *--sp = 0;                                  /* dummy return address of odinFiberEntry */
-    *--sp = (DWORD)odinFiberEntry;
-    *--sp = 0;                                  /* ebx */
-    *--sp = 0;                                  /* esi */
-    *--sp = 0;                                  /* edi */
-    *--sp = 0;                                  /* ebp */
-    f->esp = (DWORD)sp;
-    OdinTrace("FIBER-create", NULL, (DWORD)f, (DWORD)stack);
-    return f;
-}
-
-LPVOID WINAPI CreateFiber(DWORD stackSize, LPFIBER_START_ROUTINE start, LPVOID param)
-{
-    return CreateFiberEx(stackSize, 0, 0, start, param);
-}
-
-VOID WINAPI SwitchToFiber(LPVOID fiber)
-{
-    TEB *teb = GetThreadTEB();
-    ODINFIBER *cur = currentFiber(), *to = (ODINFIBER *)fiber;
-    if(!teb || !cur || !to || cur == to)
-        return;
-    OdinTrace("FIBER-switch", NULL, (DWORD)cur, (DWORD)to);
-    cur->except = teb->except;
-    cur->stackTop = teb->stack_top;
-    cur->stackLow = teb->stack_low;
-    teb->except = to->except;
-    teb->stack_top = to->stackTop;
-    teb->stack_low = to->stackLow;
-    teb->selman_list = (DWORD)to;
-    odinSwitchStacks(&cur->esp, to->esp);
-}
-
-VOID WINAPI DeleteFiber(LPVOID fiber)
-{
-    ODINFIBER *f = (ODINFIBER *)fiber;
-    if(!f)
-        return;
-    if(f == currentFiber())
-        ExitThread(0);              /* deleting the running fiber ends the thread */
-    if(f->stackAlloc)
-        VirtualFree(f->stackAlloc, 0, MEM_RELEASE);
-    LocalFree((HLOCAL)f);
-}
+/* IsThreadAFiber: implemented in fiber.cpp */
 
 /*****************************************************************************
  * Time zones
@@ -415,15 +250,14 @@ BOOL WINAPI ProcessIdToSessionId(DWORD pid, DWORD *session)
     return TRUE;
 }
 
-extern "C" DWORD OdinProcessIdFromHandle(HANDLE hProcess);
-
+extern "C" DWORD OdinOpenProcessPid(HANDLE h);       // process.cpp
+extern "C" DWORD OdinChildProcessPid(HANDLE h);
 DWORD WINAPI GetProcessId(HANDLE hProcess)
 {
-    if(hProcess == GetCurrentProcess())
-        return GetCurrentProcessId();
-    if(DWORD pid = OdinProcessIdFromHandle(hProcess))
-        return pid;
-    SetLastError(ERROR_INVALID_HANDLE);         //process handles carry no id here
+    DWORD pid = OdinOpenProcessPid(hProcess);   //pseudo handle or OpenProcess handle
+    if(!pid) pid = OdinChildProcessPid(hProcess);   //patch 530: CreateProcess handle
+    if(pid) return pid;
+    SetLastError(ERROR_INVALID_HANDLE);         //other process handles carry no id here
     return 0;
 }
 
@@ -466,30 +300,6 @@ BOOL WINAPI GetComputerNameExA(DWORD nameType, LPSTR buf, LPDWORD size)
     return TRUE;
 }
 
-BOOL WINAPI GetComputerNameExW(DWORD nameType, LPWSTR buf, LPDWORD size)
-{
-    char  tmp[MAX_COMPUTERNAME_LENGTH + 1];
-    DWORD len = sizeof(tmp), i;
-
-    if(!size) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if(!GetComputerNameExA(nameType, tmp, &len))
-        return FALSE;
-    if(*size <= len) {
-        *size = len + 1;
-        SetLastError(ERROR_MORE_DATA);
-        return FALSE;
-    }
-    if(buf) {
-        for(i = 0; i <= len; i++)
-            buf[i] = (WCHAR)(unsigned char)tmp[i];
-    }
-    *size = len;
-    return TRUE;
-}
-
 int WINAPI GetGeoInfoA(DWORD geoId, DWORD geoType, LPSTR data, int cch, WORD lang)
 {
     SetLastError(W7_ERROR_NOT_IMPL);
@@ -499,6 +309,234 @@ int WINAPI GetGeoInfoA(DWORD geoId, DWORD geoType, LPSTR data, int cch, WORD lan
 DWORD WINAPI GetUserGeoID(DWORD geoClass)
 {
     return 0xFFFFFFFF;                          //GEOID_NOT_AVAILABLE
+}
+
+/*****************************************************************************
+ * Patch 342: Windows Error Reporting. Odin has no WER, so excluding an
+ * application from it has nothing to do (wer.dll is mapped to kernel32).
+ *****************************************************************************/
+LONG WINAPI WerAddExcludedApplication(LPCWSTR pwzExeName, BOOL bAllUsers)
+{
+    OdinTraceW("WER342-exclude", pwzExeName, bAllUsers, 0);
+    return 0;   //S_OK
+}
+
+/*****************************************************************************
+ * Patch 344: IdnToAscii / IdnToUnicode (normaliz.dll, kernel32 on Windows 7+).
+ * Labels with non-ASCII characters are lowercased (simple case mapping, no
+ * full NFKC nameprep) and Punycode encoded (RFC 3492) with the "xn--" prefix;
+ * IdnToUnicode decodes "xn--" labels.  ASCII labels are copied unchanged.
+ *****************************************************************************/
+#define PUNY_BASE 36
+#define PUNY_TMIN 1
+#define PUNY_TMAX 26
+#define PUNY_SKEW 38
+#define PUNY_DAMP 700
+#define PUNY_IBIAS 72
+#define PUNY_IN   0x80
+#define IDN_MAXLABEL 64
+
+static DWORD puny_adapt(DWORD delta, DWORD numpoints, BOOL first)
+{
+    DWORD k = 0;
+    delta = first ? delta / PUNY_DAMP : delta / 2;
+    delta += delta / numpoints;
+    while(delta > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2) {
+        delta /= PUNY_BASE - PUNY_TMIN;
+        k += PUNY_BASE;
+    }
+    return k + (PUNY_BASE - PUNY_TMIN + 1) * delta / (delta + PUNY_SKEW);
+}
+
+static WCHAR puny_digit(DWORD d)
+{
+    return (WCHAR)(d < 26 ? 'a' + d : '0' + d - 26);
+}
+
+static int puny_value(WCHAR c)
+{
+    if(c >= '0' && c <= '9') return c - '0' + 26;
+    if(c >= 'a' && c <= 'z') return c - 'a';
+    if(c >= 'A' && c <= 'Z') return c - 'A';
+    return -1;
+}
+
+//encode one label (len chars) to out; returns length or -1
+static int puny_encode(const WCHAR *in, int len, WCHAR *out, int max)
+{
+    DWORD n = PUNY_IN, delta = 0, bias = PUNY_IBIAS, h, b, m, q, k, t;
+    WCHAR lab[IDN_MAXLABEL];
+    int i, o = 0;
+
+    if(len >= IDN_MAXLABEL) return -1;
+    for(i = 0; i < len; i++)
+        lab[i] = ((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 0xC0 && in[i] <= 0xDE && in[i] != 0xD7)) ? in[i] + 32 : in[i];
+    if(max < 4) return -1;
+    out[o++] = 'x'; out[o++] = 'n'; out[o++] = '-'; out[o++] = '-';
+    for(i = 0; i < len; i++)
+        if(lab[i] < 0x80) { if(o >= max) return -1; out[o++] = lab[i]; }
+    h = b = o - 4;
+    if(b > 0) { if(o >= max) return -1; out[o++] = '-'; }
+    while(h < (DWORD)len) {
+        m = 0xFFFFFFFF;
+        for(i = 0; i < len; i++) if(lab[i] >= n && lab[i] < m) m = lab[i];
+        delta += (m - n) * (h + 1);
+        n = m;
+        for(i = 0; i < len; i++) {
+            if(lab[i] < n) delta++;
+            if(lab[i] == n) {
+                for(q = delta, k = PUNY_BASE; ; k += PUNY_BASE) {
+                    t = k <= bias ? PUNY_TMIN : (k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias);
+                    if(q < t) break;
+                    if(o >= max) return -1;
+                    out[o++] = puny_digit(t + (q - t) % (PUNY_BASE - t));
+                    q = (q - t) / (PUNY_BASE - t);
+                }
+                if(o >= max) return -1;
+                out[o++] = puny_digit(q);
+                bias = puny_adapt(delta, h + 1, h == b);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++; n++;
+    }
+    return o;
+}
+
+//decode one label without the "xn--" prefix; returns length or -1
+static int puny_decode(const WCHAR *in, int len, WCHAR *out, int max)
+{
+    DWORD n = PUNY_IN, i = 0, bias = PUNY_IBIAS, oldi, w, k, t;
+    int b = -1, j, o = 0, pos, d;
+
+    for(j = 0; j < len; j++) if(in[j] == '-') b = j;
+    for(j = 0; j < b; j++) { if(o >= max) return -1; out[o++] = in[j]; }
+    for(pos = b + 1; pos < len; ) {
+        for(oldi = i, w = 1, k = PUNY_BASE; ; k += PUNY_BASE) {
+            if(pos >= len) return -1;
+            d = puny_value(in[pos++]);
+            if(d < 0) return -1;
+            i += d * w;
+            t = k <= bias ? PUNY_TMIN : (k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias);
+            if((DWORD)d < t) break;
+            w *= PUNY_BASE - t;
+        }
+        bias = puny_adapt(i - oldi, o + 1, oldi == 0);
+        n += i / (o + 1);
+        i %= (o + 1);
+        if(o >= max || n > 0xFFFF) return -1;
+        memmove(out + i + 1, out + i, (o - i) * sizeof(WCHAR));
+        out[i++] = (WCHAR)n;
+        o++;
+    }
+    return o;
+}
+
+static int idn_convert(BOOL toAscii, LPCWSTR src, int cchSrc, LPWSTR dst, int cchDst)
+{
+    WCHAR buf[512], lab[IDN_MAXLABEL * 4];
+    int len, i, start, o = 0, l, j;
+    BOOL ascii, term = FALSE;
+
+    if(!src || cchSrc == 0 || cchSrc < -1 || cchDst < 0 || (cchDst && !dst)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if(cchSrc == -1) { len = lstrlenW(src); term = TRUE; }
+    else len = cchSrc;
+    for(start = 0; start <= len; ) {
+        for(i = start; i < len && src[i] != '.'; i++) ;
+        l = i - start;
+        ascii = TRUE;
+        for(j = 0; j < l; j++) if(src[start + j] >= 0x80) ascii = FALSE;
+        if(toAscii && !ascii)
+            l = puny_encode(src + start, l, lab, sizeof(lab)/sizeof(WCHAR));
+        else
+        if(!toAscii && l > 4 && (src[start] | 0x20) == 'x' && (src[start+1] | 0x20) == 'n' &&
+           src[start+2] == '-' && src[start+3] == '-')
+            l = puny_decode(src + start + 4, l - 4, lab, sizeof(lab)/sizeof(WCHAR));
+        else {
+            if(l > (int)(sizeof(lab)/sizeof(WCHAR))) l = -1;
+            else memcpy(lab, src + start, l * sizeof(WCHAR));
+        }
+        if(l < 0 || o + l + 1 >= (int)(sizeof(buf)/sizeof(WCHAR))) {
+            SetLastError(ERROR_INVALID_NAME);
+            return 0;
+        }
+        memcpy(buf + o, lab, l * sizeof(WCHAR));
+        o += l;
+        if(i < len) buf[o++] = '.';
+        start = i + 1;
+    }
+    if(term) buf[o++] = 0;
+    if(cchDst == 0) return o;
+    if(o > cchDst) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    memcpy(dst, buf, o * sizeof(WCHAR));
+    return o;
+}
+
+int WINAPI IdnToAscii(DWORD dwFlags, LPCWSTR lpUnicodeCharStr, int cchUnicodeChar,
+                      LPWSTR lpASCIICharStr, int cchASCIIChar)
+{
+    int rc = idn_convert(TRUE, lpUnicodeCharStr, cchUnicodeChar, lpASCIICharStr, cchASCIIChar);
+    OdinTraceW("IDN344-ascii", lpUnicodeCharStr, rc, dwFlags);
+    return rc;
+}
+
+int WINAPI IdnToUnicode(DWORD dwFlags, LPCWSTR lpASCIICharStr, int cchASCIIChar,
+                        LPWSTR lpUnicodeCharStr, int cchUnicodeChar)
+{
+    int rc = idn_convert(FALSE, lpASCIICharStr, cchASCIIChar, lpUnicodeCharStr, cchUnicodeChar);
+    OdinTraceW("IDN344-unicode", lpASCIICharStr, rc, dwFlags);
+    return rc;
+}
+
+/*****************************************************************************
+ * Patch 347: imported by LibreOffice sal3.dll
+ *****************************************************************************/
+BOOL WINAPI SetProcessDEPPolicy(DWORD dwFlags)
+{
+    /* no DEP control on OS/2; accept the request as Windows does */
+    OdinTrace("DEP347-set", NULL, dwFlags, 0);
+    return TRUE;
+}
+
+BOOL WINAPI GetNamedPipeServerProcessId(HANDLE Pipe, PULONG ServerProcessId)
+{
+    /* the pipe server's process id is not tracked */
+    if(ServerProcessId) *ServerProcessId = 0;
+    OdinTrace("PIPE347-serverpid", NULL, (DWORD)Pipe, 0);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+int WINAPI GetLocaleInfoEx(LPCWSTR lpLocaleName, DWORD LCType, LPWSTR lpLCData, int cchData);
+
+int WINAPI GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)
+{
+    /* LOCALE_SNAME of the user locale (GetLocaleInfoEx falls back to en-US) */
+    return GetLocaleInfoEx(NULL, 0x5C, lpLocaleName, cchLocaleName);
+}
+
+int WINAPI ResolveLocaleName(LPCWSTR lpNameToResolve, LPWSTR lpLocaleName, int cchLocaleName)
+{
+    int len;
+
+    if(lpNameToResolve == NULL || lpNameToResolve[0] == 0)
+        return GetUserDefaultLocaleName(lpLocaleName, cchLocaleName);
+    /* no locale database: the given name is returned as the resolved name */
+    len = lstrlenW(lpNameToResolve) + 1;
+    if(cchLocaleName == 0 || lpLocaleName == NULL) return len;
+    if(len > cchLocaleName) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    memcpy(lpLocaleName, lpNameToResolve, len * sizeof(WCHAR));
+    return len;
 }
 
 /*****************************************************************************
@@ -534,6 +572,46 @@ BOOL WINAPI K32GetProcessMemoryInfo(HANDLE hProcess, W7_PROCESS_MEMORY_COUNTERS 
     memset(pmc, 0, cb < sizeof(*pmc) ? cb : sizeof(*pmc));
     pmc->cb = cb < sizeof(*pmc) ? cb : sizeof(*pmc);
     return TRUE;                                //counters are not tracked: report zero
+}
+
+/* QueryWorkingSetEx: Chrome's memory reports ask for each page of its shared memory
+ * whether it is resident (else one "CountResidentBytes" error line per region).
+ * Committed pages are reported resident (OS/2 has no cheap per-page query). */
+typedef struct { PVOID VirtualAddress; ULONG_PTR VirtualAttributes; } W7_WS_EX_INFO;
+
+BOOL WINAPI K32QueryWorkingSetEx(HANDLE hProcess, PVOID pv, DWORD cb)
+{
+    W7_WS_EX_INFO *e = (W7_WS_EX_INFO *)pv;
+    DWORD n, i;
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG lo = 1, hi = 0;               /* range of the last VirtualQuery (empty) */
+
+    if(!pv || cb < sizeof(W7_WS_EX_INFO)) {
+        SetLastError(ERROR_BAD_LENGTH);
+        return FALSE;
+    }
+    n = cb / sizeof(W7_WS_EX_INFO);
+    memset(&mbi, 0, sizeof(mbi));
+    for(i = 0; i < n; i++) {
+        ULONG a = (ULONG)e[i].VirtualAddress & ~0xFFF;
+        ULONG attr = 0;
+        if(!(a >= lo && a < hi)) {
+            if(VirtualQuery((LPVOID)a, &mbi, sizeof(mbi)) == 0) {
+                lo = 1; hi = 0;
+                e[i].VirtualAttributes = 0;
+                continue;
+            }
+            lo = (ULONG)mbi.BaseAddress;
+            hi = lo + mbi.RegionSize;
+        }
+        if(mbi.State == MEM_COMMIT) {
+            attr  = 1;                                  /* Valid */
+            attr |= (mbi.Protect & 0x7FF) << 4;         /* Win32Protection */
+            if(mbi.Type == MEM_MAPPED) attr |= (1 << 15) | (1 << 1);   /* Shared, ShareCount 1 */
+        }
+        e[i].VirtualAttributes = attr;
+    }
+    return TRUE;
 }
 
 USHORT WINAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash)

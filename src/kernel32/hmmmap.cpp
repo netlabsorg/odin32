@@ -21,6 +21,7 @@
  * Includes                                                                  *
  *****************************************************************************/
 
+#include <stdio.h>      /* patch 533: before misc.h (dprintf) */
 #include <os2win.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,10 @@
  * Local Prototypes                                                          *
  *****************************************************************************/
 
+extern "C" void OdinDirAdd538(ULONG value, ULONG userData);     // kobjects.cpp
+extern "C" void OdinDirDel538(ULONG value);                     // kobjects.cpp
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
+#include "grow587.h"
 //******************************************************************************
 //******************************************************************************
 DWORD HMDeviceMemMapClass::CreateFileMapping(PHMHANDLEDATA         pHMHandleData,
@@ -103,6 +108,7 @@ DWORD HMDeviceMemMapClass::CreateFileMapping(PHMHANDLEDATA         pHMHandleData
               dprintf(("CreateFileMappingA: unable to grow file to 0x%#08x%08x bytes.\n", size_high, size_low));
               return ERROR_DISK_FULL;
           }
+          OdinGrow587(hFile, 0, size_low);     /* 587 */
           ::SetFilePointer(hFile, dwFilePosLow, &lFilePosHigh, FILE_BEGIN);
       }
   }
@@ -153,6 +159,7 @@ DWORD HMDeviceMemMapClass::CreateFileMapping(PHMHANDLEDATA         pHMHandleData
      dupmap = new Win32MemMapDup(map, hFile, size_low, protect, (LPSTR)name);
 
      if(dupmap == NULL) {
+         map->Release(); // balance the lookup even on allocation failure
          dprintf(("CreateFileMappingA: can't create Win32MemMap object!"));
          return ERROR_OUTOFMEMORY;
      }
@@ -160,6 +167,18 @@ DWORD HMDeviceMemMapClass::CreateFileMapping(PHMHANDLEDATA         pHMHandleData
      map = dupmap;
   }
   else {
+     /* patch 533: ODIN_XPROC=1 - sections without a file or name may be handed
+      * to another process, so their memory has to be shared memory */
+     char xname[32];
+     if(hFile == -1 && !name) {
+         const char *e = getenv("ODIN_XPROC");
+         if(e && !strcmp(e, "1")) {
+             static LONG xseq = 0;
+             sprintf(xname, "ODINX_%08X_%08X", (unsigned)GetCurrentProcessId(),
+                     (unsigned)__sync_add_and_fetch(&xseq, 1));
+             name = xname;
+         }
+     }
      map = new Win32MemMap(hFile, size_low, protect, (LPSTR)name);
 
      if(map == NULL) {
@@ -169,11 +188,12 @@ DWORD HMDeviceMemMapClass::CreateFileMapping(PHMHANDLEDATA         pHMHandleData
   }
   if(map->Init(size_low) == FALSE) {
       dprintf(("CreateFileMappingA: init failed!"));
-      delete map;
+      map->Release(); // failed Init never published this object
       return ERROR_GEN_FAILURE;
   }
   pHMHandleData->dwUserData = (ULONG)map;
   pHMHandleData->dwInternalType = HMTYPE_MEMMAP;
+  OdinDirAdd538((ULONG)pHMHandleData->hWin32Handle, (ULONG)map);
   return NO_ERROR;
 }
 //******************************************************************************
@@ -286,6 +306,7 @@ BOOL HMDeviceMemMapClass::CloseHandle(PHMHANDLEDATA pHMHandleData)
   //mapping object, the system keeps the corresponding file open until the last
   //view of the file is unmapped.
   map = (Win32MemMap *)pHMHandleData->dwUserData;
+  OdinDirDel538((ULONG)pHMHandleData->hWin32Handle);
   map->Release();
 
   return TRUE;
@@ -309,7 +330,45 @@ BOOL HMDeviceMemMapClass::DuplicateHandle(HANDLE srchandle, PHMHANDLEDATA pHMHan
   map->AddRef();
   pHMHandleData->dwUserData     = (ULONG)map;
   pHMHandleData->dwInternalType = HMTYPE_MEMMAP;
+  OdinDirAdd538((ULONG)pHMHandleData->hWin32Handle, (ULONG)map);
   return TRUE;
 }
 //******************************************************************************
 //******************************************************************************
+//******************************************************************************
+// patch 531/533: size, protection and name of a mapping
+//******************************************************************************
+extern "C" DWORD OdinMapInfo531(ULONG userData, const char **name, ULONG *prot)
+{
+  Win32MemMap *map = (Win32MemMap *)userData;
+
+  if(name) *name = NULL;
+  if(prot) *prot = 0;
+  if(!map) return 0;
+  if(name) *name = map->getMemName();
+  if(prot) *prot = map->getProtFlags();
+  return map->getMapSize();
+}
+//******************************************************************************
+// patch 533: this process' own object for a section of another process
+//******************************************************************************
+extern "C" ULONG OdinOpenSection533(const char *name, ULONG size, ULONG prot)
+{
+  Win32MemMap *map = Win32MemMap::findOwn538((LPSTR)name);
+
+  if(map) return (ULONG)map;            // 538: our own section comes back
+  map = new Win32MemMap((HANDLE)-1, size, prot, (LPSTR)name);
+  if(!map) return 0;
+  if(map->Init(size) == FALSE) {
+      map->Release();
+      return 0;
+  }
+  return (ULONG)map;
+}
+//******************************************************************************
+// patch 538
+//******************************************************************************
+extern "C" void OdinReleaseSection538(ULONG userData)
+{
+  if(userData) ((Win32MemMap *)userData)->Release();
+}

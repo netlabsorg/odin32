@@ -81,6 +81,31 @@ ULONG QueueAsyncJob(ASYNCTHREADPROC asyncproc, PASYNCTHREADPARM pThreadParm, BOO
    return pThreadParm->hAsyncTaskHandle;
 }
 //******************************************************************************
+//WSAAsyncSelect/WSAEventSelect registration: watched by the poller thread
+//******************************************************************************
+ULONG QueueAsyncSelect(PASYNCTHREADPARM pThreadParm)
+{
+   pThreadParm->asyncProc         = NULL;      //marks it as the poller's
+   pThreadParm->fActive           = TRUE;
+   pThreadParm->fCancelled        = FALSE;
+   pThreadParm->next              = NULL;
+   pThreadParm->hAsyncTaskHandle  = 1;
+   pThreadParm->dwQuietUntil      = 0;
+   pThreadParm->hThread           = GetCurrentThread();
+   AddToQueue(pThreadParm);
+   AsyncSelectStartPoller();
+   AsyncSelectWake();
+   WSASetLastError(NO_ERROR);
+   return 1;
+}
+//******************************************************************************
+//Assumes caller owns async thread mutex!
+//******************************************************************************
+PASYNCTHREADPARM *AsyncSelectListHead(void)
+{
+   return &threadList;
+}
+//******************************************************************************
 //******************************************************************************
 void AddToQueue(PASYNCTHREADPARM pThreadParm)
 {
@@ -129,10 +154,12 @@ void WSACancelAllAsyncRequests()
    while(pThreadInfo) {
         dprintf(("WSACancelAllAsyncRequests %x", pThreadInfo->hAsyncTaskHandle));
         pThreadInfo->fCancelled = TRUE;
-        pThreadInfo->u.asyncselect.asyncSem->post();
+        if(pThreadInfo->request == ASYNC_SELECT && pThreadInfo->u.asyncselect.asyncSem)
+            pThreadInfo->u.asyncselect.asyncSem->post();
 	pThreadInfo = pThreadInfo->next;
    }
    asyncThreadMutex.leave();
+   AsyncSelectWake();
 }
 //******************************************************************************
 //******************************************************************************
@@ -239,7 +266,8 @@ PASYNCTHREADPARM FindAsyncEvent(SOCKET s)
 
    pThreadInfo = threadList;
    while(pThreadInfo) {
-	if(pThreadInfo->u.asyncselect.s == s && !pThreadInfo->fRemoved) {
+	if(pThreadInfo->u.asyncselect.s == s && !pThreadInfo->fRemoved &&
+	   !(pThreadInfo->request == ASYNC_SELECT && pThreadInfo->asyncProc == NULL && pThreadInfo->fCancelled)) {
 		return pThreadInfo;
 	}
 	pThreadInfo = pThreadInfo->next;
@@ -272,18 +300,14 @@ BOOL FindAndSetAsyncEvent(SOCKET s, int mode, int notifyHandle, int notifyData, 
 	pThreadInfo->notifyHandle                 = notifyHandle;
 	pThreadInfo->notifyData                   = notifyData;
 	if(lEventMask == 0) {
-		//make sure this thread isn't used anymore
+		//make sure this registration isn't used anymore (the poller frees it)
 		pThreadInfo->fRemoved = TRUE;
 	}
-	if(pThreadInfo->fWaitSelect) {
-		//cancel pending select in async select thread (if any)
-		so_cancel(s);
-	}
-
-	//unblock async thread if it was waiting
-	pThreadInfo->u.asyncselect.asyncSem->post();
+	pThreadInfo->dwQuietUntil = 0;
    }
    asyncThreadMutex.leave();
+   //let the poller pick up the new mask (no so_cancel: it broke other calls on the socket)
+   if(pThreadInfo) AsyncSelectWake();
    return(pThreadInfo != NULL);
 }
 //******************************************************************************
@@ -294,17 +318,19 @@ void EnableAsyncEvent(SOCKET s, ULONG flags)
 
    asyncThreadMutex.enter();
    pThreadInfo = FindAsyncEvent(s);
+   BOOL fWake = FALSE;
    if(pThreadInfo) {
+	ULONG old = pThreadInfo->u.asyncselect.lEventsPending;
 	pThreadInfo->u.asyncselect.lEventsPending |= (pThreadInfo->u.asyncselect.lEvents & flags);
-	//unblock async thread if it was waiting
-	pThreadInfo->u.asyncselect.asyncSem->post();
-
-	//cancel pending select in async select thread (if any)
-	if(pThreadInfo->fWaitSelect) {
-		so_cancel(s);
+	if(pThreadInfo->u.asyncselect.lEventsPending != old) {
+		pThreadInfo->dwQuietUntil = 0;
+		fWake = TRUE;
 	}
    }
    asyncThreadMutex.leave();
+   //the poller watches for the re-enabled event from now on (only wake it on a change:
+   //recv/send call this all the time)
+   if(fWake) AsyncSelectWake();
 }
 //******************************************************************************
 //******************************************************************************

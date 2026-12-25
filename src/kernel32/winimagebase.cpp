@@ -50,7 +50,7 @@ char *InternalGetWinSystemDirectoryA();   // directory.cpp (also if directory.h 
 Win32ImageBase::Win32ImageBase(HINSTANCE hInstance) :
     errorState(NO_ERROR), entryPoint(0), fullpath(NULL),
     tlsAddress(0), tlsIndexAddr(0), tlsInitSize(0), tlsTotalSize(0),
-    tlsCallBackAddr(0), tlsIndex(-1), pResRootDir(NULL), poh(NULL),
+    tlsCallBackAddr(0), tlsIndex(-1), fTlsProcessAttachPending(FALSE), pResRootDir(NULL), poh(NULL),
     ulRVAResourceSection(0), fIsPEImage(FALSE), pExportDir(NULL)
 {
   char *name;
@@ -358,7 +358,11 @@ BOOL Win32ImageBase::findDll(const char *szFileName, char *szFullName,
             "MSACM32.DLL", "VERSION.DLL", "LZ32.DLL", "WSOCK32.DLL", "WS2_32.DLL",
             "MPR.DLL", "RPCRT4.DLL", "SHLWAPI.DLL", "IMM32.DLL", "WINSPOOL.DRV",
             "MSVFW32.DLL", "AVIFIL32.DLL", "OLEDLG.DLL", "OLEPRO32.DLL", "NTDLL.DLL",
-            "CRTDLL.DLL", "MSVCRT.DLL", "GLU32.DLL", "OPENGL32.DLL", NULL };
+            "CRTDLL.DLL", "MSVCRT.DLL", "GLU32.DLL", "OPENGL32.DLL",
+            "ADVPACK.DLL",
+            /* 684: old setups leave a Windows Installer 1.x in the SYSTEM folder. Odin's own can do more
+             * (MsiEnumRelatedProducts, ordinal 204: Java 8) and needs no installer service. */
+            "MSI.DLL", NULL };
         int k;
         for (k = 0; known[k]; k++)
         {
@@ -439,9 +443,28 @@ BOOL Win32ImageBase::findDll(const char *szFileName, char *szFullName,
 //returns ERROR_SUCCESS or error code (Characteristics will contain
 //the Characteristics member of the file header structure)
 //******************************************************************************
+/* HS361: PE header inspection includes direct DOS calls outside oslibdos.cpp.
+ * Run this bounded, synchronous inspection on the native stack.  Reentry
+ * through isPEImage on that stack bypasses the bridge's high-address test.
+ * No image entry point or DLL initialization is invoked here. */
+extern "C" int Odin356TryLow(DWORD (*fn)(void *),void *arg,DWORD *result);
+struct Odin361ImageArgs {
+    char *name; DWORD *characteristics; DWORD *subsystem; DWORD *ne;
+};
+static DWORD Odin361ImageLow(void *arg)
+{
+    Odin361ImageArgs *a=(Odin361ImageArgs *)arg;
+    return (DWORD)Win32ImageBase::isPEImage(a->name,a->characteristics,a->subsystem,a->ne);
+}
+
 ULONG Win32ImageBase::isPEImage(char *szFileName, DWORD *Characteristics,
                                 DWORD *subsystem, DWORD *fNEExe)
 {
+    Odin361ImageArgs args;
+    DWORD bridgeResult;
+    args.name=szFileName; args.characteristics=Characteristics;
+    args.subsystem=subsystem; args.ne=fNEExe;
+    if(Odin356TryLow(Odin361ImageLow,&args,&bridgeResult)) return (ULONG)bridgeResult;
  char   filename[CCHMAXPATH];
  char  *syspath;
  HFILE  dllfile;

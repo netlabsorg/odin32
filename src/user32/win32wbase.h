@@ -423,6 +423,7 @@ protected:
                  fIsDragDropActive:1,
                  fDirtyUpdateRegion:1,
                  fWindowLocked:1,
+                 fVisRedrawLock:1,       //WS_VISIBLE cleared via SetWindowLong (redraw lock), PM window still shown
                  fFakeWindow:1;
 
         ULONG   state;

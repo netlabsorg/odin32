@@ -1877,6 +1877,7 @@ HRESULT WIN32API SurfFlip4(THIS This, LPDIRECTDRAWSURFACE4 lpDDSurf, DWORD dwFla
   char *pcrFB,*pcFB,*pcrDB,*pcDB;
 
   dprintf(("DDRAW: SurfFlip4\n"));
+  DDStatAdd(DDST_FLIP, 0);
 
   if(!((me->DDSurfaceDesc.ddsCaps.dwCaps & DDSCAPS_FRONTBUFFER) &&
        (me->DDSurfaceDesc.ddsCaps.dwCaps & DDSCAPS_FLIP))
@@ -1910,7 +1911,24 @@ HRESULT WIN32API SurfFlip4(THIS This, LPDIRECTDRAWSURFACE4 lpDDSurf, DWORD dwFla
   else
   {
     FlipSurface = me->NextFlip; // Take the next Surface in the Flipchain
+    // DIVE primary: Flip COPIES the back buffer to the front, nothing is
+    // swapped. The game always draws into the back buffer it got from
+    // GetAttachedSurface (me->BackBuffer); with 2 back buffers (Monster Truck
+    // Madness) walking the chain showed every second frame the second back
+    // buffer the game never drew into: black flicker.
+    if(-1 != me->diveBufNr && me->BackBuffer)
+      FlipSurface = me->BackBuffer;
     dprintf(("DDRAW: Next Surface @ 0x%08X\n",FlipSurface));
+  }
+  {
+    static int nFlipLog = 0;
+    if(nFlipLog < 4)
+    {
+      nFlipLog++;
+      OSLibDDLog("DDRAW: Flip front %x -> shows %x (override %x, back %x, next %x, dive %d)",
+                 me, FlipSurface, lpDDSurf ? SurfFromIface(lpDDSurf) : NULL,
+                 me->BackBuffer, me->NextFlip, me->diveBufNr);
+    }
   }
 
   if((me->fLocked)||(FlipSurface->fLocked))
@@ -1939,12 +1957,7 @@ HRESULT WIN32API SurfFlip4(THIS This, LPDIRECTDRAWSURFACE4 lpDDSurf, DWORD dwFla
                      DDBLTFAST_NOCOLORKEY);
     me->PresentIfPrimary(TRUE);   // DiveBlit mode: show the new frame now
 
-    if(NULL==lpDDSurf)
-    {
-      // advance in the flipchain if no valid override surface was passed in
-      // if we reached the end of the flipchain The Frontbuffer is the next to flip to
-      me->NextFlip = FlipSurface->BackBuffer!=NULL?FlipSurface->BackBuffer:me->BackBuffer;
-    }
+    // no chain walking: the copy above always takes the game's back buffer
   }
   else
   {
@@ -2351,7 +2364,7 @@ HRESULT WIN32API SurfLock4( THIS This,
 
   OS2IDirectDrawSurface *me = SurfFromIface(This);
   BOOL fLost = DDSurfIsLost(me);
-  if(ddModeGen > 1)
+  // per surface activity: always (DDRAW_LOG only)
     DDSurfAct(me, fLost ? DDSA_FAIL : DDSA_LOCK, me->DDSurfaceDesc.dwWidth, me->DDSurfaceDesc.dwHeight,
               me->DDSurfaceDesc.ddsCaps.dwCaps,
               lpRect ? lpRect->bottom : (LONG)me->DDSurfaceDesc.dwHeight);
@@ -2670,7 +2683,7 @@ HRESULT WIN32API SurfGetDC(THIS This, HDC FAR *hdc)
 
   dprintf(("DDRAW: SurfGetDC\n"));
   long long tGetDC = DDStatNow();
-  if(ddModeGen > 1)
+  // per surface activity: always (DDRAW_LOG only)
     DDSurfAct(me, DDSA_GETDC, me->DDSurfaceDesc.dwWidth, me->DDSurfaceDesc.dwHeight,
               me->DDSurfaceDesc.ddsCaps.dwCaps, 0);
   {

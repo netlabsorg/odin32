@@ -80,6 +80,7 @@ BOOL Win32MemMapDup::Init(DWORD aMSize)
     {
         parent->setProtFlags(PAGE_READWRITE);
     }
+    publish443();
     return TRUE;
 }
 //******************************************************************************

@@ -19,6 +19,8 @@ uxtheme_SOURCES     = \
     uxtheme.def
 
 uxtheme_LIBS        = \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/gdi32.lib \
     $(PATH_STAGE_LIB)/wgss50.lib \
     $(PATH_STAGE_LIB)/kernel32.lib \
     $(PATH_STAGE_LIB)/guidlib.lib

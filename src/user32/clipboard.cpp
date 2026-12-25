@@ -232,6 +232,7 @@ static struct
 /** List of dynamically registered formats. (should perhaps be protected for updates...)
  * This is used for the CF_PRIVATE, CF_GDIOBJ and registered formats. */
 PCLIPDYNFORMMAP     gpDynFormats;
+#include "clip461.inc"
 
 /** List of locally allocated objects.
  * SetClipboardData and GetClipboardData adds to this list.
@@ -327,7 +328,7 @@ UINT WIN32API clipboardPMToOdinFormat(ULONG ulPMFormat)
     for (int i = 0; i < sizeof(gaFormats) / sizeof(gaFormats[0]); i++)
         if (gaFormats[i].ulPM == ulPMFormat)
             return gaFormats[i].uOdin;
-    for (PCLIPDYNFORMMAP p = gpDynFormats; p; p = p->pNext)
+    for (PCLIPDYNFORMMAP p = clip461FormatHead(); p; p = p->pNext)
         if (p->ulPM == ulPMFormat)
             return p->uOdin;
 
@@ -380,49 +381,7 @@ UINT WIN32API clipboardPMToOdinFormat(ULONG ulPMFormat)
  */
 ULONG clipboardAddDynFormat(UINT uFormat, const char *pszFormatName)
 {
-    char szFormat[64];
-
-    /*
-     * Generate name for the predefined ones.
-     */
-    if (!pszFormatName)
-    {
-        if (uFormat >= CF_PRIVATEFIRST && uFormat <= CF_PRIVATELAST)
-            sprintf(szFormat, SZFMT_PRIVATE_PREFIX "%u", uFormat);
-        else if (uFormat >= CF_GDIOBJFIRST && uFormat <= CF_GDIOBJLAST)
-            sprintf(szFormat, SZFMT_GDIOBJ_PREFIX "%u", uFormat);
-        else
-        {
-            DebugAssertFailed(("Invalid format range %u\n", uFormat));
-            return 0;
-        }
-        pszFormatName = szFormat;
-    }
-
-    /*
-     * Register atom
-     */
-    ULONG ulPMFormat = OSLibWinAddAtom(OSLibWinQuerySystemAtomTable(), pszFormatName);
-    if (ulPMFormat == 0)
-    {
-        DebugAssertFailed(("Faild to add atom '%s'. last error=%d\n", pszFormatName, OSLibWinGetLastError()));
-        return 0;
-    }
-
-    /*
-     * Create a dynamic structure and insert it into the LIFO.
-     */
-    PCLIPDYNFORMMAP p = (PCLIPDYNFORMMAP)malloc(sizeof(*p));
-    if (!p)
-        return 0;
-    p->pszName = pszFormatName != szFormat ? strdup(pszFormatName) : NULL;
-    p->ulPM    = ulPMFormat;
-    p->uOdin   = uFormat;
-    p->pNext   = gpDynFormats;
-    gpDynFormats = p;
-
-    dprintf(("USER32: clipboardAddDynFormat: Added odin=%d pm=%d name='%s'\n", uFormat, ulPMFormat, pszFormatName));
-    return ulPMFormat;
+    return clip461AddMapping(uFormat, pszFormatName);
 }
 
 
@@ -440,7 +399,7 @@ ULONG WIN32API clipboardOdinToPMFormat(UINT uOdinFormat)
     for (int i = 0; i < sizeof(gaFormats) / sizeof(gaFormats[0]); i++)
         if (gaFormats[i].uOdin == uOdinFormat)
             return gaFormats[i].ulPM;
-    for (PCLIPDYNFORMMAP p = gpDynFormats; p; p = p->pNext)
+    for (PCLIPDYNFORMMAP p = clip461FormatHead(); p; p = p->pNext)
         if (p->uOdin == uOdinFormat)
             return p->ulPM;
 
@@ -474,7 +433,7 @@ const char *dbgGetFormatName(UINT uFormat)
         if (gaFormats[i].uOdin == uFormat)
             return gaFormats[i].pszDescr;
 
-    for (PCLIPDYNFORMMAP p = gpDynFormats; p; p = p->pNext)
+    for (PCLIPDYNFORMMAP p = clip461FormatHead(); p; p = p->pNext)
         if (p->uOdin == uFormat)
         {
             if (p->pszName)
@@ -610,6 +569,7 @@ void dbgDumpClipboardData(const char *pszPrefix, UINT uFormat, HANDLE hData)
 extern "C"
 BOOL WIN32API InitClipboardFormats(void)
 {
+    clip461InitializeFormats();
     dprintf2(("USER32: InitClipboardFormats\n"));
     BOOL    fRc = TRUE;
     HANDLE  hSysAtomTable = OSLibWinQuerySystemAtomTable();
@@ -851,7 +811,7 @@ int WIN32API CountClipboardFormats(void)
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
-BOOL WIN32API IsClipboardFormatAvailable(UINT uFormat)
+static BOOL WIN32API clip460OriginalIsClipboardFormatAvailable(UINT uFormat)
 {
     ULONG   ulPMFormat = clipboardOdinToPMFormat(uFormat);
     if (!ulPMFormat)
@@ -985,7 +945,7 @@ int WIN32API GetClipboardFormatNameA(UINT uFormat, LPSTR lpszFormatName, int cch
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
-int WIN32API GetClipboardFormatNameW(UINT uFormat, LPWSTR lpszFormatName, int cchMaxCount)
+static int WIN32API clip460OriginalGetClipboardFormatNameW(UINT uFormat, LPWSTR lpszFormatName, int cchMaxCount)
 {
     dprintf(("USER32: GetClipboardFormatNameW: uFormat=%d buf=%p cchBuf=%d\n",
              uFormat, lpszFormatName, cchMaxCount));
@@ -1020,22 +980,7 @@ int WIN32API GetClipboardFormatNameW(UINT uFormat, LPWSTR lpszFormatName, int cc
  */
 UINT WIN32API RegisterClipboardFormatA(LPCSTR pszName)
 {
-    dprintf(("USER32: RegisterClipboardFormatA: pszName=%s\n", pszName));
-
-    /*
-     * Custom formats are atoms.
-     *  And for some reason which isn't too obvious to me, they are local
-     *  atoms, not global atoms like in OS/2. I might be wrong here...
-     */
-    UINT uFormat = AddAtomA(pszName);
-    if (uFormat)
-    {
-        char szName[256];
-        sprintf(szName, "odin32 dyn: %.242s", pszName);
-        clipboardAddDynFormat(uFormat, szName);
-    }
-    dprintf(("USER32: RegisterClipboardFormatA: returns %u\n", uFormat));
-    return uFormat;
+    return clip461RegisterA(pszName);
 }
 
 
@@ -1048,24 +993,9 @@ UINT WIN32API RegisterClipboardFormatA(LPCSTR pszName)
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
-UINT WIN32API RegisterClipboardFormatW(LPCWSTR pszName)
+static UINT WIN32API clip460OriginalRegisterClipboardFormatW(LPCWSTR pszName)
 {
-    dprintf(("USER32: RegisterClipboardFormatW: pszName=%ls\n", pszName));
-
-    /*
-     * Custom formats are atoms.
-     *  And for some reason which isn't too obvious to me, they are local
-     *  atoms, not global atoms like in OS/2. I might be wrong here...
-     */
-    UINT uFormat = AddAtomW(pszName);
-    if (uFormat)
-    {
-        char szName[256];
-        sprintf(szName, "odin32 dyn: %.242ls", pszName); /* bogus to use crt for unicode->ascii conversion? */
-        clipboardAddDynFormat(uFormat, szName);
-    }
-    dprintf(("USER32: RegisterClipboardFormatW: returns %u\n", uFormat));
-    return uFormat;
+    return clip461RegisterW(pszName);
 }
 
 
@@ -1398,7 +1328,7 @@ ULONG clipboardGetPMDataSize(void *pvData)
  * @remark  This should not block, although there is a possiblity that a competing
  *          thread may cause us to block. This is PM's fault.
  */
-BOOL WIN32API OpenClipboard(HWND hwnd)
+static BOOL WIN32API clip460OriginalOpenClipboard(HWND hwnd)
 {
     HWND    hwndOS2 = NULL;
 
@@ -1451,6 +1381,16 @@ BOOL WIN32API OpenClipboard(HWND hwnd)
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
+/* ODIN 465 - GetClipboardSequenceNumber (Win2000+). Odin had no export, so
+ * importing Win32 modules got the loader's missing-api stub. The number
+ * changes whenever this process empties the clipboard. */
+static volatile ULONG gulClip465Sequence = 1;
+extern "C" DWORD WIN32API GetClipboardSequenceNumber(void);
+DWORD WIN32API GetClipboardSequenceNumber(void)
+{
+    return gulClip465Sequence;
+}
+
 BOOL WIN32API EmptyClipboard(void)
 {
     dprintf(("USER32: EmptyClipboard. ghwndOpenClipboard=%#x/%#x\n", ghwndOpenClipboard, ghwndOS2OpenClipboard));
@@ -1491,6 +1431,7 @@ BOOL WIN32API EmptyClipboard(void)
     gpLocalData = NULL;
     gfClipboardChanged = TRUE;
     gfClipboardChangedText = FALSE;
+    InterlockedIncrement((LONG *)&gulClip465Sequence);
 
     dprintf(("USER32: EmptyClipboard: returns successfully\n"));
     return TRUE;
@@ -1871,7 +1812,7 @@ HANDLE WIN32API SetClipboardData(UINT uFormat, HANDLE hClipObj)
  * @remark  we don't like metafiles at the present.
  * @remark  we never return the same hMem for the same data, this is mentioned as a @todo in the code.
  */
-HANDLE WIN32API GetClipboardData(UINT uFormat)
+static HANDLE WIN32API clip460OriginalGetClipboardData(UINT uFormat)
 {
     dprintf(("USER32: GetClipboardData: uFormat=%u (%s)\n", uFormat, dbgGetFormatName(uFormat)));
 
@@ -2101,7 +2042,7 @@ HANDLE WIN32API GetClipboardData(UINT uFormat)
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
-UINT WIN32API EnumClipboardFormats(UINT uFormat)
+static UINT WIN32API clip460OriginalEnumClipboardFormats(UINT uFormat)
 {
     dprintf(("USER32: EnumClipboardFormats: uFormat=%d (%s)\n", uFormat,
              uFormat ? dbgGetFormatName(uFormat) : "start enum"));
@@ -2148,6 +2089,7 @@ UINT clipboardEnumClipboardFormats(UINT uFormat)
         if (!ulPMFormat)
         {
             dprintf(("USER32: clipboardEnumClipboardFormats: invalid uFormat(=%u)!!\n", uFormat));
+            SetLastError(ERROR_INVALID_PARAMETER);
             return 0;
         }
     }
@@ -2209,6 +2151,7 @@ UINT clipboardEnumClipboardFormats(UINT uFormat)
     }
 
     dprintf(("USER32: clipboardEnumClipboardFormats: returning 0\n"));
+    SetLastError(ERROR_SUCCESS);
     return 0;
 }
 
@@ -2221,7 +2164,7 @@ UINT clipboardEnumClipboardFormats(UINT uFormat)
  * @status  completely implemented.
  * @author  knut st. osmundsen <bird-srcspam@anduin.net>
  */
-BOOL WIN32API CloseClipboard(void)
+static BOOL WIN32API clip460OriginalCloseClipboard(void)
 {
     dprintf(("USER32: CloseClipboard"));
 
@@ -3242,43 +3185,11 @@ void clipboardCacheDeleteNode(PCLIPLOCALDATA p)
     free(p);
 }
 
-//******************************************************************************
-// Vista+ API used by the JDK AWT clipboard: list the formats currently available.
-// Built on EnumClipboardFormats; an empty result is reported as success.
-//******************************************************************************
-extern "C" BOOL WIN32API GetUpdatedClipboardFormats(PUINT lpuiFormats, UINT cFormats, PUINT pcFormatsOut)
-{
-    UINT n = 0, fmt = 0;
-    UINT tmp[512];
 
-    if(!pcFormatsOut)
-    {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    while((fmt = EnumClipboardFormats(fmt)) != 0 && n < 512)
-        tmp[n++] = fmt;
+#include "clip460.inc"
 
-    *pcFormatsOut = n;
-    if(n > cFormats || (n && !lpuiFormats))
-    {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    for(UINT i = 0; i < n; i++)
-        lpuiFormats[i] = tmp[i];
-    SetLastError(ERROR_SUCCESS);
-    return TRUE;
-}
 //******************************************************************************
-// AnimateWindow: no animation, just show or hide the window
-//******************************************************************************
-extern "C" BOOL WIN32API AnimateWindow(HWND hwnd, DWORD dwTime, DWORD dwFlags)
-{
-    return ShowWindow(hwnd, (dwFlags & 0x10000 /*AW_HIDE*/) ? SW_HIDE : SW_SHOW) , TRUE;
-}
-//******************************************************************************
-// GetRawInputDeviceList: no raw input devices
+// GetRawInputDeviceList: no raw input devices (0.9.1a16)
 //******************************************************************************
 extern "C" UINT WIN32API GetRawInputDeviceList(PVOID pRawInputDeviceList, PUINT puiNumDevices, UINT cbSize)
 {

@@ -407,3 +407,8 @@ EXPORTS
     SHCreateItemFromParsingName       = "_SHCreateItemFromParsingName@16"     @1226
     SHParseDisplayName                = "_SHParseDisplayName@20"              @1227
     SHOpenFolderAndSelectItems        = "_SHOpenFolderAndSelectItems@16"      @1228
+    SHGetKnownFolderPath              = "_SHGetKnownFolderPath@16"            @1229
+    SHGetPropertyStoreForWindow       = "_SHGetPropertyStoreForWindow@12"     @1230
+    SHCreateDirectoryExA              = "_SHCreateDirectoryExA@12"            @1231
+    SHCreateDirectoryExW              = "_SHCreateDirectoryExW@12"            @1232
+    SHBindToParent                   = "_SHBindToParent@16" @1233

@@ -105,7 +105,7 @@ EXPORTS
   GetPrinterA				= "_DbgGetPrinterA@20"	@200
   GetPrinterDataA			= "_DbgGetPrinterDataA@24"	@201
   GetPrinterDataW			= "_DbgGetPrinterDataW@24"	@202
-  GetPrinterDriverA			= "_DbgGetPrinterDriverA@24"	@203
+  GetPrinterDriverA			= "_DbgGetPrinterDriverA@24"	@253
   GetPrinterDriverDirectoryA		= "_DbgGetPrinterDriverDirectoryA@24"	@204
   GetPrinterDriverDirectoryW		= "_DbgGetPrinterDriverDirectoryW@24"	@205
   GetPrinterDriverW			= "_DbgGetPrinterDriverW@24"	@206
@@ -147,4 +147,8 @@ EXPORTS
 
 
   SplQueryPMQueueName                   = "_SplQueryPMQueueName@12"             @250
+  GetDefaultPrinterA                    = "_GetDefaultPrinterA@8"               @251
+; 383: Windows XP+ winspool.drv exports GetDefaultPrinterW as ordinal 203 and LibreOffice imports it by
+;      ordinal; 203 was GetPrinterDriverA (NT4 numbering), now 253
+  GetDefaultPrinterW                    = "_GetDefaultPrinterW@8"               @203
 

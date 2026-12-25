@@ -1,0 +1,11 @@
+; $Id: riched20.def,v 1.2 2000-12-16 22:53:42 bird Exp $
+
+;
+; Based on NT 4.0 SP6: RICHED20.DLL
+;
+LIBRARY RICHED20 INITINSTANCE
+DESCRIPTION 'Odin32 System DLL - RICHED20'
+DATA MULTIPLE NONSHARED
+
+EXPORTS
+    DllGetVersion = "_RICHED20_DllGetVersion@4"       @2

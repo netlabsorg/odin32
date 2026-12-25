@@ -2068,7 +2068,15 @@ HRESULT WIN32API DrawSetCooperativeLevel(THIS This, HWND hwndClient, DWORD dwFla
         //fail if this happens during WM_ADJUSTWINDOWPOS
         //NOTE: This is not a good solution, but a proper fix is more difficult
         //      with the current window mess
-        OSLibPostMessage(Win32ToOS2Handle(me->hwndClient), WIN32APP_DDRAWFULLSCREEN, me->screenwidth, me->screenheight);
+        /* ODIN_HL_FULLSCREEN07 */
+        if(getenv("ODIN_HL_FULLSCREEN") && me->IsStretched()) {
+            OSLibPostMessage(Win32ToOS2Handle(me->hwndClient), WIN32APP_DDRAWFULLSCREEN,
+                             me->dCapsReal.ulHorizontalResolution, me->dCapsReal.ulVerticalResolution);
+            OSLibDDLog("HL07: posted desktop %dx%d for game %dx%d",
+                       me->dCapsReal.ulHorizontalResolution, me->dCapsReal.ulVerticalResolution,
+                       me->screenwidth, me->screenheight);
+        } else
+            OSLibPostMessage(Win32ToOS2Handle(me->hwndClient), WIN32APP_DDRAWFULLSCREEN, me->screenwidth, me->screenheight);
 //        SetWindowPos(me->hwndClient, HWND_TOP, 0, 0, me->screenwidth, me->screenheight,0);
 //        ShowWindow(hwndClient, SW_SHOW);
     }
@@ -2123,9 +2131,13 @@ HRESULT WIN32API DrawSetDisplayMode2(THIS This, DWORD dwWidth, DWORD dwHeight,
       // mode, so the game gets WM_SIZE and lays out its screen again (AoE2's
       // control panel). Our window keeps its real size, so only tell the game.
       PostMessageA(me->hwndClient, WM_SIZE, SIZE_RESTORED, MAKELPARAM(dwWidth, dwHeight));
-      PostMessageA(me->hwndClient, WM_DISPLAYCHANGE, dwBPP, MAKELPARAM(dwWidth, dwHeight));
+      // WM_DISPLAYCHANGE is sent (not posted), as on Windows: it arrives while
+      // the game is still inside SetDisplayMode. Monster Truck Madness treats a
+      // WM_DISPLAYCHANGE outside its own mode switch as a foreign one and
+      // minimizes itself (posted, it came too late).
+      SendMessageA(me->hwndClient, WM_DISPLAYCHANGE, dwBPP, MAKELPARAM(dwWidth, dwHeight));
       InvalidateRect(me->hwndClient, NULL, TRUE);
-      OSLibDDLog("DDRAW: WM_SIZE %dx%d, WM_DISPLAYCHANGE + repaint posted to hwnd %x",
+      OSLibDDLog("DDRAW: WM_SIZE %dx%d posted, WM_DISPLAYCHANGE sent, repaint to hwnd %x",
                  dwWidth, dwHeight, me->hwndClient);
       ddRepaintStart = GetTickCount();
       ddRepaintStep  = 0;

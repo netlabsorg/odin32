@@ -48,6 +48,7 @@ msvcrt_SOURCES       = \
     main.c \
     math.c \
     mbcs.c \
+    mingw647.c \
     misc.c \
     modern.c \
     process.c \

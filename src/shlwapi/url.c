@@ -987,11 +987,10 @@ HRESULT WINAPI UrlUnescapeW(
 	    next = *src;
 	} else if(*src == L'%' && isxdigitW(*(src + 1)) && isxdigitW(*(src + 2))
 		  && stop_unescaping == FALSE) {
-	    INT ih;
-	    WCHAR buf[3];
-	    memcpy(buf, src + 1, 2*sizeof(WCHAR));
-	    buf[2] = L'\0';
-	    ih = StrToIntW(buf);
+	    INT ih = 0, k;
+	    /* Patch 669: these are hex digits (StrToIntW read %20 as 20) */
+	    for (k = 1; k <= 2; k++)
+		ih = ih * 16 + (src[k] <= '9' ? src[k] - '0' : (src[k] | 0x20) - 'a' + 10);
 	    next = (WCHAR) ih;
 	    src += 2; /* Advance to end of escape */
 	} else
@@ -1371,9 +1370,14 @@ BOOL WINAPI UrlIsA(LPCSTR pszUrl, URLIS Urlis)
 	    return FALSE;
 	return TRUE;
 
-    case URLIS_URL:
-    case URLIS_NOHISTORY:
+    case URLIS_URL:		/* Patch 669: this one and the next were stubs */
+	return PathIsURLA(pszUrl);
+
     case URLIS_FILEURL:
+	return pszUrl && (pszUrl[0] | 0x20) == 'f' && (pszUrl[1] | 0x20) == 'i' &&
+	       (pszUrl[2] | 0x20) == 'l' && (pszUrl[3] | 0x20) == 'e' && pszUrl[4] == ':';
+
+    case URLIS_NOHISTORY:
     case URLIS_APPLIABLE:
     case URLIS_DIRECTORY:
     case URLIS_HASQUERY:
@@ -1402,9 +1406,14 @@ BOOL WINAPI UrlIsW(LPCWSTR pszUrl, URLIS Urlis)
 	    return FALSE;
 	return TRUE;
 
-    case URLIS_URL:
-    case URLIS_NOHISTORY:
+    case URLIS_URL:		/* Patch 669: this one and the next were stubs */
+	return PathIsURLW(pszUrl);
+
     case URLIS_FILEURL:
+	return pszUrl && (pszUrl[0] | 0x20) == 'f' && (pszUrl[1] | 0x20) == 'i' &&
+	       (pszUrl[2] | 0x20) == 'l' && (pszUrl[3] | 0x20) == 'e' && pszUrl[4] == ':';
+
+    case URLIS_NOHISTORY:
     case URLIS_APPLIABLE:
     case URLIS_DIRECTORY:
     case URLIS_HASQUERY:
@@ -1742,4 +1751,83 @@ HRESULT WINAPI UrlGetPartW(LPCWSTR pszIn, LPWSTR pszOut, LPDWORD pcchOut,
 	TRACE("len=%ld %s\n", *pcchOut, debugstr_w(pszOut));
     }
     return ret;
+}
+
+/*************************************************************************
+ *      UrlCreateFromPathW	[SHLWAPI.@]
+ *
+ * Patch 669: was a stub in url_odin.cpp. "C:\a b" -> "file:///C:/a%20b".
+ * A path that is an URL already is copied (S_FALSE).
+ */
+HRESULT WINAPI UrlCreateFromPathW(LPCWSTR pszPath, LPWSTR pszUrl, LPDWORD pcchUrl, DWORD dwReserved)
+{
+    static const char hex[] = "0123456789ABCDEF", unsafe[] = " \"#%<>?[]^`{|}";
+    static const char pre[] = "file:///";
+    LPWSTR tmp;
+    DWORD len = 0, i;
+    HRESULT hr = S_OK;
+
+    if (!pszPath || !pszUrl || !pcchUrl || !*pcchUrl) return E_INVALIDARG;
+    tmp = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (3 * lstrlenW(pszPath) + 10) * sizeof(WCHAR));
+    if (!tmp) return E_OUTOFMEMORY;
+    if (PathIsURLW(pszPath)) {
+	lstrcpyW(tmp, pszPath);
+	len = lstrlenW(tmp);
+	hr = S_FALSE;
+    } else {
+	i = 5;					/* relative: "file:name" */
+	if (pszPath[0] && pszPath[1] == ':') i = 8;
+	else if (pszPath[0] == '\\') i = pszPath[1] == '\\' ? 5 : 7;
+	while (len < i) { tmp[len] = pre[len]; len++; }
+	for (i = 0; pszPath[i]; i++) {
+	    WCHAR c = pszPath[i];
+	    if (c == '\\') c = '/';
+	    if (c < 128 && (c < 32 || strchr(unsafe, c))) {
+		tmp[len++] = '%';
+		tmp[len++] = hex[c >> 4];
+		tmp[len++] = hex[c & 15];
+	    } else tmp[len++] = c;
+	}
+	tmp[len] = 0;
+    }
+    if (len >= *pcchUrl) {
+	*pcchUrl = len + 1;
+	hr = E_POINTER;
+    } else {
+	memcpy(pszUrl, tmp, (len + 1) * sizeof(WCHAR));
+	*pcchUrl = len;
+    }
+    HeapFree(GetProcessHeap(), 0, tmp);
+    return hr;
+}
+
+/*************************************************************************
+ *      UrlCreateFromPathA	[SHLWAPI.@]
+ */
+HRESULT WINAPI UrlCreateFromPathA(LPCSTR pszPath, LPSTR pszUrl, LPDWORD pcchUrl, DWORD dwReserved)
+{
+    LPWSTR path, url;
+    DWORD len, need, lenUrl;
+    HRESULT hr;
+
+    if (!pszPath || !pszUrl || !pcchUrl || !*pcchUrl) return E_INVALIDARG;
+    len = MultiByteToWideChar(CP_ACP, 0, pszPath, -1, NULL, 0);
+    lenUrl = 3 * len + 10;
+    path = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (len + lenUrl) * sizeof(WCHAR));
+    if (!path) return E_OUTOFMEMORY;
+    url = path + len;
+    MultiByteToWideChar(CP_ACP, 0, pszPath, -1, path, len);
+    hr = UrlCreateFromPathW(path, url, &lenUrl, dwReserved);
+    if (SUCCEEDED(hr)) {
+	need = WideCharToMultiByte(CP_ACP, 0, url, -1, NULL, 0, NULL, NULL);
+	if (need > *pcchUrl) {
+	    *pcchUrl = need;
+	    hr = E_POINTER;
+	} else {
+	    WideCharToMultiByte(CP_ACP, 0, url, -1, pszUrl, *pcchUrl, NULL, NULL);
+	    *pcchUrl = need - 1;
+	}
+    }
+    HeapFree(GetProcessHeap(), 0, path);
+    return hr;
 }

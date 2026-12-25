@@ -64,29 +64,92 @@ PDB *PROCESS_IdToPDB( DWORD id )
 }
 //******************************************************************************
 //******************************************************************************
-//Open32 process handles carry no pid; remember the ones OpenProcess handed out
-//so GetProcessId / GetProcessTimes can resolve them again
-static struct { HANDLE h; DWORD pid; } procHandleTab[64];
-static int procHandleNext = 0;
+// Handles of other processes opened with OpenProcess and their process ids:
+// Open32 reports STILL_ACTIVE for them even after the process has ended
+// (Adobe Online AOM.EXE polls this to find out when Acrobat closes and then
+// never ended).
+extern "C" int OdinPidAlive(unsigned long pid);     // hangdump.cpp
+#define MAX_OPENPROC 32
+static struct { HANDLE h; DWORD pid; } aOpenProc[MAX_OPENPROC];
+static int iOpenProcNext = 0;
 
-DWORD OdinProcessIdFromHandle(HANDLE hProcess)
+/* Patch 530: handles returned by CreateProcess and their process ids, for
+ * GetProcessId (Chromium CHECKs that it works). Kept apart from aOpenProc:
+ * GetExitCodeProcess and CloseHandle treat those handles differently. */
+#define MAX_CHILDPROC 64
+static struct { HANDLE h; DWORD pid; BOOL detached; } aChildProc[MAX_CHILDPROC];
+static int iChildProcNext = 0;
+
+extern "C" void OdinNoteChildProcess(HANDLE h, DWORD pid)   //also wprocess.cpp, kobjects.cpp
 {
-    for(int i=0;i<64;i++) {
-        if(procHandleTab[i].h == hProcess && hProcess) return procHandleTab[i].pid;
-    }
+    if(h == 0 || pid == 0) return;
+    for(int i = 0; i < MAX_CHILDPROC; i++)
+        if(aChildProc[i].h == h) aChildProc[i].h = 0;
+    aChildProc[iChildProcNext].h   = h;
+    aChildProc[iChildProcNext].pid = pid;
+    aChildProc[iChildProcNext].detached = FALSE;
+    iChildProcNext = (iChildProcNext + 1) % MAX_CHILDPROC;
+}
+
+/* Patch 637: Open32 loses sight of a process started with DETACHED_PROCESS: its handle is signalled at
+ * once and the exit code is a process number (seen in every log: that of the parent). The start program
+ * of LibreOffice restarts soffice.bin when the exit code is 79 or 81. With process number 79 or 81 it did
+ * so for ever, each time without waiting: dozens of PE.EXE. */
+extern "C" void OdinNoteDetached637(HANDLE h)              //wprocess.cpp
+{
+    if(h == 0) return;
+    for(int i = 0; i < MAX_CHILDPROC; i++)
+        if(aChildProc[i].h == h) aChildProc[i].detached = TRUE;
+}
+
+extern "C" DWORD OdinChildProcessPid(HANDLE h)     //also kobjects.cpp, win7compat.cpp
+{
+    if(h == 0) return 0;
+    for(int i = 0; i < MAX_CHILDPROC; i++)
+        if(aChildProc[i].h == h) return aChildProc[i].pid;
+    return 0;
+}
+
+extern "C" int OdinForgetOpenProcess(HANDLE h)     //also called from kernel32.cpp (CloseHandle)
+{
+    int found = 0;
+    if(h == 0) return 0;
+    for(int i = 0; i < MAX_CHILDPROC; i++)
+        if(aChildProc[i].h == h) aChildProc[i].h = 0;
+    for(int i = 0; i < MAX_OPENPROC; i++)
+        if(aOpenProc[i].h == h) { aOpenProc[i].h = 0; found = 1; }
+    return found;
+}
+
+// process id of a handle returned by OpenProcess (0 = not known)
+extern "C" DWORD OdinOpenProcessPid(HANDLE h)     //also kobjects.cpp, win7compat.cpp
+{
+    if(h == 0) return 0;
+    if(h == GetCurrentProcess()) return GetCurrentProcessId();
+    for(int i = 0; i < MAX_OPENPROC; i++)
+        if(aOpenProc[i].h == h) return aOpenProc[i].pid;
     return 0;
 }
 
 HANDLE WIN32API OpenProcess(DWORD arg1, BOOL arg2, DWORD arg3)
 {
+    HANDLE h;
+
     dprintf(("KERNEL32:  OS2OpenProcess\n"));
-    HANDLE h = O32_OpenProcess(arg1, arg2, arg3);
+    if(arg3 != GetCurrentProcessId() && !OdinPidAlive(arg3)) {
+        OdinTrace("OpenProcess-gone", NULL, arg3, arg1);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    h = O32_OpenProcess(arg1, arg2, arg3);
+    /* own process too: Open32 cannot close its own OpenProcess handle of the
+     * current process (Supermium chrome_elf: OpenProcess(own pid) + CloseHandle
+     * failing = fatal CHECK), CloseHandle uses this list to report success */
     if(h) {
-        int i;
-        for(i=0;i<64;i++) if(procHandleTab[i].h == h) break;   //reuse the slot of a recycled handle
-        if(i == 64) { i = procHandleNext; procHandleNext = (procHandleNext + 1) & 63; }
-        procHandleTab[i].h   = h;
-        procHandleTab[i].pid = arg3;
+        OdinForgetOpenProcess(h);
+        aOpenProc[iOpenProcNext].h   = h;
+        aOpenProc[iOpenProcNext].pid = arg3;
+        iOpenProcNext = (iOpenProcNext + 1) % MAX_OPENPROC;
     }
     return h;
 }
@@ -96,6 +159,22 @@ BOOL WIN32API GetExitCodeProcess(HANDLE hProcess, LPDWORD  arg2)
 {
  BOOL rc;
 
+    for(int i = 0; i < MAX_OPENPROC; i++) {
+        if(aOpenProc[i].h && aOpenProc[i].h == hProcess && !OdinPidAlive(aOpenProc[i].pid)) {
+            static int nTrace = 0;
+            if(nTrace++ < 10) OdinTrace("GetExitCodeProcess-gone", NULL, aOpenProc[i].pid, (DWORD)hProcess);
+            if(arg2) *arg2 = 0;
+            return TRUE;
+        }
+    }
+    for(int i = 0; i < MAX_CHILDPROC; i++) {        //patch 637
+        if(hProcess && aChildProc[i].h == hProcess && aChildProc[i].detached) {
+            DWORD code = OdinPidAlive(aChildProc[i].pid) ? 259 /* STILL_ACTIVE */ : 0;
+            OdinTrace("GetExitCodeProcess-detached", NULL, aChildProc[i].pid, code);
+            if(arg2) *arg2 = code;
+            return TRUE;
+        }
+    }
     rc = O32_GetExitCodeProcess(hProcess, arg2);
     dprintf(("KERNEL32:  GetExitCodeProcess %x returned %d (%x)", hProcess, rc, (arg2) ? *arg2 : 0));
     return rc;
@@ -116,8 +195,10 @@ DWORD WIN32API GetCurrentProcessId(void)
 }
 //******************************************************************************
 //******************************************************************************
+extern "C" void OdinEvent348(const char *, unsigned long, unsigned long, unsigned long);
 BOOL WIN32API TerminateProcess( HANDLE arg1, DWORD arg2)
 {
+    OdinEvent348("TERMINATE", (DWORD)arg1, arg2, (DWORD)__builtin_return_address(0));
     OdinTrace("TerminateProcess", NULL, (DWORD)arg1, arg2);
     OdinTrace("TerminateProcess-ra", NULL, (DWORD)__builtin_return_address(0), (DWORD)GetCurrentProcess());
     dprintf(("KERNEL32:  TerminateProcess\n"));
@@ -522,20 +603,22 @@ BOOL WIN32API GetProcessTimes(HANDLE     hProcess,
 	return FALSE;
   }
   DWORD pid = GetCurrentProcessId();
-  OdinTrace("GetProcessTimes", NULL, (DWORD)hProcess, (DWORD)GetCurrentProcess());
+  // Chromium (base::ProcessMetrics) passes a real handle of its own process
+  // from OpenProcess and CHECKs the result.
   if(hProcess != GetCurrentProcess()) {
-	//A real handle (e.g. from OpenProcess on our own pid, as Chromium does)
-	pid = OdinProcessIdFromHandle(hProcess);
-	if(pid == 0) {
-		//Handle of a child we started (CreateProcess) or of another process: no pid known.
-		//Report zero CPU time rather than failing; Chromium treats failure as fatal.
-		dprintf(("GetProcessTimes unknown process, reporting zero times"));
-		SystemTimeToFileTime(&ProcessPDB.creationTime, lpCreationTime);
-		memset(lpExitTime, 0, sizeof(FILETIME));
-		memset(lpKernelTime, 0, sizeof(FILETIME));
-		memset(lpUserTime, 0, sizeof(FILETIME));
-		return TRUE;
-	}
+      DWORD pid = OdinOpenProcessPid(hProcess);
+      OdinTrace("GetProcessTimes-handle", NULL, (DWORD)hProcess, pid);
+      // pid 0: handle not from OpenProcess (e.g. DuplicateHandle of the
+      // current process) -> treat as the current process
+      if(pid != 0 && pid != GetCurrentProcessId()) {
+          // other process: times are not available, report a running process
+          // without CPU time instead of failing
+          memset(lpCreationTime, 0, sizeof(FILETIME));
+          memset(lpExitTime, 0, sizeof(FILETIME));
+          memset(lpKernelTime, 0, sizeof(FILETIME));
+          memset(lpUserTime, 0, sizeof(FILETIME));
+          return TRUE;
+      }
   }
 
   SystemTimeToFileTime(&ProcessPDB.creationTime, lpCreationTime);

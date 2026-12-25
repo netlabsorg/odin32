@@ -1,0 +1,86 @@
+## @file
+# MSI library (Windows Installer), port of Wine 1.0 dlls/msi
+#
+# sql.tab.c/sql.tab.h and cond.tab.c are generated from sql.y/cond.y with
+#   bison -p sql_ -d -o sql.tab.c sql.y ; bison -p cond_ -o cond.tab.c cond.y
+# msiserver.h/msiserver_i.c are generated from msiserver.idl with Wine 1.0 widl
+# (RPC proxy/stub prototypes removed). automation.c and script.c are not
+# built, see odinstubs.c.
+#
+
+SUB_DEPTH = ../..
+include $(KBUILD_PATH)/subheader.kmk
+
+$(call odin_implib,msi)
+
+DLLS               += msi
+msi_TEMPLATE        = OdinDLL
+
+msi_DEFS            = WINE_LARGE_INTEGER
+
+msi_SOURCES         = \
+    action.c \
+    alter.c \
+    appsearch.c \
+    classes.c \
+    cond.tab.c \
+    create.c \
+    custom.c \
+    database.c \
+    delete.c \
+    dialog.c \
+    distinct.c \
+    events.c \
+    files.c \
+    font.c \
+    format.c \
+    handle.c \
+    helpers.c \
+    insert.c \
+    install.c \
+    join.c \
+    msi.c \
+    msi_main.c \
+    msiquery.c \
+    msiserver_i.c \
+    odinguid.c \
+    odinstubs.c \
+    package.c \
+    preview.c \
+    record.c \
+    registry.c \
+    regsvr.c \
+    select.c \
+    source.c \
+    sql.tab.c \
+    streams.c \
+    string.c \
+    suminfo.c \
+    table.c \
+    tokenize.c \
+    update.c \
+    upgrade.c \
+    where.c \
+    initterm.cpp \
+    msirsrc.orc \
+    msi.def
+
+msi_LIBS            = \
+    $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/gdi32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
+    $(PATH_STAGE_LIB)/ole32.lib \
+    $(PATH_STAGE_LIB)/oleaut32.lib \
+    $(PATH_STAGE_LIB)/shlwapi.lib \
+    $(PATH_STAGE_LIB)/shell32.lib \
+    $(PATH_STAGE_LIB)/comctl32.lib \
+    $(PATH_STAGE_LIB)/version.lib \
+    $(PATH_STAGE_LIB)/wininet.lib \
+    $(PATH_STAGE_LIB)/cabinet.lib \
+    $(PATH_STAGE_LIB)/ntdll.lib
+
+# msiexec.exe (tools/msiexec) is built with msi, it links msi.lib
+include $(PATH_ROOT)/tools/msiexec/Makefile.kmk
+
+include $(FILE_KBUILD_SUB_FOOTER)

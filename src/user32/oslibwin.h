@@ -52,10 +52,21 @@ void  OSLibSetWindowStyle(HWND hwndFrame, HWND hwndClient, ULONG dwStyle,
 
 DWORD OSLibQueryWindowStyle(HWND hwnd);
 
+//patch 736: title bar sizes of KSM (FALSE: not there, use the OS/2 values)
+BOOL  OSLibQueryKSMCaption(LONG *pHeight, LONG *pLeftWidth, LONG *pButtonWidth);
+//patch 742: read them again; TRUE: something is different now
+BOOL  OSLibRefreshCaptionSizes(void);
+
 BOOL  OSLibWinPositionFrameControls(HWND hwndFrame, RECTLOS2 *pRect, DWORD dwStyle,
                                     DWORD dwExStyle, HICON hSysMenuIcon,
                                     BOOL drawCloseButton, BOOL fClassIcon);
 BOOL  OSLibChangeCloseButtonState(HWND hwndFrame, BOOL State);
+BOOL  OSLibWinShowFrameControls(HWND hwndFrame, BOOL fShow);
+BOOL  OSLibWinQueryFrameScreenRect(HWND hwndFrame, RECTLOS2 *pRect);
+VOID  OSLibWinInvalidateScreenRect(RECTLOS2 *pRect);
+BOOL  OSLibWinIsWindowShowing(HWND hwnd);
+HWND  OSLibWinQueryPrevWindow(HWND hwnd);
+BOOL  OSLibWinQueryFramePos(HWND hwndFrame, LONG *pl);
 
 #define OSLIB_QWL_USER -4
 
@@ -242,6 +253,9 @@ BOOL  OSLibWinEnableWindow(HWND hwnd, BOOL fEnable);
 BOOL  OSLibWinIsWindowEnabled(HWND hwnd);
 BOOL  OSLibWinIsWindowVisible(HWND hwnd);
 HWND  OSLibWinQueryActiveWindow();
+void  OSLibWinTopDiag549(BOOL fClick);           //patch 549
+void  OSLibWinRaiseOnClick(HWND hwndFrame);      //patch 551
+void  OSLibEndProcess563(void);                  //patch 563
 
 
 #define RELATIVE_TO_WINDOW 0
@@ -320,6 +334,7 @@ BOOL  OSLibWinSetCapture(HWND hwnd);
 BOOL   OSLibWinRemoveFromTasklist(HANDLE hTaskList);
 HANDLE OSLibWinAddToTaskList(HWND hwndFrame, char *title, BOOL fVisible);
 BOOL   OSLibWinChangeTaskList(HANDLE hTaskList, HWND hwndFrame, char *title, BOOL fVisible);
+BOOL   OSLibWinTaskListVisible(HANDLE hTaskList);
 
 inline ULONG GetScreenHeight()
 {
