@@ -9,11 +9,37 @@ and it provides the Win32 API so Windows source code can be rebuilt for OS/2
 - License: Project Odin Software License, see [LICENSE.TXT](LICENSE.TXT)
 - Change history: [changelog](changelog)
 
-## Status: 0.9.1a17 (alpha)
+## Status: 0.9.1a18 (alpha)
 
 This tree is the 0.9.0 source plus a large set of changes that revive the build
 on a current ArcaOS toolchain and improve compatibility with newer Windows
 programs. It is an **alpha for community testing**, not a stable release.
+
+New in 0.9.1a18 (on top of 0.9.1a17), merge of the 0.9.1-0.dx7 changes:
+
+- The "0.9.1-0.dx7" source changes (all changes since upstream a4f60a2, including dx1) are merged:
+  - new DLLs and programs: `msi`, `cabinet`, `advpack` (Windows Installer, ported from Wine) with
+    `msiexec.exe` / `msilnch.exe`; `riched20` (rich edit, from Wine); `gdiplus` (stubs plus a small engine
+    for SWT); small stubs `hlink`, `pdh`, `tbs`, `ncrypt`, `dwrite`, `d2d1`, `d3d9`;
+    `tools/odincfg` (ODINCFG.EXE, settings for each program; a Win32 program built with MinGW, see its
+    `build.sh`);
+  - kernel32: file mappings and shared memory above 512 MB, fewer out-of-memory crashes, fibers
+    (`fiber.cpp`), timer queues, condition variables, I/O completion ports, many Vista/7 functions,
+    registry kept in Odin's own store, per-program settings (ODINCFG.INI), hang and crash diagnostics;
+  - user32 (focus, wheel, redraw, clipboard, title bars, menus), gdi32 (smooth text, DIB sections,
+    clip regions), comctl32, ole32, shell32 and missing functions in advapi32, ntdll, msvcrt, ws2_32,
+    winmm, setupapi, shlwapi, urlmon, rsaenh, iphlpapi, uxtheme, dbghelp.
+  - Programs the author started with it: Supermium, LibreOffice, Office XP (Word, Excel, PowerPoint),
+    Java 8, Eclipse 4.3.2 (mostly only the start was checked).
+- Merge with 0.9.1a9-a17: dx7's version was taken where both sides had fixed the same Supermium/Chromium
+  start-up problems (process handles, named pipes, `VirtualAlloc`, I/O completion ports, hang dump,
+  fibers, `ConvertStringSidToSid`, attribute lists, userenv, clipboard functions). Kept: the 0.9.1a16
+  32 bpp workarounds, `opengl32`, `ODIN_INHERIT`, the Win9x version rule with subsystem version and
+  `ODIN_WINDIR`. Lost: the `ODIN_WATCH` hang-dump helper of 0.9.1a11.
+- The default Windows directory is now `%UNIXROOT%\var\lib\odin` (dx7; 0.9.1a17 used
+  `<drive>:\ODINWIN`). `ODIN_WINDIR=<drive:\path>` or ODIN.INI `[DEVDIRECTORIES] WINDOWS=<path>` override it.
+- Built with a full `kmk -k`; tested after the merge with Java 21 only (`java -version`, Hello, tray icon,
+  Pixelitor). The games, Office, LibreOffice, Supermium, Eclipse and Java 8 were not retested.
 
 New in 0.9.1a17 (on top of 0.9.1a16), based on the 0.9.1-0.dx1 changes:
 
@@ -169,9 +195,9 @@ been re-tested after the winmm changes.
 - Layered windows, DWM and visual styles are stubs only.
 - Debug (non-release) builds are not verified.
 - The version string inside the DLLs (`ODIN32_VERSION` in `include/odinbuild.h`) still says
-  0.9.1a1 although the tree is 0.9.1a16.
+  0.9.1a1 although the tree is 0.9.1a18.
 - Java on Odin: see `Java17-on-Odin_17-0-17b10a3.zip`, `Java21-on-Odin_21-0-13b5a2.zip` and the self-contained
-  `Java21-Odin-test-package-r2.zip` (separate downloads) for the launcher, install notes and limits (heap
+  `Java21-Odin-test-package-r4.zip` (separate downloads) for the launcher, install notes and limits (heap
   about 700 MB, no IPv6). Java sound needs a working MMPM/2 in new processes.
 - yEd 3.25.1: while its modal "Welcome" dialog is open most of the main window is not painted and the
   menu bar is never painted (start it with a graph file argument to avoid the dialog). The cause is
@@ -202,19 +228,20 @@ is still empty. Debug aid: `OGL32_LOG=<file>`.
 
 ## Java 21 test package
 
-`Java21-Odin-test-package-r2.zip` (separate download, built from this tree) unpacks to `C:\java21` and
+`Java21-Odin-test-package-r4.zip` (separate download, built from this tree) unpacks to `C:\java21` and
 runs OpenJDK 21 with its own copy of Odin in `C:\java21\OdinRT`, started through `javarun java ...`;
-the installed Odin and Java are not touched. Tried with it: Pixelitor 4.3.1 (runs), muCommander 1.6.2 (runs,
+the installed Odin and Java are not touched. `javarun.cmd` sets `ODIN_WINDIR` to the package folder
+(Java finds its `Fonts` folder through the Windows directory). Tried with it: Pixelitor 4.3.1 (runs), muCommander 1.6.2 (runs,
 needs the `--add-opens` options of its `mucommander.sh`), Freeplane 1.13.4 (starts), yEd 3.25.1 and Sweet
 Home 3D 7.5 (partly, see Known problems).
 
 ## Installing a release package
 
-Unzip `Odin-<version>.zip` (for example `Odin-0.9.1a4.zip`) into the root of the boot drive (UNIXROOT):
+Unzip `Odin-<version>.zip` (for example `Odin-0.9.1a18.zip`) into the root of the boot drive (UNIXROOT):
 
 | Path | Content |
 |---|---|
-| `usr\bin` | `pe.exe`, `pec.exe`, `regsvr32.exe` |
+| `usr\bin` | `pe.exe`, `pec.exe`, `regsvr32.exe`, `msiexec.exe`, `msilnch.exe` |
 | `usr\lib` | Odin DLLs and `.sym` files |
 | `usr\share\doc\odin-<version>` | ChangeLog, license, documentation, release notes |
 
@@ -283,9 +310,13 @@ Other environment variables (all optional; they only affect the process that see
 | `ODIN_TRACE_FULL` | longer exception dumps |
 | `ODIN_NOTERMTRACE` | leave out the `TERM*` lines written at process end |
 | `ODIN_HANGDUMP=<seconds>` | after this time dump instruction pointers and return addresses of all threads to the trace file (three times, 10 s apart) |
-| `ODIN_WATCH=<hex address>` | log changes of the dword at this address |
+| `ODIN_WINDIR=<drive:\path>` | Windows directory of the programs (default `%UNIXROOT%\var\lib\odin`; ODIN.INI `[DEVDIRECTORIES] WINDOWS=` does the same) |
+| `ODIN_COMPAT_WINDIR=<drive:\path>` | like `ODIN_WINDIR`, and also switches on the installer compatibility mode (Office 95 setups) |
+| `ODIN_AFFINITY=<hexmask>` | processor affinity mask of the process |
+| `ODIN_TRACE_OWNER=<program>` | other programs started from `<program>` write `<name>.log` next to the trace file instead of into it |
+| `ODIN_EXITWAIT=<s>`, `ODIN_HANGWAIT=<s>` | watchdogs for DirectX programs (default 8 and 15 seconds, 0 = off): ask whether to end the program when it does not close or stops showing frames |
+| `ODIN_EXITJOIN=0`, `ODIN_PIPEPOLL=0` | switch off the dx7 workarounds for joining threads at exit and polling `ConnectNamedPipe` |
 | `ODIN_INI=<file>` | use this `ODIN.INI` instead of the one next to `KERNEL32.DLL` |
-| `ODIN_NOFIBER=1` | run fiber-based code on the thread stack (workaround for Chromium) |
 | `DSOUND_LOG=<file>`, `DSOUND_DEVICE=<n>` | log the MMPM/2 calls of `dsound`; select the audio device |
 | `OGL32_LOG=<file>` | log the WGL calls of `opengl32.dll` |
 
@@ -297,6 +328,19 @@ When reporting a problem, include the program and version, what you did, what
 you expected, what happened, your OS/2 or ArcaOS version, whether it is a VM,
 and the trace file if you can. See [doc/ReportingBugs.txt](doc/ReportingBugs.txt).
 
+Many more diagnostic variables exist in the dx7 code (for example `ODIN_WORD95_TRACE`, `ODIN_REGSTORE_FILE`,
+`ODIN_STALL`, `ODIN_NOSUSPEND`); they are listed where they are read (`getenv("ODIN_...")` in `src`) and are off
+unless set.
+
+## Licenses
+
+Odin is under the Project Odin Software License ([LICENSE.TXT](LICENSE.TXT)). Some directories came from Wine
+and stay under the LGPL 2.1 or later; each has its own `LICENSE.TXT` and `COPYING.LIB`: `src/msi`, `src/cabinet`,
+`src/advpack`, `src/riched20`, `tools/msiexec` and the older `src/crypt32`, `src/rsaenh`, `src/secur32`,
+`src/mscms`, `src/oleacc`, `src/schannel`, `tools/wmc` (file headers say LGPL). `src/gdi32/stb_truetype.h` is by Sean
+Barrett (public domain or MIT); `src/peldr/isblast.c` is based on `blast.c` by Mark Adler (zlib license).
+`opengl32.dll` needs `MesaGL7.dll` (Mesa, MIT-style license), which is not part of this tree.
+
 ## Repository layout
 
 | Directory | Content |
@@ -304,6 +348,6 @@ and the trace file if you can. See [doc/ReportingBugs.txt](doc/ReportingBugs.txt
 | `src` | Odin DLLs and the PE loader (`pe.exe`), one directory per DLL (`src/opengl32` is OpenGL over Mesa) |
 | `include` | Win32 and Odin headers, GCC/kLIBC shims in `include/incl_gcc` |
 | `lib` | Support libraries |
-| `tools` | Build tools (`impdef`, `winerc`, `xx2lx`, ...) |
+| `tools` | Build tools (`impdef`, `winerc`, `xx2lx`, ...), `msiexec`, `odincfg`, `word95reg` |
 | `doc` | Documentation |
 | `testapp` | Test applications |
