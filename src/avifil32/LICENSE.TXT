@@ -20,3 +20,20 @@ A copy of the GNU Lesser General Public License is included in the
 Wine distribution in the file COPYING.LIB. If you did not receive this
 copy, write to the Free Software Foundation, Inc., 59 Temple Place,
 Suite 330, Boston, MA 02111-1307 USA.
+
+Origin and changes
+------------------
+This directory is a port of dlls/avifil32 and include/vfw.h of Wine 3.0
+(https://www.winehq.org). Authors named in the files: Marcus Meissner,
+Michael Guennewig and others.
+
+Changed for Odin32 on 2026-12-31:
+  api.c, avifile.c, acmstream.c, editstream.c, extrachunk.c, factory.c,
+  getframe.c, icmstream.c, tmpfile.c, wavfile.c
+      odinavi.h is included first, no debug output
+  api.c, factory.c
+      the classes of this DLL are used without registry entries
+  avifile_private.h, avires.h, avifil32.orc
+      resource numbers in a file of their own, English texts only
+New for Odin32, under the same license:
+  odinavi.h, odinguid.c, initterm.cpp

@@ -1,3 +1,16 @@
+0.9.1a19 (2027-01-01)
+---------------------
+    Merge of the source that comes with "0.9.1-dx8-test9" (ODIN-0.9.1-dx8-test9.ZIP from the OS2World forum, by JPM).
+    The zip carries only two source archives, so only these two parts could be merged:
+    - avifil32: replaced by the full port of Wine 3.0 dlls/avifil32 (AVIFile, AVIStream, wave files, editable
+      streams, compression streams, AVISave etc.); it was a small stub before.  Builds clean with kBuild.
+    - odinrpc (new, src/odinrpc): COM between two programs and embedded objects (proxy/stub engine from Wine,
+      default handler, data cache, object table).  It is built with MinGW (build.sh), not with kBuild, so it is
+      not part of the normal build; the ready-made ODINRPC.DLL (and the stdole2/stdole32 type libraries) come
+      from the dx8 zip.
+    The rest of dx8 (changed kernel32, gdi32, user32, opengl32, rpcrt4, ole32os2, olautos2 ...) is binary only in
+    that zip; the source of those changes was not supplied, so they are NOT merged yet.
+
 0.9.1a18 (2026-12-25)
 ---------------------
     Merge of the "0.9.1-0.dx7" source changes (odin-0.9.1-dx7-source.zip: all changes since upstream a4f60a2,

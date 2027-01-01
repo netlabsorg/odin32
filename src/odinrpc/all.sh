@@ -1,0 +1,1 @@
+for f in ${@:-ndr/*.c gen/unknwn_p.c gen/dlldata.c gen/usrmarshal.c gen/objidl_p.c gen/oleidl_p.c}; do o=obj/$(basename $f .c).o; rm -f $o; timeout 60 sh cc.sh -fmax-errors=8 $f -o $o > /tmp/err 2>&1; rc=$?; [ $rc = 0 ] || { echo "-- $f rc=$rc $(grep -c error /tmp/err)"; grep error /tmp/err | head -5 | cut -c1-170; }; done

@@ -1,5 +1,5 @@
 ## @file
-# AVIFIL32 library
+# AVIFIL32 library, port of Wine 3.0 dlls/avifil32 (LGPL, see COPYING.LIB)
 #
 
 SUB_DEPTH = ../..
@@ -8,17 +8,32 @@ include $(KBUILD_PATH)/subheader.kmk
 $(call odin_implib,avifil32)
 
 DLLS               += avifil32
-avifil32_TEMPLATE   = OdinSimpleDLL
+avifil32_TEMPLATE   = OdinDLL
 
 avifil32_SOURCES    = \
+    acmstream.c \
+    api.c \
     avifile.c \
+    editstream.c \
+    extrachunk.c \
+    factory.c \
+    getframe.c \
+    icmstream.c \
+    odinguid.c \
+    tmpfile.c \
+    wavfile.c \
+    initterm.cpp \
     avifil32.orc \
     avifil32.def
 
 avifil32_LIBS        = \
     $(PATH_STAGE_LIB)/kernel32.lib \
+    $(PATH_STAGE_LIB)/user32.lib \
+    $(PATH_STAGE_LIB)/gdi32.lib \
+    $(PATH_STAGE_LIB)/advapi32.lib \
     $(PATH_STAGE_LIB)/ole32.lib \
-    $(PATH_STAGE_LIB)/msvfw32.lib \
-    $(PATH_STAGE_LIB)/guidlib.lib
+    $(PATH_STAGE_LIB)/winmm.lib \
+    $(PATH_STAGE_LIB)/msacm32.lib \
+    $(PATH_STAGE_LIB)/msvfw32.lib
 
 include $(FILE_KBUILD_SUB_FOOTER)

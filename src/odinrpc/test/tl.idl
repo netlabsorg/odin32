@@ -1,0 +1,28 @@
+import "oaidl.idl";
+[uuid(7a2b0001-1111-4222-8333-0123456789ab), version(1.0)]
+library TlTest
+{
+  importlib("stdole2.tlb");
+  typedef [v1_enum] enum { red = 1, blue = 7 } COLOR;
+  typedef struct { long a; short b; double c; } REC;
+  interface ISecond;
+  [object, uuid(7a2b0002-1111-4222-8333-0123456789ab), oleautomation]
+  interface IFirst : IUnknown
+  {
+    HRESULT Add([in] long a, [in] short b, [out, retval] long *sum);
+    HRESULT Text([in] BSTR in, [out] BSTR *out);
+    HRESULT Var([in] VARIANT v, [in, out] VARIANT *io);
+    HRESULT Make([in] BSTR name, [out, retval] ISecond **p);
+    HRESULT Unk([in] IUnknown *u, [out] IUnknown **back);
+    HRESULT Mix([in] COLOR c, [in] double d, [in] VARIANT_BOOL f, [out] COLOR *co, [out] double *dd, [in, out] REC *r);
+    HRESULT Fail([in] long code);
+    HRESULT Wnd([out] long *hwnd);
+  }
+  [object, uuid(7a2b0003-1111-4222-8333-0123456789ab), dual, oleautomation]
+  interface ISecond : IDispatch
+  {
+    [propget, id(1)] HRESULT Name([out, retval] BSTR *n);
+    [id(2)] HRESULT Twice([in] long x, [out, retval] long *y);
+    [id(3)] HRESULT Ref([in, out] long *x);
+  }
+}
