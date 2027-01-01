@@ -8,12 +8,23 @@ and it provides the Win32 API so Windows source code can be rebuilt for OS/2
 - Upstream: <https://github.com/netlabsorg/odin32>
 - License: Project Odin Software License, see [LICENSE.TXT](LICENSE.TXT)
 - Change history: [changelog](changelog)
+- Downloads: <https://github.com/netlabsorg/odin32/releases>
 
-## Status: 0.9.1a18 (alpha)
+## Status: 0.9.1a19 (alpha)
 
 This tree is the 0.9.0 source plus a large set of changes that revive the build
 on a current ArcaOS toolchain and improve compatibility with newer Windows
 programs. It is an **alpha for community testing**, not a stable release.
+
+New in 0.9.1a19 (on top of 0.9.1a18), from the source that comes with 0.9.1-dx8-test9 (JPM, OS2World forum):
+
+- `avifil32.dll` is now the full port of Wine 3.0 `dlls/avifil32` (AVIFile, AVIStream, wave files, editable and
+  compression streams, `AVISave`); it was a small stub. It builds; no program has been tried with it.
+- New source directory `src/odinrpc`: COM between two programs and embedded objects (proxy/stub engine and
+  default handler from Wine). It is built with MinGW (`build.sh`), not with kBuild, so `ODINRPC.DLL` is not part
+  of the build or of the release zips and nothing here uses it yet.
+- The other dx8 changes (`kernel32`, `gdi32`, `user32`, `opengl32`, `rpcrt4`, `ole32os2`, `olautos2`, ...) were
+  distributed as binaries only and are **not** in this tree.
 
 New in 0.9.1a18 (on top of 0.9.1a17), merge of the 0.9.1-0.dx7 changes:
 
@@ -195,9 +206,9 @@ been re-tested after the winmm changes.
 - Layered windows, DWM and visual styles are stubs only.
 - Debug (non-release) builds are not verified.
 - The version string inside the DLLs (`ODIN32_VERSION` in `include/odinbuild.h`) still says
-  0.9.1a1 although the tree is 0.9.1a18.
+  0.9.1a1 although the tree is 0.9.1a19.
 - Java on Odin: see `Java17-on-Odin_17-0-17b10a3.zip`, `Java21-on-Odin_21-0-13b5a2.zip` and the self-contained
-  `Java21-Odin-test-package-r4.zip` (separate downloads) for the launcher, install notes and limits (heap
+  `Java21-Odin-test-package-r5.zip` (separate downloads) for the launcher, install notes and limits (heap
   about 700 MB, no IPv6). Java sound needs a working MMPM/2 in new processes.
 - yEd 3.25.1: while its modal "Welcome" dialog is open most of the main window is not painted and the
   menu bar is never painted (start it with a graph file argument to avoid the dialog). The cause is
@@ -228,7 +239,7 @@ is still empty. Debug aid: `OGL32_LOG=<file>`.
 
 ## Java 21 test package
 
-`Java21-Odin-test-package-r4.zip` (separate download, built from this tree) unpacks to `C:\java21` and
+`Java21-Odin-test-package-r5.zip` (separate download, built from this tree) unpacks to `C:\java21` and
 runs OpenJDK 21 with its own copy of Odin in `C:\java21\OdinRT`, started through `javarun java ...`;
 the installed Odin and Java are not touched. `javarun.cmd` sets `ODIN_WINDIR` to the package folder
 (Java finds its `Fonts` folder through the Windows directory). Tried with it: Pixelitor 4.3.1 (runs), muCommander 1.6.2 (runs,
@@ -237,7 +248,7 @@ Home 3D 7.5 (partly, see Known problems).
 
 ## Installing a release package
 
-Unzip `Odin-<version>.zip` (for example `Odin-0.9.1a18.zip`) into the root of the boot drive (UNIXROOT):
+Unzip `Odin-<version>.zip` (for example `Odin-0.9.1a19.zip`) into the root of the boot drive (UNIXROOT):
 
 | Path | Content |
 |---|---|
@@ -336,8 +347,9 @@ unless set.
 
 Odin is under the Project Odin Software License ([LICENSE.TXT](LICENSE.TXT)). Some directories came from Wine
 and stay under the LGPL 2.1 or later; each has its own `LICENSE.TXT` and `COPYING.LIB`: `src/msi`, `src/cabinet`,
-`src/advpack`, `src/riched20`, `tools/msiexec` and the older `src/crypt32`, `src/rsaenh`, `src/secur32`,
-`src/mscms`, `src/oleacc`, `src/schannel`, `tools/wmc` (file headers say LGPL). `src/gdi32/stb_truetype.h` is by Sean
+`src/advpack`, `src/riched20`, `src/avifil32`, `tools/msiexec` and the older `src/crypt32`, `src/rsaenh`, `src/secur32`,
+`src/mscms`, `src/oleacc`, `src/schannel`, `tools/wmc` (file headers say LGPL). `src/odinrpc` is LGPL 2.1 or later as
+well (`README.TXT`, `COPYING.LIB`). `src/gdi32/stb_truetype.h` is by Sean
 Barrett (public domain or MIT); `src/peldr/isblast.c` is based on `blast.c` by Mark Adler (zlib license).
 `opengl32.dll` needs `MesaGL7.dll` (Mesa, MIT-style license), which is not part of this tree.
 
@@ -345,7 +357,7 @@ Barrett (public domain or MIT); `src/peldr/isblast.c` is based on `blast.c` by M
 
 | Directory | Content |
 |---|---|
-| `src` | Odin DLLs and the PE loader (`pe.exe`), one directory per DLL (`src/opengl32` is OpenGL over Mesa) |
+| `src` | Odin DLLs and the PE loader (`pe.exe`), one directory per DLL (`src/opengl32` is OpenGL over Mesa; `src/odinrpc` is built with MinGW, not kBuild) |
 | `include` | Win32 and Odin headers, GCC/kLIBC shims in `include/incl_gcc` |
 | `lib` | Support libraries |
 | `tools` | Build tools (`impdef`, `winerc`, `xx2lx`, ...), `msiexec`, `odincfg`, `word95reg` |
